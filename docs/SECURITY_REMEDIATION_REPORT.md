@@ -3,7 +3,7 @@
 **Date:** 2026-12-23  
 **Baseline Tag:** `pre-security-audit-baseline` (`1be5640`)
 
-All confirmed Critical/High/Medium code-level vulnerabilities identified in [SECURITY_AUDIT_REPORT.md](file:///home/sahiln/fpga-nexus/docs/SECURITY_AUDIT_REPORT.md) were fixed minimally without changing the existing USB-JTAG programming architecture, auth flow, DB schema, or institutional network configuration.
+All confirmed Critical/High/Medium code-level vulnerabilities identified in [SECURITY_AUDIT_REPORT.md](SECURITY_AUDIT_REPORT.md) were fixed minimally without changing the existing USB-JTAG programming architecture, auth flow, DB schema, or institutional network configuration.
 
 ## Fixes Applied
 

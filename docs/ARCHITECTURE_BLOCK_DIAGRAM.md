@@ -1,8 +1,8 @@
 # FPGA Nexus — Detailed System Block Diagram & Component Guide
 
-**Snapshot:** commit `37e6231` (post-security-audit, USB-JTAG Gateway Architecture, Arctic White User + Admin Portals, Project Bitstream Library).
+**Snapshot:** Post-security-audit USB-JTAG architecture (Arctic White User + Admin Portals, Project Bitstream Library).
 
-> Legacy PYNQ Linux / SD-card / direct board SSH (`ssh_coordinator.py`, `terminal.js`, `/api/v1/sessions`, `/ws/terminal`) has been **retired**. Only the dormant `ssh_sessions` SQLite table remains read-only for historical records.
+> Legacy PYNQ Linux / SD-card / direct board SSH (`ssh_coordinator.py`, `terminal.js`, `/api/v1/sessions`, `/ws/terminal`) has been **retired**. Only the dormant `ssh_sessions` SQLite table remains read-only for historical records. See [README.md](README.md) for the full docs index or open [architecture-block-diagram.html](architecture-block-diagram.html) locally for the interactive diagram with offline narration.
 
 ---
 
@@ -23,7 +23,7 @@ flowchart TB
         ADMINJS["web/static/js/admin.js — Admin Portal\nDashboard KPIs, Users, Reservations, Hardware/Gateways,\nJobs, Projects, Analytics, Audit Log, Settings"]
     end
 
-    subgraph SERVER["3. Central Server (server/) — HTTPS TLS 1.2+ (default 10.240.158.21:8443)"]
+    subgraph SERVER["3. Central Server (server/) — HTTPS TLS 1.2+ (default 127.0.0.1:8443; --host configurable)"]
         SMAIN["server/main.py\nCLI entrypoint, pre-bind SSLContext check,\nSIGHUP TLS cert reload, --provision-gateway,\n--create-admin, --with-local-gateway supervisor"]
         SAPP["server/app.py (NexusServer + NexusRequestHandler)\nREST router, static file server with CSP/nosniff/HSTS,\nrate limiters (login/IP + upload 30/min/user),\nContent-Type/limit guards, Server banner masking, timeout=30"]
         WSHUB["/ws/gateway Hub (inside server/app.py)\nRFC 6455 WSS auth, Sec-WebSocket-Key validation,\nbounded outbox (256), heartbeats, board_status,\njob_dispatch, job_update/job_result allowlist validation"]

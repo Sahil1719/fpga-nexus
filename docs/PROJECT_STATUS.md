@@ -1,15 +1,16 @@
 # FPGA Nexus — Project Status
 
-_Last updated: 2026-12-22 (Direct USB-JTAG architecture active; **Steps B, C, D, E1, E2, E3-A, and E3-B COMPLETE**. Full suite: **94/94 PASS** under `/usr/bin/python3`. No `sudo`, no systemd install, no NetworkManager changes, and no production certs deployed — **awaiting IIT IT FQDN/SAN/CA details for deployment & E4/E5**.)_
+_Last updated: 2026-12-23 (Direct USB-JTAG architecture active; Steps B, C, D, E1, E2, E3-A, E3-B, separated User/Admin portals, project-based bitstream library, and code-level security audit hardening complete. Automated suite: **127/127 PASS** under `/usr/bin/python3`. `systemd` units, institutional CA TLS certificates, and multi-board physical validation remain pending.)_
 
 ## Active Documentation References
-- **Active Architecture Docs (New):** [`FPGA_NEXUS_NEW_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf`](../FPGA_NEXUS_NEW_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf)
-- **Step E3-B TLS Hardening Report:** [STEP_E3B_TLS_HARDENING_REPORT.md](STEP_E3B_TLS_HARDENING_REPORT.md)
-- **Step E3-A TLS Preparation Report:** [STEP_E3_TLS_PREPARATION_REPORT.md](STEP_E3_TLS_PREPARATION_REPORT.md)
-- **Step E1/E2 Completion Report:** [STEP_E1_E2_COMPLETION_REPORT.md](STEP_E1_E2_COMPLETION_REPORT.md)
-- **Production TLS & CA Plan:** [PRODUCTION_TLS_CA_PLAN.md](PRODUCTION_TLS_CA_PLAN.md)
+- **Documentation Index:** [README.md](README.md)
+- **System Block Diagram:** [ARCHITECTURE_BLOCK_DIAGRAM.md](ARCHITECTURE_BLOCK_DIAGRAM.md) and interactive offline [architecture-block-diagram.html](architecture-block-diagram.html)
+- **Security Audit & Verification:** [SECURITY_AUDIT_REPORT.md](SECURITY_AUDIT_REPORT.md), [SECURITY_REMEDIATION_REPORT.md](SECURITY_REMEDIATION_REPORT.md), [SECURITY_TEST_RESULTS.md](SECURITY_TEST_RESULTS.md)
+- **Portal Separation & UI Reports:** [PORTAL_SEPARATION_REPORT.md](PORTAL_SEPARATION_REPORT.md), [UI_UX_REDESIGN_REPORT.md](UI_UX_REDESIGN_REPORT.md)
+- **Step E & TLS Reports:** [STEP_E3B_TLS_HARDENING_REPORT.md](STEP_E3B_TLS_HARDENING_REPORT.md), [STEP_E3_TLS_PREPARATION_REPORT.md](STEP_E3_TLS_PREPARATION_REPORT.md), [STEP_E1_E2_COMPLETION_REPORT.md](STEP_E1_E2_COMPLETION_REPORT.md), [PRODUCTION_TLS_CA_PLAN.md](PRODUCTION_TLS_CA_PLAN.md)
 - **Step D Completion Report:** [STEP_D_COMPLETION_REPORT.md](STEP_D_COMPLETION_REPORT.md)
 - **Architecture Decisions:** [ARCHITECTURE_DECISIONS.md](ARCHITECTURE_DECISIONS.md) (ADR-001 to ADR-020)
+- **Architecture Transition Docs:** [`FPGA_NEXUS_NEW_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf`](../FPGA_NEXUS_NEW_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf)
 
 ## New-Architecture Implementation Track (M1–M8)
 
@@ -19,10 +20,10 @@ _Last updated: 2026-12-22 (Direct USB-JTAG architecture active; **Steps B, C, D,
 | New M2 | Gateway PC Configuration | **COMPLETED (E1/E2 templates ready)** | `--data-dir`, `SIGTERM`, `--token-file`/`LoadCredential`, `deploy/systemd/*.service` targeting `/opt/fpga-nexus`; **not yet installed (E3)** |
 | New M3 | FPGA Programming Infrastructure | **COMPLETED & VERIFIED** | Non-root `nexus_blink.bit` `100.00%`, `5.57 s` / `5.93 s` E2E, `rc=0`; **LED0 ~1 Hz visually PASSED (`passed_user_visual_confirmation`)** |
 | New M4 | Gateway Agent Development | **COMPLETED & VERIFIED (Step B + E1/E2)** | Per-board FIFO, `killpg`, `boards.json` `usb_path` pinning, `ambiguous_usb_device` fail-closed, `list-usb`, token redaction |
-| New M5 | Website & Backend Integration | **COMPLETED & VERIFIED (Steps C, D, E1)** | `/cancel`, `/logs`, `/hardware-confirm`, `/scan`, `/gateways` (+ storage stats), `410 Gone` purged `.bit`; legacy SSH retired |
-| New M6 | Board Reservation & Resource Mgmt | **COMPLETED & VERIFIED** | Partial unique index + FIFO + dual locking (`threading.Lock` + `fcntl.flock`); SSH reservation hooks removed |
-| New M7 | Security & Access Control | **COMPLETED (code-side; E3 deploy pending)** | `scrypt`, SQLi PRAGMAs, `429`, CSP, HSTS, pre-bind `SSLContext`, `SIGHUP` TLS reload, non-loopback HTTP/WS refusal, IPv6 `Host` brackets, `--token-out` `0600` |
-| New M8 | Testing & Verification | **PARTIALLY COMPLETED** | **94/94 automated suite PASS** + live E2E & `list-usb` verified; CA cert deployment & GUI screenshots pending |
+| New M5 | Website & Backend Integration | **COMPLETED & VERIFIED (Steps C, D, E1 + Portals)** | `/cancel`, `/logs`, `/hardware-confirm`, `/scan`, `/gateways`, `410 Gone` purged `.bit`; separated User & Admin portals with server-enforced RBAC; permanent project bitstream library (`project_artifacts/`); legacy SSH retired |
+| New M6 | Board Reservation & Resource Mgmt | **COMPLETED & VERIFIED** | Partial unique index + FIFO + dual locking (`threading.Lock` + `fcntl.flock`); live hardware availability gating; SSH reservation hooks removed |
+| New M7 | Security & Access Control | **COMPLETED (code-side; prod deploy pending)** | Bounded `scrypt` + dummy verify, SQLi PRAGMAs, login & `30/min` upload rate limiters, CSP, HSTS, masked `Server` header, `timeout=30`, symlink/path guards, pre-bind `SSLContext`, `SIGHUP` TLS reload, cross-gateway hijack block, `0600`/`0700` startup modes |
+| New M8 | Testing & Verification | **COMPLETED (automated); prod deploy pending** | **127/127 automated suite PASS** (`216.388 s`, 22 modules) + live PYNQ-Z2 LED0 check + headless browser screenshots; CA cert deployment & multi-board physical validation pending |
 
 ## Historical Milestone Summary (M0–M17 — Preserved Untouched)
 
@@ -63,6 +64,11 @@ _Last updated: 2026-12-22 (Direct USB-JTAG architecture active; **Steps B, C, D,
 - **Original Runtime Output (Preserved):** `hardware_test_status: "requires_user_confirmation"` (emitted at programming time by `gateway/services/programmer.py`; original test logs in `data/logs/programming.log` and `data/gateway.db` remain unmodified).
 - **Verified Hardware Test Status:** `passed_user_visual_confirmation` (**PASSED**).
 - **Physical Observation (2026-12-19):** User physically observed LED0 on the PYNQ-Z2 blinking at approximately **1 Hz** after Milestone 9 end-to-end remote programming job `673a8e33-efde-4c5f-9677-f8596e1991f7`.
+
+## Recent Updates (2026-12-23)
+- **Portal Separation:** Split the web UI into User Portal (6 views, internal hardware diagnostics redacted server-side) and Admin Portal (9 views, RBAC-enforced). See [PORTAL_SEPARATION_REPORT.md](PORTAL_SEPARATION_REPORT.md).
+- **Project Bitstream Library:** Added permanent `project_artifacts/` storage (100 files / 512 MiB per project), multi-file project uploads, and the 5-step `Upload & Program` flow backed by `POST /api/v1/jobs/from-artifact`. See [UI_UX_REDESIGN_REPORT.md](UI_UX_REDESIGN_REPORT.md).
+- **Security Audit & Hardening:** Remediated SEC-01 through SEC-08 code/runtime findings and verified **127/127 tests PASS**. See [SECURITY_AUDIT_REPORT.md](SECURITY_AUDIT_REPORT.md), [SECURITY_REMEDIATION_REPORT.md](SECURITY_REMEDIATION_REPORT.md), and [SECURITY_TEST_RESULTS.md](SECURITY_TEST_RESULTS.md).
 
 ## Remaining / Pending Work (New Architecture)
 - **Stage E3+ (NOT started — awaiting explicit approval):** Create `fpga-nexus` account (`plugdev`), install `deploy/systemd/*.service` at `/opt/fpga-nexus`, issue/install Institutional/IT CA TLS certs (fallback: offline private Root CA), run multi-machine deployment verification, update `FPGA_NEXUS_NEW_ARCHITECTURE/` PDFs for Step E, and capture real browser GUI screenshots.

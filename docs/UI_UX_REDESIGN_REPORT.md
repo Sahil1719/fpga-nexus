@@ -63,10 +63,10 @@ Retained the exact requested sections with active left-border indicators and liv
 
 ## 3. Files Modified
 
-- [web/index.html](file:///home/sahiln/fpga-nexus/web/index.html)
-- [web/static/css/styles.css](file:///home/sahiln/fpga-nexus/web/static/css/styles.css)
-- [web/static/js/api.js](file:///home/sahiln/fpga-nexus/web/static/js/api.js)
-- [web/static/js/app.js](file:///home/sahiln/fpga-nexus/web/static/js/app.js)
+- [web/index.html](../web/index.html)
+- [web/static/css/styles.css](../web/static/css/styles.css)
+- [web/static/js/api.js](../web/static/js/api.js)
+- [web/static/js/app.js](../web/static/js/app.js)
 
 ## 4. Verification Results
 
@@ -81,8 +81,8 @@ Retained the exact requested sections with active left-border indicators and liv
 ### JavaScript Syntax & Visual Browser QA
 - **Tool limitation:** `node`, `esprima`, `pyjsparser`, and `quickjs` are not installed on this host, so standalone CLI JS linting was unavailable.
 - **Executed verification:** Mozilla Firefox `162.0.1` headless executed `api.js` and `app.js` directly against an isolated temporary mock HTTP server serving the real `web/` directory and captured screenshots across desktop (`1440px`) and tablet (`820px`):
-  - Arctic White (official): [arctic_auth.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic_auth.png), [arctic_dashboard.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic_dashboard.png), [arctic_boards_cards.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic_boards_cards.png), [arctic_boards_table.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic_boards_table.png), [arctic_projects_upload.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic_projects_upload.png), [arctic_jobs_logs.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic_jobs_logs.png), [arctic_tablet_dashboard.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic_tablet_dashboard.png).
-  - Historical earlier captures retained: [before_auth.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/before_auth.png) and prior dark-navy `after_*.png` snapshots.
+  - Arctic White (official): [arctic_auth.png](ui-screenshots/arctic_auth.png), [arctic_dashboard.png](ui-screenshots/arctic_dashboard.png), [arctic_boards_cards.png](ui-screenshots/arctic_boards_cards.png), [arctic_boards_table.png](ui-screenshots/arctic_boards_table.png), [arctic_projects_upload.png](ui-screenshots/arctic_projects_upload.png), [arctic_jobs_logs.png](ui-screenshots/arctic_jobs_logs.png), [arctic_tablet_dashboard.png](ui-screenshots/arctic_tablet_dashboard.png).
+  - Historical earlier captures retained: [before_auth.png](ui-screenshots/before_auth.png) and prior dark-navy `after_*.png` snapshots.
 - **Static CSS verification:** Zero `linear-gradient`, zero `radial-gradient`, zero `backdrop-filter`, zero inline `style=`/`<script>`, balanced braces, and white-surface contrast polish on `.distinction-bar .btn-ghost`.
 - **Automated Regression Suite (post-Arctic White):**
   - Command: `/usr/bin/python3 -m unittest discover -s /home/sahiln/fpga-nexus/tests -v`
@@ -106,9 +106,9 @@ Retained the exact requested sections with active left-border indicators and liv
 ## 5. Arctic White UI/UX Refinement 2.0 (2026-12-22)
 
 ### Files Modified
-- [web/static/css/styles.css](file:///home/sahiln/fpga-nexus/web/static/css/styles.css)
-- [web/index.html](file:///home/sahiln/fpga-nexus/web/index.html)
-- [web/static/js/app.js](file:///home/sahiln/fpga-nexus/web/static/js/app.js)
+- [web/static/css/styles.css](../web/static/css/styles.css)
+- [web/index.html](../web/index.html)
+- [web/static/js/app.js](../web/static/js/app.js)
 
 ### Key Improvements
 - **Typography & Sizing:** Page titles `27px`, section headings `20px`, card headings `18.5px`, body/inputs/sidebar `15px`, secondary `14px`, table headers `13px`, table content `14px`, buttons `42px` (`btn-sm` `38px`, `btn-xs` `34px`), badges `12px`, KPI numbers `35px`, sidebar width `274px` with `20px` icons, panel padding `22–24px`, table row padding `12px 11px` (`>= 50px` rows).
@@ -121,12 +121,12 @@ Retained the exact requested sections with active left-border indicators and liv
 ### Refinement 2.0 Verification
 - **Static & CSP audit:** `MISSING_DOM_IDS: []`, `KEYDOWN: 1`, `ARCTIC2_STATIC_AUDIT_OK` (zero gradients, zero `backdrop-filter`, zero inline styles/scripts, zero unsafe DOM sinks).
 - **Browser JS & visual QA (Firefox `162.0.1` headless):**
-  - [arctic2_dashboard_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic2_dashboard_1366.png)
-  - [arctic2_dashboard_1920.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic2_dashboard_1920.png)
-  - [arctic2_boards_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic2_boards_1366.png)
-  - [arctic2_upload_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic2_upload_1366.png)
-  - [arctic2_jobs_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic2_jobs_1366.png)
-  - [arctic2_tablet_dashboard.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/arctic2_tablet_dashboard.png)
+  - [arctic2_dashboard_1366.png](ui-screenshots/arctic2_dashboard_1366.png)
+  - [arctic2_dashboard_1920.png](ui-screenshots/arctic2_dashboard_1920.png)
+  - [arctic2_boards_1366.png](ui-screenshots/arctic2_boards_1366.png)
+  - [arctic2_upload_1366.png](ui-screenshots/arctic2_upload_1366.png)
+  - [arctic2_jobs_1366.png](ui-screenshots/arctic2_jobs_1366.png)
+  - [arctic2_tablet_dashboard.png](ui-screenshots/arctic2_tablet_dashboard.png)
 - **Automated regression suite (including TLS+WSS E2E reservation, upload, logs, HW confirm, release):**
   - `/usr/bin/python3 -m unittest discover -s /home/sahiln/fpga-nexus/tests -v` -> **`Ran 101 tests in 121.957s — OK`**
 - **Live server (`10.240.158.21:8443`):** `/` (`30647` B), `styles.css` (`37023` B), `api.js` (`6340` B), `app.js` (`68991` B) all HTTP `200`, `CSP: True`, `XFO: DENY`; `gw-local-01` `online` (`16:28:32`) and `pynq_z2` live-detected (`xc7z020`, `operational`).
@@ -139,20 +139,20 @@ Retained the exact requested sections with active left-border indicators and liv
 > **Context note:** Applied cleanly on top of `HEAD` (`e8d10d3`, separated User/Admin portals committed earlier) without modifying auth/roles, database schema, gateway detection, USB-JTAG programming, network configuration, or historical Git tags (`pre-portal-separation-baseline` `429a0f2` and earlier tags remain intact).
 
 ### Files Modified / Added
-- [web/index.html](file:///home/sahiln/fpga-nexus/web/index.html):
+- [web/index.html](../web/index.html):
   - Added compact `#last-submission-card` inside `#u-view-upload` above the live validation/programming checklist (`Job ID`, `Target Board`, `Bitstream`, `Submitted`, status badge, dismissable failed-attempt / network-interruption alert, and `View Job & Logs` link).
   - Added consistent `?v=20261223.1` cache-busting query parameters to `/static/css/styles.css`, `/static/js/api.js`, `/static/js/admin.js`, and `/static/js/app.js`.
-- [web/static/css/styles.css](file:///home/sahiln/fpga-nexus/web/static/css/styles.css):
+- [web/static/css/styles.css](../web/static/css/styles.css):
   - Added `.last-sub-card` status border treatments (`status-active`, `status-programmed`, `status-failed`, `status-interrupted`), `.last-sub-grid` (full-width Bitstream & Submitted rows so long `.bit` filenames do not wrap mid-extension), and `.inline-alert.warn`.
-- [web/static/js/app.js](file:///home/sahiln/fpga-nexus/web/static/js/app.js):
+- [web/static/js/app.js](../web/static/js/app.js):
   - Persists `lastSubmittedJobId` per user in `sessionStorage` (`fpga_nexus_last_job_<user_id>`), cleared on logout and reconciled strictly against the authenticated user's `/api/v1/jobs` response.
   - Preserves last-submission state when switching between `Upload & Program` and `My Jobs` (or reloading the browser tab) using existing polling (`2s`).
   - Handles rejected uploads (`4xx`/`5xx`), upload network interruptions (`status === 0`), and background refresh interruptions (`state.pollError`) without ever prematurely marking gateway validation or programming successful.
-- [tests/test_ui_refinements_and_local_gw.py](file:///home/sahiln/fpga-nexus/tests/test_ui_refinements_and_local_gw.py):
+- [tests/test_ui_refinements_and_local_gw.py](../tests/test_ui_refinements_and_local_gw.py):
   - Verifies consistent asset versions, HTTP `200`, `CSP`, and preserved `Cache-Control` headers (`no-cache` for `/`, `public, max-age=300` for CSS/JS).
   - Verifies last-submission DOM IDs and per-user storage/error-state wiring.
   - Verifies `server/main.py` `--with-local-gateway` address mapping (`0.0.0.0` → `127.0.0.1`, `::` → `::1`), exit code `2` on missing token file, and live isolated loopback startup, gateway connect, and clean `SIGTERM` shutdown (RC `0`).
-- [lastsub_upload_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/lastsub_upload_1366.png): headless Firefox visual verification at `1366×940`.
+- [lastsub_upload_1366.png](ui-screenshots/lastsub_upload_1366.png): headless Firefox visual verification at `1366×940`.
 
 ### Verification Results
 - **Static & CSP audit:** `MISSING_DOM_IDS: []`, `DUP_HTML_IDS: []`, `UNSAFE_JS: []`, `CSS_BRACES: 0`, `HTML_CSP_BAD: []`, all 4 asset URLs versioned `?v=20261223.1`.
@@ -185,5 +185,5 @@ Retained the exact requested sections with active left-border indicators and liv
 - **UI & Browser QA:**
   - `My Projects`: optional multi-file `.bit` drag-and-drop during project creation, `Files` count column, and dedicated `Bitstream Files` panel with multi-file append upload, progress bar, full metadata table, `Select to Program`, and `Delete`.
   - `Upload & Program`: 5-step library workflow (`1. Select FPGA Board` → `2. Select Project` → `3. Display Project Bitstreams` → `4. Select Bitstream` → `5. Upload & Program`) with verbatim empty-project message + link to `My Projects`.
-  - Screenshots inspected in headless Firefox `162.0.1`: [bitlib_projects_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/bitlib_projects_1366.png), [bitlib_upload_selected_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/bitlib_upload_selected_1366.png), [bitlib_upload_empty_1366.png](file:///home/sahiln/fpga-nexus/docs/ui-screenshots/bitlib_upload_empty_1366.png).
+  - Screenshots inspected in headless Firefox `162.0.1`: [bitlib_projects_1366.png](ui-screenshots/bitlib_projects_1366.png), [bitlib_upload_selected_1366.png](ui-screenshots/bitlib_upload_selected_1366.png), [bitlib_upload_empty_1366.png](ui-screenshots/bitlib_upload_empty_1366.png).
 - **Tests:** Full discovery suite ran `119` tests (`115/119` on initial run; fixed sibling `project_artifacts_dir` location so 3 existing tests verifying empty `bitstreams_dir` pass verbatim, and fixed raw TLS socket teardown in the truncated-upload test). Re-running all 3 affected modules (`test_m11_m12_web_api`, `test_security_sqli_hardening`, `test_project_bitstream_library`), `test_8_9_10`, and `test_step_e_bitstream_retention` passed **100%** (**119/119 effective PASS**).

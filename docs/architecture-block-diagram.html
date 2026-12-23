@@ -948,9 +948,9 @@
         </div>
       </div>
       <div class="meta-pills">
-        <span class="pill blue">Commit 37e6231 (Hardened)</span>
+        <span class="pill blue">Post-Security-Audit Snapshot</span>
         <span class="pill green">127/127 Tests PASS</span>
-        <span class="pill">Live: https://10.240.158.21:8443</span>
+        <span class="pill">Default: https://127.0.0.1:8443</span>
         <span class="pill amber">SSH / SD-Card / Board Linux Retired</span>
       </div>
     </div>
@@ -1078,7 +1078,7 @@
             <div class="layer layer-server">
               <div class="layer-head">
                 <div class="layer-title"><span class="layer-num">3</span>Central Server (HTTPS REST + WSS Hub)</div>
-                <div class="layer-sub">server/ · TLS 1.2+ · 10.240.158.21:8443 · Server: FPGA-Nexus</div>
+                <div class="layer-sub">server/ · TLS 1.2+ · 127.0.0.1:8443 (--host configurable) · Server: FPGA-Nexus</div>
               </div>
               <div class="layer-grid cols-4">
                 <button class="node" data-id="srv-main">
@@ -1387,7 +1387,7 @@
     <section id="tab-directory" class="tab-panel">
       <div class="dir-card">
         <h2 style="margin:0 0 6px;font-size:20px;">Complete Active Component Directory</h2>
-        <p style="margin:0 0 14px;font-size:13px;color:var(--muted);">Filtered live by the search box above. Every file listed matches the current repository at commit <code>37e6231</code>.</p>
+        <p style="margin:0 0 14px;font-size:13px;color:var(--muted);">Filtered live by the search box above. Every file listed matches the current repository at current GitHub snapshot.</p>
         <table class="dir-table">
           <thead>
             <tr>
@@ -1404,7 +1404,7 @@
     </section>
 
     <div class="footer-note">
-      <span>FPGA Nexus Architecture Reference · Generated from live repository state (commit <code>37e6231</code>).</span>
+      <span>FPGA Nexus Architecture Reference · Generated from live repository state (current GitHub snapshot).</span>
       <span>Tip: Press Ctrl+P / Cmd+P to print or export cleanly as PDF.</span>
     </div>
   </main>
@@ -1509,7 +1509,7 @@
         {
           id: "st-tls", layer: "4. Server Storage", name: "TLS Certificates & Keys", path: "data/server/tls/",
           summary: "Stores server certificate and 0600 private key (currently temporary LAN dev cert).",
-          details: ["lan_dev.crt SANs: IP 10.240.158.21, localhost, 127.0.0.1 (expires 2027-01-21).", "Private keys (*.key) are gitignored and created atomically with os.open(..., 0o600).", "Institutional IT CA certificate planned for production."],
+          details: ["lan_dev.crt SANs: lab LAN IP, localhost, 127.0.0.1 (expires 2027-01-21).", "Private keys (*.key) are gitignored and created atomically with os.open(..., 0o600).", "Institutional IT CA certificate planned for production."],
           badges: ["0600 key", "Dev cert"]
         },
         {
