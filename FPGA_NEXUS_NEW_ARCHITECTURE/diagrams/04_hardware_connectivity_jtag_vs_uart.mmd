@@ -1,0 +1,4 @@
+flowchart LR
+    GW["Ubuntu Gateway PC (openFPGALoader 0.12.0)"] -->|Micro-USB J14 PROG/UART| FT["FTDI FT2232H (0403:6010)"]
+    FT -->|Channel A: TCK/TDI/TDO/TMS| JTAG["Zynq JTAG Chain: ARM 0x4ba00477 + XC7Z020 0x3727093"]
+    FT -.->|Channel B: TX/RX /dev/ttyUSBx| UART["PS UART0 Serial Only (NOT Programming)"]

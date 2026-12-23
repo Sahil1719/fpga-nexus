@@ -1,0 +1,3 @@
+flowchart LR
+    UI["Browser SPA (web/)"] <-->|HTTPS REST /api/v1/*| SRV["NexusServer :8443"]
+    GW["Gateway Agent"] <-->|Outbound WSS /ws/gateway + HTTPS .bit| SRV

@@ -1,0 +1,6 @@
+flowchart LR
+    H["Host PC (Yosys 0.71 / nextpnr / fpga-as)"] -->|.bit file| W["FPGA Nexus Website (web/ SPA)"]
+    W -->|HTTPS REST /api/v1/*| S["Central Server (:8443 TLS 1.2+)"]
+    S --> DB[("SQLite WAL + bitstreams/")]
+    G["Ubuntu Gateway PC (HP 280 Pro G4)"] -->|Outbound WSS + HTTPS| S
+    G -->|USB-JTAG 0403:6010 openFPGALoader| F["PYNQ-Z2 XC7Z020 (No SD / No Linux / No ETH)"]

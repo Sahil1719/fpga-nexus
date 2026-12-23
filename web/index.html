@@ -1,0 +1,1505 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FPGA Nexus — Remote FPGA Laboratory</title>
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261223.2">
+</head>
+<body>
+  <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Confirmation Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-card">
+      <h3 id="confirm-title">Confirm Action</h3>
+      <p id="confirm-message" class="muted"></p>
+      <div class="modal-actions">
+        <button id="confirm-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="confirm-ok" class="btn btn-danger btn-sm" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Project Modal (User Portal) -->
+  <div id="edit-project-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="edit-proj-title">
+    <div class="modal-card modal-wide">
+      <h3 id="edit-proj-title">Edit Project</h3>
+      <form id="edit-project-form" class="form-stack">
+        <input id="edit-proj-id" type="hidden">
+        <label class="field">
+          <span>Project Name</span>
+          <input id="edit-proj-name" type="text" minlength="2" maxlength="80" required>
+        </label>
+        <label class="field">
+          <span>Associated Board Model</span>
+          <select id="edit-proj-board" required></select>
+        </label>
+        <label class="field">
+          <span>Description</span>
+          <textarea id="edit-proj-desc" rows="3" maxlength="400"></textarea>
+        </label>
+        <div id="edit-project-error" class="inline-alert hidden" role="alert"></div>
+        <div class="modal-actions">
+          <button id="edit-proj-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+          <button id="edit-proj-save" class="btn btn-primary btn-sm" type="submit">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Maintenance Modal (Admin Portal) -->
+  <div id="maint-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="maint-title">
+    <div class="modal-card modal-wide">
+      <h3 id="maint-title">Set Board Maintenance Mode</h3>
+      <form id="maint-form" class="form-stack">
+        <input id="maint-board-id" type="hidden">
+        <p id="maint-desc" class="muted small"></p>
+        <label class="field">
+          <span>Maintenance Note (visible to users)</span>
+          <input id="maint-note" type="text" maxlength="200" placeholder="e.g. Scheduled USB-JTAG cable inspection">
+        </label>
+        <div id="maint-error" class="inline-alert hidden" role="alert"></div>
+        <div class="modal-actions">
+          <button id="maint-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+          <button id="maint-save" class="btn btn-primary btn-sm" type="submit">Enable Maintenance</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Admin User Detail Modal -->
+  <div id="admin-user-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="adm-u-title">
+    <div class="modal-card modal-xl">
+      <div class="modal-head-row">
+        <div>
+          <h3 id="adm-u-title">User Details</h3>
+          <p id="adm-u-sub" class="muted small mono"></p>
+        </div>
+        <button id="adm-u-close" class="btn btn-ghost btn-xs" type="button">Close</button>
+      </div>
+      <div id="adm-u-meta" class="spec-grid mb-12"></div>
+      <div class="modal-scroll">
+        <h4 class="sub-heading">Recent Reservations</h4>
+        <div class="table-wrap mb-12">
+          <table>
+            <thead>
+              <tr>
+                <th>Board</th>
+                <th>Status</th>
+                <th>Start</th>
+                <th>Expiry</th>
+              </tr>
+            </thead>
+            <tbody id="adm-u-res-tbody"></tbody>
+          </table>
+        </div>
+        <h4 class="sub-heading">Recent Programming Jobs</h4>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Job ID</th>
+                <th>Board</th>
+                <th>Bitstream</th>
+                <th>Status</th>
+                <th>HW Check</th>
+                <th>Submitted</th>
+              </tr>
+            </thead>
+            <tbody id="adm-u-jobs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Common Authentication View -->
+  <div id="auth-view" class="auth-shell">
+    <div class="auth-layout">
+      <div class="auth-hero">
+        <div class="brand-mark">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="6" width="12" height="12" rx="1.5"/>
+              <rect x="9.5" y="9.5" width="5" height="5" rx="0.5"/>
+              <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>
+            </svg>
+          </div>
+          <div>
+            <h1>FPGA Nexus</h1>
+            <p>Remote Hardware Laboratory &amp; Programming Platform</p>
+          </div>
+        </div>
+
+        <h2 class="hero-headline">Controlled access to physical FPGA hardware.</h2>
+        <p class="hero-copy">
+          Compile Xilinx <code>.bit</code> files on your local workstation, reserve verified
+          lab boards, submit SHA-256 validated programming jobs, and review execution logs
+          through dedicated User and Administrator portals.
+        </p>
+
+        <div class="arch-flow" aria-label="Architecture Flow">
+          <span class="arch-node">Host PC (.bit)</span>
+          <span class="arch-sep" aria-hidden="true">→</span>
+          <span class="arch-node active">Nexus Server</span>
+          <span class="arch-sep" aria-hidden="true">→</span>
+          <span class="arch-node">Gateway Agent</span>
+          <span class="arch-sep" aria-hidden="true">→</span>
+          <span class="arch-node">USB-JTAG FPGA</span>
+        </div>
+
+        <div class="spec-list">
+          <div class="spec-item">
+            <strong>Host-Side Synthesis</strong>
+            <span>Bitstreams are generated locally; neither server nor gateway runs RTL builds.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Direct USB-JTAG Control</strong>
+            <span>Managed via <code>openFPGALoader</code> over FTDI FT2232H with per-board FIFO locking.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Live Hardware Truth</strong>
+            <span>Boards report <code>AVAILABLE</code> only when physical detection and verification pass.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Role-Separated Portals</strong>
+            <span>Standard users and administrators share one login and route strictly by backend role.</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="auth-card">
+        <div class="auth-card-head">
+          <h2 id="auth-heading">Sign in</h2>
+          <p id="auth-sub">Enter your FPGA Nexus account credentials</p>
+        </div>
+
+        <div class="auth-tabs" role="tablist">
+          <button id="tab-login" class="tab-btn active" type="button" role="tab" aria-selected="true" data-auth-tab="login">Sign In</button>
+          <button id="tab-register" class="tab-btn" type="button" role="tab" aria-selected="false" data-auth-tab="register">Register</button>
+        </div>
+
+        <form id="auth-form" autocomplete="off" novalidate>
+          <label class="field">
+            <span>Username</span>
+            <input id="auth-username" type="text" minlength="3" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{2,47}" placeholder="e.g. alice" required>
+            <small class="field-hint">3–48 ASCII chars: letters, digits, <code>_</code>, <code>-</code>, <code>.</code></small>
+          </label>
+          <div id="auth-reg-fields" class="hidden mt-12">
+            <label class="field">
+              <span>Full Name (Optional)</span>
+              <input id="auth-fullname" type="text" maxlength="80" placeholder="e.g. Alice Sharma">
+            </label>
+            <label class="field mt-12">
+              <span>Email (Optional)</span>
+              <input id="auth-email" type="email" maxlength="120" placeholder="e.g. alice@example.edu">
+            </label>
+          </div>
+          <label class="field mt-12">
+            <span>Password</span>
+            <div class="pw-wrap">
+              <input id="auth-password" type="password" minlength="8" placeholder="Minimum 8 characters" required>
+              <button id="btn-toggle-pw" class="pw-toggle" type="button" aria-label="Show password">Show</button>
+            </div>
+            <div id="pw-strength-wrap" class="pw-strength hidden">
+              <div class="pw-bar"><div id="pw-bar-fill" class="pw-bar-fill"></div></div>
+              <small id="pw-strength-label" class="field-hint">Use 12+ chars with mixed case, digits &amp; symbols</small>
+            </div>
+          </label>
+          <div id="auth-info" class="banner info hidden mt-12" role="status"></div>
+          <div id="auth-error" class="inline-alert hidden mt-12" role="alert"></div>
+          <button id="auth-submit" class="btn btn-primary btn-block mt-12" type="submit">Sign In</button>
+        </form>
+
+        <div class="auth-meta">
+          <span>TLS 1.2+ Control Channel</span>
+          <span>USB-JTAG Mode</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       USER PORTAL (role = user — zero internal gateway diagnostics)
+       ====================================================================== -->
+  <div id="user-portal" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo sm" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="6" width="12" height="12" rx="1.5"/>
+            <rect x="9.5" y="9.5" width="5" height="5" rx="0.5"/>
+            <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">FPGA Nexus</div>
+          <div class="brand-sub">User Portal</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="User Navigation">
+        <div class="nav-group-label">Workspace</div>
+        <button class="nav-item active" type="button" data-user-view="dashboard">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span class="nav-label">Dashboard</span>
+        </button>
+        <button class="nav-item" type="button" data-user-view="boards">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1.5"/><rect x="8.5" y="8.5" width="7" height="7" rx="0.5"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
+          <span class="nav-label">Explore Boards</span>
+          <span id="u-nav-boards-count" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" type="button" data-user-view="projects">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span class="nav-label">My Projects</span>
+        </button>
+        <button class="nav-item" type="button" data-user-view="upload">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+          <span class="nav-label">Upload &amp; Program</span>
+        </button>
+        <button class="nav-item" type="button" data-user-view="jobs">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
+          <span class="nav-label">My Jobs</span>
+          <span id="u-nav-jobs-count" class="nav-count hidden">0</span>
+        </button>
+        <div class="nav-group-label">Account</div>
+        <button class="nav-item" type="button" data-user-view="account">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/></svg>
+          <span class="nav-label">My Account</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="user-avatar" id="u-avatar">U</div>
+          <div class="user-meta">
+            <div id="u-display-name" class="user-name">user</div>
+            <div id="u-display-role" class="user-role">user</div>
+          </div>
+        </div>
+        <button id="u-btn-logout" class="btn btn-ghost btn-sm btn-block" type="button">Sign Out</button>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-title-wrap">
+          <h2 id="u-page-title">Dashboard</h2>
+          <p id="u-page-subtitle">Your reservations, FPGA boards, projects, and programming activity</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="status-group" role="status" aria-live="polite">
+            <span id="u-conn-dot" class="status-dot ok"></span>
+            <span class="status-k">Service</span>
+            <span id="u-conn-text">Connected</span>
+          </div>
+          <button id="u-btn-refresh" class="btn btn-secondary btn-sm" type="button" title="Refresh workspace">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>Refresh</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content">
+        <div id="u-maint-banner" class="banner warn hidden">
+          <strong>Platform Maintenance Mode:</strong> New board reservations and programming job submissions are temporarily paused by an administrator.
+        </div>
+
+        <!-- User Dashboard -->
+        <section id="u-view-dashboard" class="view-section">
+          <div class="kpi-grid kpi-grid-5">
+            <div class="kpi-card kpi-detected">
+              <div class="kpi-label">Available Boards</div>
+              <div id="u-kpi-avail" class="kpi-value">0</div>
+              <div id="u-kpi-avail-sub" class="kpi-sub">Ready to reserve</div>
+            </div>
+            <div class="kpi-card kpi-reservations">
+              <div class="kpi-label">Current Reservation</div>
+              <div id="u-kpi-res" class="kpi-value kpi-value-sm">None</div>
+              <div id="u-kpi-res-sub" class="kpi-sub">Reserve a board to upload</div>
+            </div>
+            <div class="kpi-card kpi-registered">
+              <div class="kpi-label">Submitted Jobs</div>
+              <div id="u-kpi-jobs" class="kpi-value">0</div>
+              <div id="u-kpi-jobs-sub" class="kpi-sub">0 in progress</div>
+            </div>
+            <div class="kpi-card kpi-jobs">
+              <div class="kpi-label">Succeeded</div>
+              <div id="u-kpi-ok" class="kpi-value ok">0</div>
+              <div class="kpi-sub">Completed cleanly</div>
+            </div>
+            <div class="kpi-card kpi-danger">
+              <div class="kpi-label">Failed</div>
+              <div id="u-kpi-fail" class="kpi-value">0</div>
+              <div class="kpi-sub">Check logs for detail</div>
+            </div>
+          </div>
+
+          <div class="quick-actions-bar">
+            <span class="quick-label">Quick actions</span>
+            <div class="btn-row">
+              <button class="btn btn-primary btn-sm" type="button" data-user-goto="boards">Explore Boards</button>
+              <button class="btn btn-secondary btn-sm" type="button" data-user-goto="upload">Upload Bitstream</button>
+              <button class="btn btn-ghost btn-sm" type="button" data-user-goto="projects">Manage Projects</button>
+            </div>
+          </div>
+
+          <div class="panel-grid-2">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Recent Projects</h3>
+                  <p>Your saved host-built FPGA design metadata</p>
+                </div>
+                <button class="btn btn-ghost btn-xs" type="button" data-user-goto="projects">My Projects</button>
+              </div>
+              <div id="u-dash-projects" class="stack"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Available Hardware</h3>
+                  <p>Boards currently online and ready for reservation</p>
+                </div>
+                <button class="btn btn-ghost btn-xs" type="button" data-user-goto="boards">Explore All</button>
+              </div>
+              <div id="u-dash-boards" class="stack"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Recent Programming Activity</h3>
+                <p>Latest bitstream submissions from your account</p>
+              </div>
+              <button class="btn btn-ghost btn-xs" type="button" data-user-goto="jobs">View My Jobs</button>
+            </div>
+            <div id="u-dash-jobs-empty" class="hidden"></div>
+            <div id="u-dash-jobs-wrap" class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Job ID</th>
+                    <th>Board</th>
+                    <th>Bitstream</th>
+                    <th>Submitted</th>
+                    <th>Status</th>
+                    <th>Duration</th>
+                    <th>HW Check</th>
+                  </tr>
+                </thead>
+                <tbody id="u-dash-jobs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Explore Boards (User — physical detected boards only, zero internal diagnostics) -->
+        <section id="u-view-boards" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Explore FPGA Boards</h3>
+                <p>Only physically connected lab boards are displayed. Reserve an available board to upload and program your bitstream.</p>
+              </div>
+              <label class="inline-field">
+                <span>Reservation Duration</span>
+                <select id="u-reserve-ttl">
+                  <option value="300">5 min</option>
+                  <option value="900">15 min</option>
+                  <option value="1800" selected>30 min</option>
+                  <option value="3600">60 min</option>
+                </select>
+              </label>
+            </div>
+            <div id="u-boards-grid" class="board-grid"></div>
+          </div>
+        </section>
+
+        <!-- My Projects -->
+        <section id="u-view-projects" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Create New Project</h3>
+                <p>Organize host-synthesized FPGA designs and optionally attach one or more permanent <code>.bit</code> files.</p>
+              </div>
+            </div>
+            <form id="u-project-form" class="form-grid-3">
+              <label class="field">
+                <span>Project Name</span>
+                <input id="proj-name" type="text" minlength="2" maxlength="80" placeholder="e.g. PYNQ LED Blink v1" required>
+              </label>
+              <label class="field">
+                <span>Supported Board Model</span>
+                <select id="proj-board" required></select>
+              </label>
+              <label class="field form-span-full">
+                <span>Description</span>
+                <textarea id="proj-desc" rows="2" maxlength="400" placeholder="Clock frequency, pin constraints, expected LED/output behavior..."></textarea>
+              </label>
+              <div class="field form-span-full">
+                <span>Initial Bitstream Files (Optional)</span>
+                <div id="proj-create-dropzone" class="dropzone dropzone-compact" tabindex="0">
+                  <input id="proj-create-files" type="file" accept=".bit" multiple>
+                  <div class="dropzone-icon sm" aria-hidden="true">
+                    <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+                  </div>
+                  <p><strong>Drop one or more <code>.bit</code> files here</strong> or click to browse</p>
+                  <p class="muted small">You can also create the project empty and upload bitstreams later</p>
+                </div>
+                <div id="proj-create-file-list" class="queued-file-list hidden"></div>
+              </div>
+              <div id="project-error" class="inline-alert hidden form-span-full" role="alert"></div>
+              <div class="form-span-full">
+                <button id="btn-create-project" class="btn btn-primary btn-sm" type="submit">Create Project</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>My Projects</h3>
+                <p>Click <strong>Manage Files</strong> on any project to view or add persistent bitstream files.</p>
+              </div>
+              <input id="project-search" class="search-input" type="search" placeholder="Filter projects... (/)" aria-label="Filter projects">
+            </div>
+            <div id="projects-empty" class="hidden"></div>
+            <div id="projects-table-wrap" class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Board Model</th>
+                    <th>FPGA Part</th>
+                    <th>Files</th>
+                    <th>Last Bitstream</th>
+                    <th>Description</th>
+                    <th>Created</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="projects-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Project Details & Persistent Bitstream Files Section -->
+          <div id="proj-files-panel" class="panel hidden">
+            <div class="panel-head">
+              <div>
+                <h3 id="proj-files-title">Bitstream Files</h3>
+                <p id="proj-files-meta" class="mono small"></p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-proj-files-use" class="btn btn-primary btn-xs" type="button">Program from Project</button>
+                <button id="btn-proj-files-close" class="btn btn-ghost btn-xs" type="button">Close</button>
+              </div>
+            </div>
+            <p id="proj-files-desc" class="muted small mb-12"></p>
+
+            <div id="proj-add-dropzone" class="dropzone dropzone-compact mb-12" tabindex="0">
+              <input id="proj-add-files" type="file" accept=".bit" multiple>
+              <div class="dropzone-icon sm" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+              </div>
+              <p><strong>Add more <code>.bit</code> files to this project</strong> or click to browse</p>
+              <p class="muted small">Existing files are never overwritten; duplicate filenames receive unique internal IDs</p>
+            </div>
+
+            <div id="proj-upload-progress-wrap" class="progress-wrap hidden mb-12" aria-live="polite">
+              <div class="progress-meta">
+                <span id="proj-upload-progress-label">Uploading bitstream…</span>
+                <span id="proj-upload-progress-pct" class="mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="proj-upload-progress-fill" class="progress-fill"></div>
+              </div>
+            </div>
+            <div id="proj-files-error" class="inline-alert hidden mb-12" role="alert"></div>
+
+            <div id="proj-artifacts-empty" class="hidden"></div>
+            <div id="proj-artifacts-table-wrap" class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Filename</th>
+                    <th>Size</th>
+                    <th>Uploaded</th>
+                    <th>File Type</th>
+                    <th>Status</th>
+                    <th>SHA-256</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="proj-artifacts-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Upload & Program (5-Step Project Bitstream Library Workflow) -->
+        <section id="u-view-upload" class="view-section hidden">
+          <div id="upload-ready-banner" class="banner warn">Loading board reservation status…</div>
+
+          <div class="panel-grid-upload">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Program FPGA from Project Library</h3>
+                  <p>Select a board, project, and saved bitstream file to start programming without re-uploading.</p>
+                </div>
+              </div>
+              <form id="upload-form" class="form-stack" novalidate>
+                <div class="step-block">
+                  <div class="step-block-head">
+                    <span class="step-num">1</span>
+                    <strong>Select FPGA Board</strong>
+                  </div>
+                  <div class="step-inline-row">
+                    <select id="upload-board" required></select>
+                    <button id="btn-upload-reserve-board" class="btn btn-secondary btn-sm hidden" type="button">Reserve Board</button>
+                  </div>
+                  <small id="upload-reservation-info" class="field-hint">Choose an available or reserved physical board.</small>
+                </div>
+
+                <div class="step-block">
+                  <div class="step-block-head">
+                    <span class="step-num">2</span>
+                    <strong>Select Project</strong>
+                  </div>
+                  <select id="upload-project">
+                    <option value="">Select a project…</option>
+                  </select>
+                  <small id="upload-project-info" class="field-hint">Pick the project that stores your compiled .bit file.</small>
+                </div>
+
+                <div class="step-block">
+                  <div class="step-block-head">
+                    <span class="step-num">3 &amp; 4</span>
+                    <strong>Project Bitstreams — Select One File</strong>
+                  </div>
+                  <div id="upload-artifacts-empty" class="empty-state-compact hidden">
+                    <p id="upload-artifacts-empty-msg" class="muted small"></p>
+                    <button id="btn-go-project-files" class="btn btn-secondary btn-xs hidden" type="button">Open Project in My Projects</button>
+                  </div>
+                  <div id="upload-artifacts-list" class="artifact-radio-list" role="radiogroup" aria-label="Select a saved bitstream file"></div>
+                </div>
+
+                <div id="upload-error" class="inline-alert hidden" role="alert"></div>
+
+                <div class="btn-row">
+                  <button id="btn-submit-job" class="btn btn-primary" type="submit" disabled>Upload &amp; Program</button>
+                  <button class="btn btn-secondary" type="button" data-user-goto="boards">Explore Boards</button>
+                  <button class="btn btn-ghost" type="button" data-user-goto="projects">My Projects</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Live Programming Pipeline</h3>
+                  <p>Stages update strictly after backend confirmation.</p>
+                </div>
+                <button id="btn-inspect-last-job" class="btn btn-ghost btn-xs hidden" type="button">View Job &amp; Logs</button>
+              </div>
+              <div id="last-submission-card" class="last-sub-card hidden" aria-live="polite">
+                <div class="last-sub-head">
+                  <span class="last-sub-title">Last Submission</span>
+                  <div class="btn-row">
+                    <span id="last-sub-badge" class="badge badge-muted">Pending</span>
+                    <button id="btn-dismiss-failed-attempt" class="btn btn-ghost btn-xs hidden" type="button">Dismiss</button>
+                  </div>
+                </div>
+                <div class="last-sub-grid">
+                  <div class="spec-cell">
+                    <span>Job ID</span>
+                    <strong id="last-sub-id" class="mono">-</strong>
+                  </div>
+                  <div class="spec-cell">
+                    <span>Target Board</span>
+                    <strong id="last-sub-board" class="mono">-</strong>
+                  </div>
+                  <div class="spec-cell">
+                    <span>Bitstream</span>
+                    <strong id="last-sub-file">-</strong>
+                  </div>
+                  <div class="spec-cell">
+                    <span>Submitted</span>
+                    <strong id="last-sub-time" class="mono">-</strong>
+                  </div>
+                </div>
+                <div id="last-sub-alert" class="inline-alert hidden mt-8" role="status"></div>
+              </div>
+              <ul id="validation-stages" class="validation-stages" aria-label="Validation and programming pipeline">
+                <li class="v-stage"><span>1. Board &amp; reservation verified</span><span id="stage-1" class="badge badge-muted">Pending</span></li>
+                <li class="v-stage"><span>2. Project &amp; artifact selected</span><span id="stage-2" class="badge badge-muted">Pending</span></li>
+                <li class="v-stage"><span>3. Server-side validation</span><span id="stage-3" class="badge badge-muted">Pending</span></li>
+                <li class="v-stage"><span>4. Gateway validation</span><span id="stage-4" class="badge badge-muted">Pending</span></li>
+                <li class="v-stage"><span>5. Programming execution</span><span id="stage-5" class="badge badge-muted">Pending</span></li>
+                <li class="v-stage"><span>6. Result reporting</span><span id="stage-6" class="badge badge-muted">Pending</span></li>
+              </ul>
+              <p id="pipeline-note" class="muted small mt-12">Select a reserved board, project, and saved bitstream file to program.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- My Jobs -->
+        <section id="u-view-jobs" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>My Programming Jobs</h3>
+                <p>Auto-refreshes every 2 s while jobs are queued or running. Select a row to inspect logs and confirm hardware behavior.</p>
+              </div>
+              <span id="job-poll-badge" class="badge badge-muted">Auto-poll: Idle</span>
+            </div>
+
+            <div class="filter-bar">
+              <div class="pill-group" role="group" aria-label="Filter jobs by status">
+                <button class="filter-pill active" type="button" data-job-filter="all">All</button>
+                <button class="filter-pill" type="button" data-job-filter="active">Active</button>
+                <button class="filter-pill" type="button" data-job-filter="programmed">Programmed</button>
+                <button class="filter-pill" type="button" data-job-filter="failed">Failed</button>
+              </div>
+              <input id="job-search" class="search-input" type="search" placeholder="Search job ID, board, or file... (/)" aria-label="Search jobs">
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Job ID</th>
+                    <th>Board</th>
+                    <th>Bitstream</th>
+                    <th>Submitted</th>
+                    <th>Status</th>
+                    <th>Duration</th>
+                    <th>RC</th>
+                    <th>HW Verification</th>
+                  </tr>
+                </thead>
+                <tbody id="jobs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="job-detail-panel" class="panel hidden">
+            <div class="panel-head">
+              <div>
+                <h3>Job Execution Detail</h3>
+                <p id="job-detail-sub" class="mono small"></p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-cancel-job" class="btn btn-danger btn-xs hidden" type="button">Cancel Job</button>
+                <button id="btn-copy-job-id" class="btn btn-secondary btn-xs" type="button">Copy Job ID</button>
+                <button id="btn-copy-job-sha" class="btn btn-secondary btn-xs" type="button">Copy SHA-256</button>
+                <button id="btn-close-job-detail" class="btn btn-ghost btn-xs" type="button">Close</button>
+              </div>
+            </div>
+
+            <div id="job-detail-meta" class="spec-grid mb-12"></div>
+            <div id="job-stepper" class="stepper mb-12" aria-label="Job lifecycle timeline"></div>
+            <p id="job-status-guide" class="status-guide"></p>
+
+            <div id="hw-confirm-bar" class="banner warn hidden mb-12">
+              <div class="btn-row">
+                <strong>Hardware Verification:</strong>
+                <input id="hw-confirm-note" class="search-input" type="text" maxlength="200" placeholder="Observation note (e.g. LED0 blinking ~1 Hz)">
+                <button id="btn-hw-pass" class="btn btn-primary btn-xs" type="button">Confirm Passed</button>
+                <button id="btn-hw-fail" class="btn btn-danger btn-xs" type="button">Report Failed</button>
+              </div>
+            </div>
+
+            <div class="log-frame">
+              <div class="log-frame-bar">
+                <span class="log-frame-title">Programming Log Output</span>
+                <button id="btn-copy-job-logs" class="btn btn-ghost btn-xs" type="button">Copy Logs</button>
+              </div>
+              <pre id="job-logs-view" class="json-view"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- My Account -->
+        <section id="u-view-account" class="view-section hidden">
+          <div class="panel-grid-2">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Profile Information</h3>
+                  <p>Update your display name and contact email.</p>
+                </div>
+                <span id="acc-status-badge" class="badge badge-pass">Active</span>
+              </div>
+              <div id="acc-meta" class="spec-grid mb-12"></div>
+              <form id="acc-profile-form" class="form-stack">
+                <label class="field">
+                  <span>Full Name</span>
+                  <input id="acc-fullname" type="text" maxlength="80" placeholder="Your full name">
+                </label>
+                <label class="field">
+                  <span>Email</span>
+                  <input id="acc-email" type="email" maxlength="120" placeholder="you@example.edu">
+                </label>
+                <div id="acc-profile-error" class="inline-alert hidden" role="alert"></div>
+                <button id="btn-save-profile" class="btn btn-primary btn-sm" type="submit">Save Profile</button>
+              </form>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Change Password</h3>
+                  <p>Updating your password revokes other active sessions automatically.</p>
+                </div>
+              </div>
+              <form id="acc-pw-form" class="form-stack" autocomplete="off">
+                <label class="field">
+                  <span>Current Password</span>
+                  <input id="acc-pw-current" type="password" required>
+                </label>
+                <label class="field">
+                  <span>New Password</span>
+                  <input id="acc-pw-new" type="password" minlength="8" placeholder="Minimum 8 characters" required>
+                </label>
+                <label class="field">
+                  <span>Confirm New Password</span>
+                  <input id="acc-pw-confirm" type="password" minlength="8" required>
+                </label>
+                <div id="acc-pw-error" class="inline-alert hidden" role="alert"></div>
+                <button id="btn-change-pw" class="btn btn-secondary btn-sm" type="submit">Update Password</button>
+              </form>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       ADMIN PORTAL (role = admin — server-side enforced)
+       ====================================================================== -->
+  <div id="admin-portal" class="app-shell hidden">
+    <aside class="sidebar sidebar-admin">
+      <div class="sidebar-brand">
+        <div class="brand-logo sm brand-logo-admin" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3 4 7v6c0 5 3.5 7.5 8 8 4.5-.5 8-3 8-8V7l-8-4z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">FPGA Nexus</div>
+          <div class="brand-sub"><span class="admin-chip">Admin Console</span></div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Admin Navigation">
+        <div class="nav-group-label">Overview</div>
+        <button class="nav-item active" type="button" data-admin-view="dashboard">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span class="nav-label">Dashboard</span>
+        </button>
+
+        <div class="nav-group-label">Management</div>
+        <button class="nav-item" type="button" data-admin-view="users">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span class="nav-label">Users</span>
+          <span id="a-nav-pending-count" class="nav-count hidden">0</span>
+        </button>
+        <button class="nav-item" type="button" data-admin-view="reservations">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+          <span class="nav-label">Reservations</span>
+        </button>
+        <button class="nav-item" type="button" data-admin-view="hardware">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1.5"/><rect x="8.5" y="8.5" width="7" height="7" rx="0.5"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
+          <span class="nav-label">Hardware</span>
+        </button>
+        <button class="nav-item" type="button" data-admin-view="jobs">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
+          <span class="nav-label">Programming Jobs</span>
+        </button>
+        <button class="nav-item" type="button" data-admin-view="projects">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span class="nav-label">Projects &amp; Files</span>
+        </button>
+
+        <div class="nav-group-label">Governance</div>
+        <button class="nav-item" type="button" data-admin-view="analytics">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6"/><rect x="12" y="8" width="3" height="10"/><rect x="17" y="5" width="3" height="13"/></svg>
+          <span class="nav-label">Analytics</span>
+        </button>
+        <button class="nav-item" type="button" data-admin-view="audit">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7v6c0 5 3.5 7.5 8 8 4.5-.5 8-3 8-8V7l-8-4z"/><path d="m9 12 2 2 4-4"/></svg>
+          <span class="nav-label">Audit &amp; Security</span>
+        </button>
+        <button class="nav-item" type="button" data-admin-view="settings">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="user-avatar" id="a-avatar">A</div>
+          <div class="user-meta">
+            <div id="a-display-name" class="user-name">admin</div>
+            <div class="user-role">administrator</div>
+          </div>
+        </div>
+        <button id="a-btn-logout" class="btn btn-ghost btn-sm btn-block" type="button">Sign Out</button>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-title-wrap">
+          <h2 id="a-page-title">Admin Dashboard</h2>
+          <p id="a-page-subtitle">Platform-wide metrics, hardware diagnostics, users, security audit, and policy controls</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="status-group" role="status">
+            <span id="a-conn-dot" class="status-dot ok"></span>
+            <span class="status-k">API</span>
+            <span id="a-conn-text">Connected</span>
+          </div>
+          <div class="status-group" role="status">
+            <span id="a-gw-dot" class="status-dot"></span>
+            <span class="status-k">Gateway</span>
+            <span id="a-gw-text">None</span>
+          </div>
+          <div class="status-group" role="status">
+            <span id="a-hw-dot" class="status-dot bad"></span>
+            <span class="status-k">Hardware</span>
+            <span id="a-hw-text">Offline</span>
+          </div>
+          <span class="badge badge-info">ADMIN</span>
+          <button id="a-btn-refresh" class="btn btn-secondary btn-sm" type="button">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>Refresh</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- Admin Dashboard (14 real DB-backed stats + SVG charts) -->
+        <section id="a-view-dashboard" class="view-section">
+          <div class="kpi-grid kpi-grid-5">
+            <div class="kpi-card kpi-registered">
+              <div class="kpi-label">Total Users</div>
+              <div id="a-kpi-u-total" class="kpi-value">0</div>
+              <div id="a-kpi-u-sub" class="kpi-sub">0 active · 0 pending</div>
+            </div>
+            <div class="kpi-card kpi-detected">
+              <div class="kpi-label">Active Users</div>
+              <div id="a-kpi-u-active" class="kpi-value ok">0</div>
+              <div id="a-kpi-u-susp" class="kpi-sub">0 suspended</div>
+            </div>
+            <div class="kpi-card kpi-warning">
+              <div class="kpi-label">Pending Registrations</div>
+              <div id="a-kpi-u-pending" class="kpi-value">0</div>
+              <div class="kpi-sub">Awaiting approval</div>
+            </div>
+            <div class="kpi-card kpi-registered">
+              <div class="kpi-label">Physical Boards</div>
+              <div id="a-kpi-b-total" class="kpi-value">0</div>
+              <div id="a-kpi-b-sub" class="kpi-sub">0 avail · 0 res · 0 maint</div>
+            </div>
+            <div class="kpi-card kpi-reservations">
+              <div class="kpi-label">Active Reservations</div>
+              <div id="a-kpi-r-active" class="kpi-value">0</div>
+              <div id="a-kpi-r-sub" class="kpi-sub">0 total recorded</div>
+            </div>
+          </div>
+
+          <div class="kpi-grid kpi-grid-5">
+            <div class="kpi-card kpi-jobs">
+              <div class="kpi-label">Total Jobs</div>
+              <div id="a-kpi-j-total" class="kpi-value">0</div>
+              <div id="a-kpi-j-active" class="kpi-sub">0 running</div>
+            </div>
+            <div class="kpi-card kpi-detected">
+              <div class="kpi-label">Succeeded Jobs</div>
+              <div id="a-kpi-j-ok" class="kpi-value ok">0</div>
+              <div class="kpi-sub">Exit code 0</div>
+            </div>
+            <div class="kpi-card kpi-danger">
+              <div class="kpi-label">Failed Jobs</div>
+              <div id="a-kpi-j-fail" class="kpi-value">0</div>
+              <div class="kpi-sub">Requires inspection</div>
+            </div>
+            <div class="kpi-card kpi-projects">
+              <div class="kpi-label">Avg Program Time</div>
+              <div id="a-kpi-j-avg" class="kpi-value kpi-value-sm">-</div>
+              <div class="kpi-sub">Across timed jobs</div>
+            </div>
+            <div class="kpi-card kpi-projects">
+              <div class="kpi-label">Bitstream Storage</div>
+              <div id="a-kpi-storage" class="kpi-value kpi-value-sm">0 B</div>
+              <div id="a-kpi-storage-sub" class="kpi-sub">0 active · 0 retained</div>
+            </div>
+          </div>
+
+          <div class="panel-grid-2">
+            <div class="panel chart-card">
+              <div class="panel-head">
+                <div>
+                  <h3>Registrations (14 Days)</h3>
+                  <p>New accounts created per day from database records</p>
+                </div>
+              </div>
+              <div id="a-chart-reg" class="chart-box"></div>
+            </div>
+            <div class="panel chart-card">
+              <div class="panel-head">
+                <div>
+                  <h3>Programming Jobs (14 Days)</h3>
+                  <p>Succeeded (green) vs failed (red) submissions per day</p>
+                </div>
+              </div>
+              <div id="a-chart-jobs" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="panel-grid-2">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Board Utilization</h3>
+                  <p>Total programming jobs executed per physical board</p>
+                </div>
+                <button class="btn btn-ghost btn-xs" type="button" data-admin-goto="hardware">Hardware</button>
+              </div>
+              <div id="a-dash-util" class="stack"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Gateway Health Summary</h3>
+                  <p>Authenticated WebSocket agents and heartbeat age</p>
+                </div>
+              </div>
+              <div id="a-dash-gws" class="stack"></div>
+            </div>
+          </div>
+
+          <div class="panel-grid-2">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Recent Failed Programming Jobs</h3>
+                  <p>Latest failures across all users</p>
+                </div>
+                <button class="btn btn-ghost btn-xs" type="button" data-admin-goto="jobs">View Jobs</button>
+              </div>
+              <div id="a-dash-failed" class="stack"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Recent Platform Activity</h3>
+                  <p>Latest audit events recorded by the server</p>
+                </div>
+                <button class="btn btn-ghost btn-xs" type="button" data-admin-goto="audit">Audit Log</button>
+              </div>
+              <div id="a-dash-activity" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Admin User Management -->
+        <section id="a-view-users" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>User Management</h3>
+                <p>Approve pending accounts, suspend/reactivate access, and manage administrator roles with last-admin and self-lockout protection.</p>
+              </div>
+            </div>
+            <div class="filter-bar">
+              <div class="btn-row">
+                <input id="a-user-search" class="search-input" type="search" placeholder="Search username, name, email...">
+                <select id="a-user-status" class="compact-select" aria-label="Filter by status">
+                  <option value="">All statuses</option>
+                  <option value="active">active</option>
+                  <option value="pending">pending</option>
+                  <option value="suspended">suspended</option>
+                </select>
+                <select id="a-user-role" class="compact-select" aria-label="Filter by role">
+                  <option value="">All roles</option>
+                  <option value="user">user</option>
+                  <option value="admin">admin</option>
+                </select>
+              </div>
+              <button id="a-user-apply" class="btn btn-secondary btn-sm" type="button">Filter</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Username</th>
+                    <th>Name / Email</th>
+                    <th>Role</th>
+                    <th>Status</th>
+                    <th>Projects</th>
+                    <th>Active Res</th>
+                    <th>Jobs</th>
+                    <th>Registered</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="a-users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Admin Reservation Management -->
+        <section id="a-view-reservations" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Reservation Management</h3>
+                <p>Inspect platform-wide board reservations, history, and cancel active bookings (audited).</p>
+              </div>
+            </div>
+            <div class="filter-bar">
+              <div class="btn-row">
+                <input id="a-res-user" class="search-input" type="search" placeholder="Filter by username...">
+                <select id="a-res-status" class="compact-select" aria-label="Filter reservation status">
+                  <option value="">All statuses</option>
+                  <option value="active">active</option>
+                  <option value="released">released</option>
+                  <option value="expired">expired</option>
+                  <option value="cancelled">cancelled</option>
+                </select>
+              </div>
+              <button id="a-res-apply" class="btn btn-secondary btn-sm" type="button">Filter</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Board</th>
+                    <th>Start</th>
+                    <th>Expiry</th>
+                    <th>Status</th>
+                    <th>Jobs</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="a-res-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Admin Hardware Management -->
+        <section id="a-view-hardware" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Physical Hardware Diagnostics</h3>
+                <p>Full USB-JTAG probes, FPGA identity verification, gateway association, scan triggers, and maintenance controls.</p>
+              </div>
+            </div>
+            <div id="a-boards-grid" class="board-grid"></div>
+          </div>
+
+          <div id="gateways-panel" class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Registered Gateway Agents</h3>
+                <p>Live outbound WebSocket agents and heartbeat telemetry.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Gateway ID</th>
+                    <th>Name</th>
+                    <th>Status</th>
+                    <th>Socket</th>
+                    <th>Heartbeat Age</th>
+                    <th>Last Heartbeat</th>
+                    <th>Boards</th>
+                  </tr>
+                </thead>
+                <tbody id="a-gws-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Supported Board Profiles (Static Reference)</h3>
+                <p>Configured capability profiles on the server. Does not imply physical attachment.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Board ID</th>
+                    <th>Display Name</th>
+                    <th>FPGA Part</th>
+                    <th>Programming</th>
+                    <th>Access Modes</th>
+                  </tr>
+                </thead>
+                <tbody id="a-profiles-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Admin Programming Job Management -->
+        <section id="a-view-jobs" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>All Programming Jobs</h3>
+                <p>Platform-wide job queue and history with user, board, status, date, and failed-only filters.</p>
+              </div>
+            </div>
+            <div class="filter-bar">
+              <div class="btn-row">
+                <input id="a-job-user" class="search-input compact-input" type="search" placeholder="User...">
+                <input id="a-job-board" class="search-input compact-input" type="search" placeholder="Board ID...">
+                <select id="a-job-status" class="compact-select" aria-label="Job status filter">
+                  <option value="">All statuses</option>
+                  <option value="queued">queued</option>
+                  <option value="dispatched">dispatched</option>
+                  <option value="validating">validating</option>
+                  <option value="programming">programming</option>
+                  <option value="programmed">programmed</option>
+                  <option value="failed">failed</option>
+                  <option value="cancelled">cancelled</option>
+                </select>
+                <input id="a-job-from" class="compact-input" type="date" aria-label="Date from">
+                <input id="a-job-to" class="compact-input" type="date" aria-label="Date to">
+                <label class="checkbox-inline">
+                  <input id="a-job-failed-only" type="checkbox">
+                  <span>Failed only</span>
+                </label>
+              </div>
+              <button id="a-job-apply" class="btn btn-secondary btn-sm" type="button">Apply</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Job ID</th>
+                    <th>User</th>
+                    <th>Board</th>
+                    <th>Bitstream</th>
+                    <th>Submitted</th>
+                    <th>Status</th>
+                    <th>Duration</th>
+                    <th>RC</th>
+                    <th>HW Check</th>
+                  </tr>
+                </thead>
+                <tbody id="a-jobs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="a-job-detail-panel" class="panel hidden">
+            <div class="panel-head">
+              <div>
+                <h3>Job Logs &amp; Error Detail</h3>
+                <p id="a-job-detail-sub" class="mono small"></p>
+              </div>
+              <button id="a-job-detail-close" class="btn btn-ghost btn-xs" type="button">Close</button>
+            </div>
+            <div id="a-job-detail-meta" class="spec-grid mb-12"></div>
+            <div class="log-frame">
+              <div class="log-frame-bar">
+                <span class="log-frame-title">Programming Log Output</span>
+              </div>
+              <pre id="a-job-logs-view" class="json-view"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- Admin Projects & File Management -->
+        <section id="a-view-projects" class="view-section hidden">
+          <div class="kpi-grid kpi-grid-4">
+            <div class="kpi-card kpi-registered">
+              <div class="kpi-label">Disk Used</div>
+              <div id="a-st-bytes" class="kpi-value kpi-value-sm">0 B</div>
+              <div class="kpi-sub">Active + retained + temp</div>
+            </div>
+            <div class="kpi-card kpi-detected">
+              <div class="kpi-label">Active Files</div>
+              <div id="a-st-active" class="kpi-value">0</div>
+              <div class="kpi-sub">Protected from cleanup</div>
+            </div>
+            <div class="kpi-card kpi-projects">
+              <div class="kpi-label">Retained Terminal</div>
+              <div id="a-st-term" class="kpi-value">0</div>
+              <div class="kpi-sub">Subject to retention TTL</div>
+            </div>
+            <div class="kpi-card kpi-reservations">
+              <div class="kpi-label">Temp Uploading</div>
+              <div id="a-st-temp" class="kpi-value">0</div>
+              <div class="kpi-sub">Orphan cleanup applies</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Registered Projects</h3>
+                <p>All user-created projects and owners.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Owner</th>
+                    <th>Board Model</th>
+                    <th>Last Bitstream</th>
+                    <th>Updated</th>
+                  </tr>
+                </thead>
+                <tbody id="a-proj-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Uploaded Bitstream Artifacts</h3>
+                <p>SHA-256 digests, sizes, upload timestamps, and retention status. Raw private bitstream download links are not exposed.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Job ID</th>
+                    <th>Owner</th>
+                    <th>Board</th>
+                    <th>Filename</th>
+                    <th>Size</th>
+                    <th>SHA-256</th>
+                    <th>Uploaded</th>
+                    <th>Artifact State</th>
+                  </tr>
+                </thead>
+                <tbody id="a-art-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Admin Analytics & Reports -->
+        <section id="a-view-analytics" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Export Reports (CSV)</h3>
+                <p>Downloads are authenticated via bearer header and formula-injection neutralized.</p>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-secondary btn-sm" type="button" data-csv-export="users">Users CSV</button>
+                <button class="btn btn-secondary btn-sm" type="button" data-csv-export="jobs">Jobs CSV</button>
+                <button class="btn btn-secondary btn-sm" type="button" data-csv-export="reservations">Reservations CSV</button>
+                <button class="btn btn-secondary btn-sm" type="button" data-csv-export="audit">Audit CSV</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="kpi-grid kpi-grid-5">
+            <div class="kpi-card kpi-registered">
+              <div class="kpi-label">Jobs (24h)</div>
+              <div id="a-an-daily" class="kpi-value">0</div>
+              <div class="kpi-sub">Last 24 hours</div>
+            </div>
+            <div class="kpi-card kpi-registered">
+              <div class="kpi-label">Jobs (7d)</div>
+              <div id="a-an-weekly" class="kpi-value">0</div>
+              <div class="kpi-sub">Last 7 days</div>
+            </div>
+            <div class="kpi-card kpi-registered">
+              <div class="kpi-label">Jobs (30d)</div>
+              <div id="a-an-monthly" class="kpi-value">0</div>
+              <div class="kpi-sub">Last 30 days</div>
+            </div>
+            <div class="kpi-card kpi-reservations">
+              <div class="kpi-label">Avg Reservation</div>
+              <div id="a-an-avg-res" class="kpi-value kpi-value-sm">-</div>
+              <div class="kpi-sub">Completed/expired bookings</div>
+            </div>
+            <div class="kpi-card kpi-projects">
+              <div class="kpi-label">Avg Program Time</div>
+              <div id="a-an-avg-prog" class="kpi-value kpi-value-sm">-</div>
+              <div class="kpi-sub">Across timed jobs</div>
+            </div>
+          </div>
+
+          <div class="panel-grid-2">
+            <div class="panel chart-card">
+              <div class="panel-head">
+                <div>
+                  <h3>Registrations Over Time (14 Days)</h3>
+                </div>
+              </div>
+              <div id="a-an-chart-reg" class="chart-box"></div>
+            </div>
+            <div class="panel chart-card">
+              <div class="panel-head">
+                <div>
+                  <h3>Succeeded vs Failed Jobs</h3>
+                </div>
+              </div>
+              <div id="a-an-chart-ratio" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Most Used Boards</h3>
+                <p>Ranked by total programming jobs recorded</p>
+              </div>
+            </div>
+            <div id="a-an-util" class="stack"></div>
+          </div>
+        </section>
+
+        <!-- Admin Audit & Security -->
+        <section id="a-view-audit" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Audit &amp; Security Log</h3>
+                <p>Read-only structured record of logins, registrations, role changes, suspensions, cancellations, maintenance, and settings changes.</p>
+              </div>
+              <button id="a-btn-refresh-audit" class="btn btn-secondary btn-sm" type="button">Reload Logs</button>
+            </div>
+            <div class="filter-bar">
+              <div class="btn-row">
+                <select id="a-audit-outcome" class="compact-select" aria-label="Filter by outcome">
+                  <option value="">All outcomes</option>
+                  <option value="ok">ok</option>
+                  <option value="denied">denied</option>
+                  <option value="failed">failed</option>
+                </select>
+                <input id="a-audit-action" class="search-input compact-input" type="search" placeholder="Action filter...">
+                <input id="a-audit-search" class="search-input" type="search" placeholder="Search actor or resource...">
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Actor</th>
+                    <th>Action</th>
+                    <th>Resource</th>
+                    <th>Outcome</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody id="a-audit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Admin Platform Settings (REAL enforced settings only) -->
+        <section id="a-view-settings" class="view-section hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Platform Settings</h3>
+                <p>Every setting below is actively enforced by the backend server and audited upon save.</p>
+              </div>
+            </div>
+            <form id="a-settings-form" class="form-grid-2">
+              <label class="field">
+                <span>Min Reservation TTL (seconds)</span>
+                <input id="set-min-ttl" type="number" min="30" max="86400" required>
+              </label>
+              <label class="field">
+                <span>Max Reservation TTL (seconds)</span>
+                <input id="set-max-ttl" type="number" min="30" max="86400" required>
+              </label>
+              <label class="field">
+                <span>Max Concurrent Reservations / User</span>
+                <input id="set-max-res" type="number" min="1" max="20" required>
+              </label>
+              <label class="field">
+                <span>Registration Policy</span>
+                <select id="set-reg-policy">
+                  <option value="open">Open (accounts active immediately)</option>
+                  <option value="approval_required">Approval Required (pending until admin approves)</option>
+                  <option value="disabled">Disabled (no self-registration)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Bitstream Retention TTL (hours, 0 = disabled)</span>
+                <input id="set-ret-hours" type="number" min="0" max="8760" step="1" required>
+              </label>
+              <label class="field">
+                <span>Bitstream Storage Quota (MiB, 0 = disabled)</span>
+                <input id="set-max-mib" type="number" min="0" max="102400" step="1" required>
+              </label>
+              <label class="checkbox-inline form-span-full">
+                <input id="set-maint-mode" type="checkbox">
+                <span><strong>Global Maintenance Mode</strong> — pause new reservations and job submissions for standard users</span>
+              </label>
+              <div id="a-settings-error" class="inline-alert hidden form-span-full" role="alert"></div>
+              <div class="form-span-full">
+                <button id="a-btn-save-settings" class="btn btn-primary btn-sm" type="submit">Save Settings</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Supported Board Profiles (Read-Only)</h3>
+                <p>Server allowlist of configured board models.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Board ID</th>
+                    <th>Display Name</th>
+                    <th>FPGA Part</th>
+                    <th>Programmer</th>
+                    <th>Access Modes</th>
+                  </tr>
+                </thead>
+                <tbody id="a-set-profiles-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/static/js/api.js?v=20261223.2"></script>
+  <script src="/static/js/admin.js?v=20261223.2"></script>
+  <script src="/static/js/app.js?v=20261223.2"></script>
+</body>
+</html>

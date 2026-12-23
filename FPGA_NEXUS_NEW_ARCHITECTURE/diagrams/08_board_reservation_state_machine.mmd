@@ -1,0 +1,8 @@
+stateDiagram-v2
+    [*] --> unavailable
+    unavailable --> available : hardware probe ok
+    available --> reserved : user reserves (TTL)
+    reserved --> available : release / expiry
+    reserved --> busy : job starts (lock)
+    busy --> reserved : job ends (lock freed)
+    busy --> unavailable : hardware fault

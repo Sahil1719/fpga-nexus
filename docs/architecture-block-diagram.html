@@ -1,0 +1,2463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FPGA Nexus — Interactive System Block Diagram</title>
+  <style>
+    :root {
+      --bg: #F4F7FA;
+      --surface: #FFFFFF;
+      --surface-alt: #F8FAFC;
+      --text: #172B4D;
+      --muted: #64748B;
+      --accent: #1769AA;
+      --accent-soft: #DCEFFA;
+      --accent-border: #93C5FD;
+      --success: #15966B;
+      --success-soft: #E6F6F0;
+      --warning: #B47209;
+      --warning-soft: #FEF5E6;
+      --error: #DC5050;
+      --error-soft: #FDECEC;
+      --purple: #5B4B9E;
+      --purple-soft: #F1EEFA;
+      --border: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --shadow: 0 2px 6px rgba(23, 43, 77, 0.05);
+      --shadow-md: 0 8px 24px rgba(23, 43, 77, 0.09);
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Header */
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 18px 28px;
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      box-shadow: 0 1px 3px rgba(23, 43, 77, 0.04);
+    }
+
+    .topbar-inner {
+      max-width: 1640px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-mark {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #FFFFFF;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .meta-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .pill.blue { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+    .pill.green { background: var(--success-soft); border-color: #A7DFC9; color: var(--success); }
+    .pill.amber { background: var(--warning-soft); border-color: #F4D59B; color: var(--warning); }
+
+    /* Controls bar */
+    .controls-wrap {
+      max-width: 1640px;
+      margin: 18px auto 0;
+      padding: 0 28px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .tabs {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 4px;
+      gap: 4px;
+      box-shadow: var(--shadow);
+    }
+
+    .tab-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .tab-btn:hover { background: var(--surface-alt); color: var(--text); }
+    .tab-btn.active { background: var(--accent); color: #FFFFFF; }
+
+    .filter-tools {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .search-input {
+      height: 36px;
+      width: 240px;
+      padding: 0 12px;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      font-family: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: var(--surface);
+      outline: none;
+    }
+
+    .search-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .flow-btn {
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s;
+    }
+
+    .flow-btn:hover { border-color: var(--border-strong); background: var(--surface-alt); }
+    .flow-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+    .swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    /* Main Workspace */
+    .main {
+      max-width: 1640px;
+      margin: 16px auto 40px;
+      padding: 0 28px;
+    }
+
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .banner-note {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      font-size: 13px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: var(--shadow);
+    }
+
+    .banner-note strong { color: var(--text); }
+
+    /* Diagram + Inspector layout */
+    .diagram-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 330px;
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 1200px) {
+      .diagram-layout { grid-template-columns: 1fr; }
+      .inspector { position: static !important; }
+    }
+
+    .canvas-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      box-shadow: var(--shadow);
+      overflow-x: auto;
+    }
+
+    .diagram-stage {
+      position: relative;
+      min-width: 960px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+      padding: 4px 2px 10px;
+    }
+
+    .edge-layer {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 2;
+      overflow: visible;
+    }
+
+    .edge-path {
+      fill: none;
+      stroke-width: 1.9;
+      opacity: 0.45;
+      transition: opacity 0.2s, stroke-width 0.2s;
+    }
+
+    .edge-path.dashed { stroke-dasharray: 6 4; }
+    .edge-path.dim { opacity: 0.12; }
+    .edge-path.hi { stroke-width: 3; opacity: 1; }
+
+    .edge-label-bg {
+      fill: #FFFFFF;
+      stroke: var(--border);
+      stroke-width: 1;
+      transition: opacity 0.2s;
+    }
+
+    .edge-label {
+      font-family: var(--sans);
+      font-size: 10px;
+      font-weight: 600;
+      fill: var(--text);
+      transition: opacity 0.2s;
+    }
+
+    .edge-dim { opacity: 0.08 !important; }
+
+    /* Swimlanes (no z-index so .node cards sit cleanly above .edge-layer) */
+    .layer {
+      position: relative;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px 16px;
+      background: #F8FAFC;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .layer.layer-server { background: #F0F7FE; border-color: #BFDBFE; }
+    .layer.layer-gateway { background: #EFF9F5; border-color: #A7DFC9; }
+    .layer.layer-hw { background: #FEF8EC; border-color: #F4D59B; }
+    .layer.layer-shared { background: #F5F3FC; border-color: #D5CDF0; }
+    .layer.layer-storage { background: #F4F7FA; border-color: #CBD5E1; }
+
+    .layer-head {
+      position: relative;
+      z-index: 3;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .layer-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(255, 255, 255, 0.88);
+      padding: 2px 7px 2px 3px;
+      border-radius: 6px;
+    }
+
+    .layer-num {
+      display: inline-grid;
+      place-items: center;
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
+      background: var(--text);
+      color: #FFFFFF;
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    .layer-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: var(--mono);
+      background: rgba(255, 255, 255, 0.88);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+
+    .layer-grid {
+      display: grid;
+      gap: 14px;
+      flex: 1;
+    }
+
+    .cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+    .split-row {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 18px;
+    }
+
+    /* Component Blocks */
+    .node {
+      position: relative;
+      z-index: 3;
+      background: var(--surface);
+      border: 1.5px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 12px 13px;
+      cursor: pointer;
+      transition: transform 0.14s, border-color 0.14s, box-shadow 0.14s, opacity 0.2s;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      text-align: left;
+    }
+
+    .node:hover {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+      box-shadow: var(--shadow-md);
+    }
+
+    .node.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-md);
+    }
+
+    .node.dim { opacity: 0.24; }
+    .node.search-hit { border-color: var(--warning); box-shadow: 0 0 0 3px var(--warning-soft); }
+
+    .node-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .node-name {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.25;
+    }
+
+    .node-path {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .node-work {
+      font-size: 11.7px;
+      color: var(--muted);
+      line-height: 1.42;
+      margin: 0;
+    }
+
+    .node-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 2px;
+    }
+
+    .badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--mono);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .badge.b-blue { background: var(--accent-soft); border-color: #B6DBF7; color: var(--accent); }
+    .badge.b-green { background: var(--success-soft); border-color: #A7DFC9; color: var(--success); }
+    .badge.b-amber { background: var(--warning-soft); border-color: #F4D59B; color: var(--warning); }
+    .badge.b-purple { background: var(--purple-soft); border-color: #D5CDF0; color: var(--purple); }
+    .badge.b-red { background: var(--error-soft); border-color: #F5BABA; color: var(--error); }
+
+    /* Inspector */
+    .inspector {
+      position: sticky;
+      top: 96px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .inspector h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .inspector-path {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 5px 8px;
+      border-radius: 6px;
+      display: inline-block;
+      word-break: break-all;
+    }
+
+    .inspector-sec h3 {
+      margin: 0 0 6px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .inspector-sec p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text);
+    }
+
+    .inspector-list {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 12.5px;
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .conn-chip {
+      font-size: 11.5px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .conn-chip span { color: var(--muted); font-size: 11px; }
+
+    .legend {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .legend-line {
+      width: 20px;
+      height: 0;
+      border-top: 2.5px solid #1769AA;
+      flex-shrink: 0;
+    }
+
+    .legend-line.dashed { border-top-style: dashed; }
+
+    /* Sequence Timeline */
+    .seq-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow);
+    }
+
+    .seq-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .seq-step {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      background: var(--surface-alt);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .seq-step-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .seq-num {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .seq-arrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 5px;
+    }
+
+    .seq-step h4 { margin: 0; font-size: 14px; color: var(--text); }
+    .seq-step p { margin: 0; font-size: 12.5px; color: var(--muted); }
+    .seq-step code {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 4px 7px;
+      border-radius: 5px;
+      word-break: break-word;
+    }
+
+    /* Storage View */
+    .storage-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    @media (max-width: 980px) {
+      .storage-grid { grid-template-columns: 1fr; }
+    }
+
+    .db-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      box-shadow: var(--shadow);
+    }
+
+    .db-card h3 {
+      margin: 0 0 4px;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .db-sub { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+
+    .table-group {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 13px;
+      margin-bottom: 10px;
+      background: var(--surface-alt);
+    }
+
+    .table-group h4 {
+      margin: 0 0 6px;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--accent);
+    }
+
+    .tbl-list {
+      display: grid;
+      gap: 6px;
+      font-size: 12.5px;
+    }
+
+    .tbl-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 5px;
+      border-bottom: 1px dashed var(--border);
+    }
+
+    .tbl-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .tbl-row code { font-family: var(--mono); font-weight: 700; color: var(--text); white-space: nowrap; }
+    .tbl-row span { color: var(--muted); text-align: right; }
+
+    /* Directory Table */
+    .dir-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow);
+      overflow-x: auto;
+    }
+
+    table.dir-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    .dir-table th {
+      text-align: left;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      padding: 10px 12px;
+      border-bottom: 2px solid var(--border);
+      background: var(--surface-alt);
+    }
+
+    .dir-table td {
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    .dir-table tr:hover td { background: #F8FBFE; }
+    .dir-table code { font-family: var(--mono); font-size: 12px; color: var(--accent); font-weight: 600; }
+
+    .btn-clear {
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn-clear:hover { color: var(--text); border-color: var(--text); }
+
+    /* Guided Voice Tour Bar */
+    .tour-bar {
+      background: var(--surface);
+      border: 1px solid #BFDBFE;
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .tour-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .tour-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .tour-btn {
+      height: 36px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.14s;
+    }
+
+    .tour-btn:hover:not(:disabled) { background: var(--surface-alt); border-color: var(--accent); color: var(--accent); }
+    .tour-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .tour-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #FFFFFF;
+    }
+    .tour-btn.primary:hover:not(:disabled) { background: #12568C; border-color: #12568C; color: #FFFFFF; }
+    .tour-btn.danger:hover:not(:disabled) { border-color: var(--error); color: var(--error); background: var(--error-soft); }
+
+    .tour-options {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .tour-select {
+      height: 34px;
+      max-width: 230px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+    }
+
+    .tour-progress-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .tour-track {
+      flex: 1;
+      height: 7px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .tour-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .tour-status {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .tour-caption {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--text);
+    }
+
+    .tour-caption-head {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--accent);
+      margin-bottom: 3px;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .tour-voice-note {
+      font-weight: 500;
+      text-transform: none;
+      letter-spacing: 0;
+      color: var(--muted);
+    }
+
+    @keyframes speakPulse {
+      0% { box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 0 rgba(23, 105, 170, 0.35), var(--shadow-md); }
+      70% { box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 11px rgba(23, 105, 170, 0), var(--shadow-md); }
+      100% { box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 0 rgba(23, 105, 170, 0), var(--shadow-md); }
+    }
+
+    .node.speaking {
+      border-color: var(--accent);
+      animation: speakPulse 1.8s infinite;
+    }
+
+    .btn-explain {
+      width: 100%;
+      height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: all 0.14s;
+    }
+
+    .btn-explain:hover:not(:disabled) { background: var(--accent); color: #FFFFFF; }
+    .btn-explain:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .footer-note {
+      margin-top: 16px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    @media print {
+      .topbar { position: static; box-shadow: none; }
+      .controls-wrap, .inspector, .tour-bar, .btn-explain { display: none !important; }
+      .diagram-layout { grid-template-columns: 1fr !important; }
+      .tab-panel { display: block !important; page-break-after: always; }
+      body { background: #FFFFFF; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">FN</div>
+        <div>
+          <h1>FPGA Nexus — System Architecture &amp; Block Diagram</h1>
+          <p>Interactive map of every active component, data flow, database table, and security control</p>
+        </div>
+      </div>
+      <div class="meta-pills">
+        <span class="pill blue">Commit 37e6231 (Hardened)</span>
+        <span class="pill green">127/127 Tests PASS</span>
+        <span class="pill">Live: https://10.240.158.21:8443</span>
+        <span class="pill amber">SSH / SD-Card / Board Linux Retired</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="controls-wrap">
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="diagram" role="tab">System Block Diagram</button>
+      <button class="tab-btn" data-tab="sequence" role="tab">Programming Flow (12 Steps)</button>
+      <button class="tab-btn" data-tab="storage" role="tab">Storage &amp; Database Map</button>
+      <button class="tab-btn" data-tab="directory" role="tab">Component Directory</button>
+    </div>
+
+    <div class="filter-tools">
+      <input id="searchBox" class="search-input" type="search" placeholder="Search component, file, or task..." aria-label="Search components" />
+      <button class="flow-btn active" data-flow="all"><span class="swatch" style="background:#172B4D"></span>All Flows</button>
+      <button class="flow-btn" data-flow="control"><span class="swatch" style="background:#1769AA"></span>Control &amp; Auth</button>
+      <button class="flow-btn" data-flow="bitstream"><span class="swatch" style="background:#15966B"></span>Bitstream &amp; Prog</button>
+      <button class="flow-btn" data-flow="hardware"><span class="swatch" style="background:#D99019"></span>Hardware &amp; Telemetry</button>
+      <button class="flow-btn" data-flow="shared"><span class="swatch" style="background:#5B4B9E"></span>Shared Libs</button>
+      <button class="flow-btn" data-flow="deploy"><span class="swatch" style="background:#64748B"></span>Deploy</button>
+      <button id="resetBtn" class="btn-clear" type="button">Reset</button>
+    </div>
+  </div>
+
+  <main class="main">
+    <!-- TAB 1: INTERACTIVE BLOCK DIAGRAM -->
+    <section id="tab-diagram" class="tab-panel active">
+      <div class="tour-bar" role="region" aria-label="Guided Voice Tour">
+        <div class="tour-top">
+          <div class="tour-controls">
+            <button id="tourStartBtn" class="tour-btn primary" type="button">Start Voice Tour</button>
+            <button id="tourPauseBtn" class="tour-btn" type="button" disabled>Pause</button>
+            <button id="tourPrevBtn" class="tour-btn" type="button" disabled>Prev</button>
+            <button id="tourNextBtn" class="tour-btn" type="button" disabled>Next</button>
+            <button id="tourStopBtn" class="tour-btn danger" type="button" disabled>Stop</button>
+          </div>
+          <div class="tour-options">
+            <label for="voiceSelect">Voice:</label>
+            <select id="voiceSelect" class="tour-select" aria-label="Select narrator voice"></select>
+            <label for="rateSelect">Speed:</label>
+            <select id="rateSelect" class="tour-select" aria-label="Select speaking speed">
+              <option value="0.85">0.85x Slow</option>
+              <option value="0.95">0.95x Relaxed</option>
+              <option value="1.0" selected>1.0x Natural</option>
+              <option value="1.1">1.1x Brisk</option>
+              <option value="1.25">1.25x Fast</option>
+            </select>
+          </div>
+        </div>
+        <div class="tour-progress-row">
+          <div class="tour-track"><div id="tourFill" class="tour-fill"></div></div>
+          <span id="tourStatus" class="tour-status">Ready · 31 blocks</span>
+        </div>
+        <div class="tour-caption" aria-live="polite">
+          <div class="tour-caption-head">
+            <span id="tourLabel">Guided Voice Narration</span>
+            <span id="tourVoiceNote" class="tour-voice-note">Press Start Voice Tour to hear every block explained in plain English, one by one.</span>
+          </div>
+          <div id="tourText">Each block highlights automatically with its arrows while the narrator explains what it is, what job it does, and why it matters in FPGA Nexus. Offline-ready — plays bundled Ava Neural MP3 audio directly in Brave, Chrome, Firefox, Edge, and Safari.</div>
+        </div>
+      </div>
+
+      <div class="diagram-layout">
+        <div class="canvas-card">
+          <div id="diagramStage" class="diagram-stage">
+            <svg id="edgeSvg" class="edge-layer" aria-hidden="true"></svg>
+
+            <!-- LAYER 1: CLIENTS -->
+            <div class="layer">
+              <div class="layer-head">
+                <div class="layer-title"><span class="layer-num">1</span>Users &amp; External Clients</div>
+                <div class="layer-sub">Host PCs generate .bit locally; gateway never synthesizes</div>
+              </div>
+              <div class="layer-grid cols-3">
+                <button class="node" data-id="user-browser">
+                  <div class="node-head"><span class="node-name">Standard User Browser</span><span class="badge b-blue">HTTPS</span></div>
+                  <div class="node-path">Role: user</div>
+                  <p class="node-work">Logs in, views live boards, reserves hardware, manages permanent project bitstreams, runs 5-step programming, confirms hardware &amp; releases board.</p>
+                </button>
+                <button class="node" data-id="admin-browser">
+                  <div class="node-head"><span class="node-name">Administrator Browser</span><span class="badge b-blue">HTTPS + RBAC</span></div>
+                  <div class="node-path">Role: admin</div>
+                  <p class="node-work">Manages users (approve/suspend/roles), reservations, board maintenance, live gateway diagnostics, analytics, audit logs, settings &amp; CSV exports.</p>
+                </button>
+                <button class="node" data-id="host-cli">
+                  <div class="node-head"><span class="node-name">Host CLI / Python SDK</span><span class="badge b-green">Bearer</span></div>
+                  <div class="node-path">host/client.py</div>
+                  <p class="node-work">Automates host registration, authentication, board availability checks, and direct local .bit uploads via HTTPS. Refuses non-loopback plain HTTP.</p>
+                </button>
+              </div>
+            </div>
+
+            <!-- LAYER 2: WEB FRONTEND -->
+            <div class="layer">
+              <div class="layer-head">
+                <div class="layer-title"><span class="layer-num">2</span>Web Frontend (Arctic White SPA)</div>
+                <div class="layer-sub">web/ · Pure HTML/CSS/JS · Zero innerHTML · CSP script-src 'self'</div>
+              </div>
+              <div class="layer-grid cols-4">
+                <button class="node" data-id="web-shell">
+                  <div class="node-head"><span class="node-name">SPA Shell &amp; Theme</span><span class="badge">?v=20261223.2</span></div>
+                  <div class="node-path">web/index.html &amp; styles.css</div>
+                  <p class="node-work">Hosts separated User &amp; Admin portals with Arctic White responsive CSS, cache-busted asset URLs, and CSP-compatible markup.</p>
+                </button>
+                <button class="node" data-id="web-api">
+                  <div class="node-head"><span class="node-name">API &amp; Crypto Client</span><span class="badge b-blue">SHA-256</span></div>
+                  <div class="node-path">web/static/js/api.js</div>
+                  <p class="node-work">Central fetch wrapper attaching Bearer tokens from sessionStorage, computing browser-side SHA-256 digests, and normalizing backend errors.</p>
+                </button>
+                <button class="node" data-id="web-app">
+                  <div class="node-head"><span class="node-name">User Portal Logic</span><span class="badge b-green">6 Views</span></div>
+                  <div class="node-path">web/static/js/app.js</div>
+                  <p class="node-work">Drives Dashboard, Explore Boards (no USB-JTAG badge), My Projects (.bit library), 5-step Upload &amp; Program, My Jobs + Last-Submission, My Account.</p>
+                </button>
+                <button class="node" data-id="web-admin">
+                  <div class="node-head"><span class="node-name">Admin Portal Logic</span><span class="badge b-blue">9 Views</span></div>
+                  <div class="node-path">web/static/js/admin.js</div>
+                  <p class="node-work">Renders platform KPIs, charts, User Management, Reservations, Hardware/Gateways panel, Jobs, Projects, Analytics, Audit Log &amp; Settings.</p>
+                </button>
+              </div>
+            </div>
+
+            <!-- LAYER 3: CENTRAL SERVER -->
+            <div class="layer layer-server">
+              <div class="layer-head">
+                <div class="layer-title"><span class="layer-num">3</span>Central Server (HTTPS REST + WSS Hub)</div>
+                <div class="layer-sub">server/ · TLS 1.2+ · 10.240.158.21:8443 · Server: FPGA-Nexus</div>
+              </div>
+              <div class="layer-grid cols-4">
+                <button class="node" data-id="srv-main">
+                  <div class="node-head"><span class="node-name">Server CLI &amp; TLS Lifecycle</span><span class="badge b-blue">SIGHUP</span></div>
+                  <div class="node-path">server/main.py</div>
+                  <p class="node-work">Validates SSLContext before binding, hot-reloads TLS certs on SIGHUP with rollback, provisions/revokes tokens, creates admins &amp; supervises optional local gateway.</p>
+                </button>
+                <button class="node" data-id="srv-app">
+                  <div class="node-head"><span class="node-name">REST Router &amp; Security</span><span class="badge b-blue">30/min</span></div>
+                  <div class="node-path">server/app.py</div>
+                  <p class="node-work">Routes REST APIs &amp; static files with CSP/nosniff/HSTS, rate limiters (bounded 4096 keys), Content-Type 415 guard, timeout=30, and symlink-safe bitstream downloads.</p>
+                </button>
+                <button class="node" data-id="srv-ws">
+                  <div class="node-head"><span class="node-name">Gateway WebSocket Hub</span><span class="badge b-amber">WSS</span></div>
+                  <div class="node-path">/ws/gateway (server/app.py)</div>
+                  <p class="node-work">RFC 6455 hub authenticating gateways, checking Sec-WebSocket-Key, bounding outbox (256), dispatching jobs &amp; allowlisting status/hardware updates.</p>
+                </button>
+                <button class="node" data-id="srv-db">
+                  <div class="node-head"><span class="node-name">Central Data &amp; RBAC Store</span><span class="badge b-blue">SQLite WAL</span></div>
+                  <div class="node-path">server/db.py (CentralStore)</div>
+                  <p class="node-work">Parameterized SQL, scrypt login + timing equalization, strict RBAC/IDOR guards, cross-gateway hijack block, live-only board status, quotas, retention purge &amp; audit.</p>
+                </button>
+              </div>
+            </div>
+
+            <!-- SPLIT ROW: LAYER 4 (STORAGE) + LAYER 5 (SHARED CORE) -->
+            <div class="split-row">
+              <div class="layer layer-storage">
+                <div class="layer-head">
+                  <div class="layer-title"><span class="layer-num">4</span>Server Storage &amp; TLS Files</div>
+                  <div class="layer-sub">data/server/ · Strict OS modes</div>
+                </div>
+                <div class="layer-grid cols-2">
+                  <button class="node" data-id="st-central-db">
+                    <div class="node-head"><span class="node-name">Central Database</span><span class="badge b-red">0600</span></div>
+                    <div class="node-path">data/server/central.db</div>
+                    <p class="node-work">WAL SQLite DB: 12 active app tables (users, boards, reservations, projects, project_artifacts, remote_jobs, audit_log, etc.) + dormant ssh_sessions.</p>
+                  </button>
+                  <button class="node" data-id="st-proj-art">
+                    <div class="node-head"><span class="node-name">Project Bitstream Library</span><span class="badge b-green">0700</span></div>
+                    <div class="node-path">data/server/project_artifacts/</div>
+                    <p class="node-work">Permanent user .bit assets keyed by unique artifact_id. Never purged by job TTL/quota cleanup. Limit: 100 files / 512 MiB per project.</p>
+                  </button>
+                  <button class="node" data-id="st-job-stg">
+                    <div class="node-head"><span class="node-name">Job Staging Area</span><span class="badge b-amber">0700</span></div>
+                    <div class="node-path">data/server/bitstreams/</div>
+                    <p class="node-work">Ephemeral per-job .bit copies served to gateway with no-store. Auto-purged: 168 h TTL, 2 GiB quota, 1 h orphan .uploading.bit cleanup.</p>
+                  </button>
+                  <button class="node" data-id="st-tls">
+                    <div class="node-head"><span class="node-name">TLS Certificates &amp; Key</span><span class="badge b-red">0600 key</span></div>
+                    <div class="node-path">data/server/tls/</div>
+                    <p class="node-work">Holds LAN dev cert (expires 2027-01-21) &amp; private key. Production Institutional IT CA certificate pending confirmation.</p>
+                  </button>
+                </div>
+              </div>
+
+              <div class="layer layer-shared">
+                <div class="layer-head">
+                  <div class="layer-title"><span class="layer-num">5</span>Shared Core Library</div>
+                  <div class="layer-sub">common/ · Pure Python stdlib</div>
+                </div>
+                <div class="layer-grid cols-2">
+                  <button class="node" data-id="cm-sec">
+                    <div class="node-head"><span class="node-name">Security Helpers</span><span class="badge b-purple">scrypt</span></div>
+                    <div class="node-path">common/security.py</div>
+                    <p class="node-work">Bounded scrypt hash/verify + dummy verify, SHA-256 token hashing, atomic 0600 secret/key writes, cert expiry check &amp; redaction.</p>
+                  </button>
+                  <button class="node" data-id="cm-bit">
+                    <div class="node-head"><span class="node-name">Bitstream Validator</span><span class="badge b-purple">64 MiB max</span></div>
+                    <div class="node-path">common/bitstream.py</div>
+                    <p class="node-work">Parses Xilinx 7-series .bit headers, verifies sync word, computes SHA-256 digests, enforces file size cap and safe path rules.</p>
+                  </button>
+                  <button class="node" data-id="cm-brd">
+                    <div class="node-head"><span class="node-name">Board Profile Registry</span><span class="badge b-purple">Allowlist</span></div>
+                    <div class="node-path">common/boards.py</div>
+                    <p class="node-work">Maps allowlisted board IDs (e.g., pynq_z2) to FPGA part (xc7z020clg400-1), expected JTAG model, and openFPGALoader target.</p>
+                  </button>
+                  <button class="node" data-id="cm-ws">
+                    <div class="node-head"><span class="node-name">WebSocket Client</span><span class="badge b-purple">RFC 6455</span></div>
+                    <div class="node-path">common/ws.py</div>
+                    <p class="node-work">Minimal pure-stdlib TCP/TLS WebSocket framing &amp; handshake client with IPv6-safe Host header formatting.</p>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- LAYER 6: GATEWAY AGENT -->
+            <div class="layer layer-gateway">
+              <div class="layer-head">
+                <div class="layer-title"><span class="layer-num">6</span>Gateway Agent (Outbound-Only — Zero Inbound Ports)</div>
+                <div class="layer-sub">gateway/ · HP 280 Pro G4 Ubuntu 24.04 · default gw-local-01</div>
+              </div>
+              <div class="layer-grid cols-4">
+                <button class="node" data-id="gw-agent">
+                  <div class="node-head"><span class="node-name">Agent CLI &amp; Config</span><span class="badge b-green">SIGTERM</span></div>
+                  <div class="node-path">gateway/agent.py &amp; config.py</div>
+                  <p class="node-work">Provides CLI subcommands (scan, list-usb, program, run-agent), token-file/env resolution, isolated data paths, 120 s timeout &amp; clean shutdown.</p>
+                </button>
+                <button class="node" data-id="gw-remote">
+                  <div class="node-head"><span class="node-name">Remote Sync Client</span><span class="badge b-amber">Bounded</span></div>
+                  <div class="node-path">gateway/services/remote_client.py</div>
+                  <p class="node-work">Maintains outbound WSS link, sends heartbeats &amp; scans, enforces strict download URL regex, caps queues (512/64) &amp; locks scan threads.</p>
+                </button>
+                <button class="node" data-id="gw-jmgr">
+                  <div class="node-head"><span class="node-name">Job Queue Manager</span><span class="badge b-green">FIFO</span></div>
+                  <div class="node-path">gateway/services/job_manager.py</div>
+                  <p class="node-work">Persists per-board FIFO queues in gateway.db, guards invalid/duplicate IDs, handles cancellation &amp; streams stdout/stderr logs.</p>
+                </button>
+                <button class="node" data-id="gw-bmgr">
+                  <div class="node-head"><span class="node-name">Board State Manager</span><span class="badge b-green">State</span></div>
+                  <div class="node-path">gateway/services/board_manager.py</div>
+                  <p class="node-work">Tracks live per-board availability, busy/idle transitions, and prevents concurrent operations on a single physical board.</p>
+                </button>
+                <button class="node" data-id="gw-prog">
+                  <div class="node-head"><span class="node-name">FPGA Programmer</span><span class="badge b-red">shell=False</span></div>
+                  <div class="node-path">gateway/services/programmer.py</div>
+                  <p class="node-work">Validates .bit, acquires in-process lock + cross-process flock, executes fixed openFPGALoader argv with process-group timeout kill.</p>
+                </button>
+                <button class="node" data-id="gw-det">
+                  <div class="node-head"><span class="node-name">USB / JTAG Detector</span><span class="badge b-amber">Selectors</span></div>
+                  <div class="node-path">gateway/hardware/detector.py</div>
+                  <p class="node-work">Runs lsusb, udevadm &amp; JTAG chain scans; validates busdev_num and ftdi_serial selectors strictly to block command injection.</p>
+                </button>
+                <button class="node" data-id="gw-inv">
+                  <div class="node-head"><span class="node-name">USB Path Inventory</span><span class="badge b-green">Fail-Closed</span></div>
+                  <div class="node-path">gateway/hardware/inventory.py</div>
+                  <p class="node-work">Loads optional boards.json mapping physical USB paths to board IDs; refuses ambiguous shared-serial FTDI boards automatically.</p>
+                </button>
+                <button class="node" data-id="gw-store">
+                  <div class="node-head"><span class="node-name">Gateway Local State</span><span class="badge b-red">0600</span></div>
+                  <div class="node-path">data/gateway.db &amp; token</div>
+                  <p class="node-work">Stores local jobs/logs/board_states (0600), pre-shared gateway.token (0600), temp jobs/, flock files in locks/, and programming.log.</p>
+                </button>
+              </div>
+            </div>
+
+            <!-- SPLIT ROW: LAYER 7 (HARDWARE) + LAYER 8 (DEPLOY) -->
+            <div class="split-row">
+              <div class="layer layer-hw">
+                <div class="layer-head">
+                  <div class="layer-title"><span class="layer-num">7</span>Physical FPGA Hardware</div>
+                  <div class="layer-sub">Direct USB-JTAG (no SD card / no Ethernet / no SSH)</div>
+                </div>
+                <div class="layer-grid cols-2">
+                  <button class="node" data-id="hw-usb">
+                    <div class="node-head"><span class="node-name">FTDI USB-JTAG Interface</span><span class="badge b-amber">plugdev</span></div>
+                    <div class="node-path">udev 99-openfpgaloader.rules</div>
+                    <p class="node-work">Dual-channel USB bridge granting non-root plugdev access; pinned by verified physical USB path / busdev selector.</p>
+                  </button>
+                  <button class="node" data-id="hw-pynq">
+                    <div class="node-head"><span class="node-name">PYNQ-Z2 FPGA Board</span><span class="badge b-amber">XC7Z020</span></div>
+                    <div class="node-path">JP4 Jumper: JTAG Mode</div>
+                    <p class="node-work">Zynq-7000 SoC FPGA programmed directly via openFPGALoader over JTAG. Confirmed physical LED0 1 Hz blink test.</p>
+                  </button>
+                </div>
+              </div>
+
+              <div class="layer">
+                <div class="layer-head">
+                  <div class="layer-title"><span class="layer-num">8</span>Production Templates (Not Installed)</div>
+                  <div class="layer-sub">deploy/ · Target: /opt/fpga-nexus</div>
+                </div>
+                <div class="layer-grid cols-2">
+                  <button class="node" data-id="dp-systemd">
+                    <div class="node-head"><span class="node-name">systemd Hardened Units</span><span class="badge">Stage E3</span></div>
+                    <div class="node-path">deploy/systemd/*.service</div>
+                    <p class="node-work">Non-root fpga-nexus account, LoadCredential= token delivery, ProtectSystem=strict, UMask=0027, SupplementaryGroups=plugdev.</p>
+                  </button>
+                  <button class="node" data-id="dp-examples">
+                    <div class="node-head"><span class="node-name">Config Templates</span><span class="badge">Examples</span></div>
+                    <div class="node-path">deploy/*.example</div>
+                    <p class="node-work">Non-secret gateway.env.example and multi-board boards.json.example templates prepared for future separate-machine deployment.</p>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- INSPECTOR SIDEBAR -->
+        <aside id="inspector" class="inspector" aria-live="polite">
+          <div>
+            <h2 id="insTitle">Select a component</h2>
+            <div style="margin-top:6px"><span id="insPath" class="inspector-path">Click any block in the diagram</span></div>
+          </div>
+          <button id="explainBlockBtn" class="btn-explain" type="button" disabled>Explain This Block Aloud</button>
+          <div class="inspector-sec">
+            <h3>Primary Work</h3>
+            <p id="insSummary">Inspect every module's exact responsibilities, security guarantees, limits, and inbound/outbound dependencies across the FPGA Nexus architecture.</p>
+          </div>
+          <div class="inspector-sec">
+            <h3>Key Details &amp; Security Controls</h3>
+            <ul id="insDetails" class="inspector-list">
+              <li>Zero external dependencies at runtime (pure Python 3.12 stdlib + optional distro cryptography).</li>
+              <li>Live hardware availability strictly requires an online gateway AND detected USB/JTAG FPGA.</li>
+              <li>Legacy direct PYNQ SSH / SD-card architecture is retired.</li>
+            </ul>
+          </div>
+          <div class="inspector-sec">
+            <h3>Connections</h3>
+            <div id="insConns" style="display:flex;flex-direction:column;gap:6px;">
+              <div class="conn-chip">Use flow buttons to isolate paths<span>Control, Bitstream, Hardware, Shared, or Deploy</span></div>
+            </div>
+          </div>
+          <div class="legend">
+            <div class="legend-item"><span class="legend-line" style="border-color:#1769AA"></span>Control / Auth</div>
+            <div class="legend-item"><span class="legend-line" style="border-color:#15966B"></span>Bitstream / Prog</div>
+            <div class="legend-item"><span class="legend-line" style="border-color:#D99019"></span>HW / Telemetry</div>
+            <div class="legend-item"><span class="legend-line dashed" style="border-color:#5B4B9E"></span>Shared Lib</div>
+            <div class="legend-item"><span class="legend-line dashed" style="border-color:#64748B"></span>Deploy Template</div>
+            <div class="legend-item"><span class="swatch" style="background:#DC5050"></span>0600 / Locked</div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: 12-STEP PROGRAMMING FLOW -->
+    <section id="tab-sequence" class="tab-panel">
+      <div class="seq-card">
+        <h2 style="margin:0;font-size:20px;">End-to-End Bitstream Upload &amp; FPGA Programming Sequence</h2>
+        <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">Actual runtime pipeline from user authentication to physical board release. Users only upload a .bit once into their permanent project library.</p>
+        <div id="seqGrid" class="seq-grid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: STORAGE & DATABASE MAP -->
+    <section id="tab-storage" class="tab-panel">
+      <div class="storage-grid">
+        <div class="db-card">
+          <h3>Central Server Database <span class="badge b-red">0600 · SQLite WAL</span></h3>
+          <p class="db-sub"><code>data/server/central.db</code> — 12 active app tables + <code>sqlite_sequence</code> + dormant <code>ssh_sessions</code></p>
+
+          <div class="table-group">
+            <h4>Identity, Auth &amp; Audit</h4>
+            <div class="tbl-list">
+              <div class="tbl-row"><code>users</code><span>Accounts, scrypt hashes, roles (user/admin), status</span></div>
+              <div class="tbl-row"><code>sessions</code><span>SHA-256 bearer token hashes, expiry, revocation</span></div>
+              <div class="tbl-row"><code>hosts</code><span>Registered Host CLI client entries</span></div>
+              <div class="tbl-row"><code>audit_log</code><span>Append-only log (auth, role changes, hijack blocks)</span></div>
+            </div>
+          </div>
+
+          <div class="table-group">
+            <h4>Hardware &amp; Reservations</h4>
+            <div class="tbl-list">
+              <div class="tbl-row"><code>gateways</code><span>Provisioned gateway IDs, token hashes, online status</span></div>
+              <div class="tbl-row"><code>boards</code><span>Live USB/JTAG detection, owner gateway, maintenance</span></div>
+              <div class="tbl-row"><code>reservations</code><span>Active/released/expired locks (unique active per board)</span></div>
+            </div>
+          </div>
+
+          <div class="table-group">
+            <h4>Projects, Artifacts &amp; Jobs</h4>
+            <div class="tbl-list">
+              <div class="tbl-row"><code>projects</code><span>User-owned projects and target board metadata</span></div>
+              <div class="tbl-row"><code>project_artifacts</code><span>Permanent .bit metadata (SHA-256, size, artifact_id)</span></div>
+              <div class="tbl-row"><code>remote_jobs</code><span>Queued/running/terminal job state, rc, hw verify</span></div>
+              <div class="tbl-row"><code>job_events</code><span>Chronological per-job lifecycle events</span></div>
+            </div>
+          </div>
+
+          <div class="table-group">
+            <h4>Platform Config &amp; Legacy</h4>
+            <div class="tbl-list">
+              <div class="tbl-row"><code>platform_settings</code><span>Approval mode &amp; admin policy settings</span></div>
+              <div class="tbl-row"><code>sqlite_sequence</code><span>SQLite internal autoincrement counters</span></div>
+              <div class="tbl-row"><code>ssh_sessions</code><span>Dormant read-only historical table (0 active routes)</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:18px;">
+          <div class="db-card">
+            <h3>Gateway Local Database <span class="badge b-red">0600 · SQLite</span></h3>
+            <p class="db-sub"><code>data/gateway.db</code> — Local execution queue and programming history</p>
+            <div class="table-group" style="margin-bottom:0">
+              <h4>Local Tables</h4>
+              <div class="tbl-list">
+                <div class="tbl-row"><code>jobs</code><span>FIFO queue entries, status, durations, return codes</span></div>
+                <div class="tbl-row"><code>job_logs</code><span>Captured openFPGALoader stdout/stderr lines</span></div>
+                <div class="tbl-row"><code>board_states</code><span>Gateway-side operational/busy state snapshots</span></div>
+                <div class="tbl-row"><code>sqlite_sequence</code><span>SQLite internal autoincrement counters</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="db-card">
+            <h3>Filesystem Artifact &amp; Secret Layout <span class="badge b-green">0700 / 0600</span></h3>
+            <p class="db-sub">Permissions tightened automatically at startup when owned by current process user</p>
+            <div class="table-group" style="margin-bottom:0">
+              <h4>Directories &amp; Key Files</h4>
+              <div class="tbl-list">
+                <div class="tbl-row"><code>data/server/project_artifacts/</code><span>0700 · Permanent .bit library (100 files / 512 MiB cap)</span></div>
+                <div class="tbl-row"><code>data/server/bitstreams/</code><span>0700 · Job staging (168 h TTL / 2 GiB / 1 h orphan)</span></div>
+                <div class="tbl-row"><code>data/server/tls/*.crt, *.key</code><span>Dev LAN cert (exp 2027-01-21) &amp; 0600 private key</span></div>
+                <div class="tbl-row"><code>data/gateway.token</code><span>0600 · Pre-shared gateway auth secret (gitignored)</span></div>
+                <div class="tbl-row"><code>data/jobs/, data/locks/, data/logs/</code><span>Temp downloads, flock locks &amp; programming.log</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: COMPONENT DIRECTORY -->
+    <section id="tab-directory" class="tab-panel">
+      <div class="dir-card">
+        <h2 style="margin:0 0 6px;font-size:20px;">Complete Active Component Directory</h2>
+        <p style="margin:0 0 14px;font-size:13px;color:var(--muted);">Filtered live by the search box above. Every file listed matches the current repository at commit <code>37e6231</code>.</p>
+        <table class="dir-table">
+          <thead>
+            <tr>
+              <th>Layer</th>
+              <th>Component</th>
+              <th>Path</th>
+              <th>Work Performed</th>
+              <th>Key Controls / Limits</th>
+            </tr>
+          </thead>
+          <tbody id="dirBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="footer-note">
+      <span>FPGA Nexus Architecture Reference · Generated from live repository state (commit <code>37e6231</code>).</span>
+      <span>Tip: Press Ctrl+P / Cmd+P to print or export cleanly as PDF.</span>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const FLOW_COLORS = {
+        control: "#1769AA",
+        bitstream: "#15966B",
+        hardware: "#D99019",
+        shared: "#5B4B9E",
+        deploy: "#64748B",
+      };
+
+      const COMPONENTS = [
+        {
+          id: "user-browser", layer: "1. Clients", name: "Standard User Browser", path: "Role: user",
+          summary: "Student or engineer web client accessing the Arctic White User Portal over HTTPS.",
+          details: ["Registers (always receives role='user') and logs in via Bearer token.", "Reserves live physical boards, manages projects & permanent .bit files.", "Submits jobs from saved artifacts and confirms LED/hardware behavior."],
+          badges: ["HTTPS", "No USB-JTAG badge"]
+        },
+        {
+          id: "admin-browser", layer: "1. Clients", name: "Administrator Browser", path: "Role: admin",
+          summary: "Lab administrator accessing the separated Admin Portal with server-enforced RBAC.",
+          details: ["Approves/rejects/suspends/reactivates users and updates roles (last-admin protected).", "Controls board maintenance mode, inspects gateway heartbeats & analytics.", "Exports formula-safe CSV reports and reviews append-only audit_log."],
+          badges: ["HTTPS", "Admin RBAC"]
+        },
+        {
+          id: "host-cli", layer: "1. Clients", name: "Host CLI / Python SDK", path: "host/client.py",
+          summary: "Local engineer command-line and Python client (NexusHostClient) for automated host workflows.",
+          details: ["Registers host machines and uploads local .bit files via HTTPS REST.", "Refuses non-loopback plain HTTP connections to protect bearer tokens.", "Uses common/bitstream.py for local pre-upload checks."],
+          badges: ["HTTPS", "No plain HTTP"]
+        },
+        {
+          id: "web-shell", layer: "2. Web Frontend", name: "SPA Shell & Arctic White Theme", path: "web/index.html, web/static/css/styles.css",
+          summary: "Single-page HTML shell and responsive Arctic White stylesheet (#F4F7FA / #FFFFFF / #172B4D / #1769AA).",
+          details: ["Separates #user-portal (6 views) and #admin-portal (9 views).", "Uses versioned static URLs (?v=20261223.2) for reliable cache busting.", "Zero inline scripts; full Content-Security-Policy compatibility."],
+          badges: ["CSP-safe", "Responsive"]
+        },
+        {
+          id: "web-api", layer: "2. Web Frontend", name: "API & SHA-256 Helper", path: "web/static/js/api.js",
+          summary: "Centralized Fetch API client handling auth headers, uploads, and browser-side integrity hashing.",
+          details: ["Stores Bearer token in sessionStorage (eliminates CSRF; paired with strict CSP).", "Computes browser-side SHA-256 digests before bitstream upload.", "Normalizes HTTP/network failures into clear UI messages."],
+          badges: ["Bearer", "SHA-256"]
+        },
+        {
+          id: "web-app", layer: "2. Web Frontend", name: "User Portal Logic", path: "web/static/js/app.js",
+          summary: "Drives all 6 standard-user views with DOM-safe APIs (textContent/createElement, zero innerHTML).",
+          details: ["Dashboard, Explore Boards (strictly live hardware), My Projects (multi-file .bit upload).", "5-step Upload & Program workflow (board -> project -> file list -> select -> program).", "My Jobs with expandable logs & persistent per-user #last-submission-card."],
+          badges: ["Zero innerHTML", "5-step flow"]
+        },
+        {
+          id: "web-admin", layer: "2. Web Frontend", name: "Admin Portal Logic", path: "web/static/js/admin.js",
+          summary: "Drives all 9 administrator views consuming real database metrics (no hardcoded stats).",
+          details: ["Dashboard KPIs & trend charts, Users, Reservations, Hardware & Gateways diagnostics.", "Jobs monitor, Projects browser, Analytics, Audit Log & Platform Settings.", "Retains USB-JTAG & gateway heartbeat diagnostics inside #a-view-hardware."],
+          badges: ["9 views", "Live DB metrics"]
+        },
+        {
+          id: "srv-main", layer: "3. Central Server", name: "Server CLI & TLS Supervisor", path: "server/main.py",
+          summary: "Entrypoint managing TLS initialization, SIGHUP hot reload, provisioning CLIs, and local gateway supervision.",
+          details: ["Validates and builds SSLContext BEFORE binding the listening socket.", "Handles SIGHUP atomic TLS cert reload; failed reload keeps prior context active.", "Provides --provision-gateway (0600 O_EXCL), --revoke-gateway, --create-admin, --set-user-role, --with-local-gateway."],
+          badges: ["TLS 1.2+", "SIGHUP reload"]
+        },
+        {
+          id: "srv-app", layer: "3. Central Server", name: "REST Router & Security Layer", path: "server/app.py",
+          summary: "NexusServer + NexusRequestHandler serving all /api/v1/* endpoints, /health, and static web assets.",
+          details: ["Masks Server header ('FPGA-Nexus'), sets socket timeout=30, sends CSP/nosniff/HSTS.", "Rate limits logins (IP/user) & uploads (30/min/user) with bounded max_keys=4096.", "Rejects non-JSON Content-Type (415), null bytes in DELETE, bad ?limit= (400), X-Filename slashes, and symlink bitstream downloads."],
+          badges: ["timeout=30", "30/min upload", "Symlink guard"]
+        },
+        {
+          id: "srv-ws", layer: "3. Central Server", name: "Gateway WebSocket Hub", path: "/ws/gateway (server/app.py)",
+          summary: "Authenticated RFC 6455 WebSocket hub connecting outbound gateway agents to the central server.",
+          details: ["Requires valid gateway Bearer token, Sec-WebSocket-Version: 13 & 16-byte base64 Sec-WebSocket-Key.", "Bounds per-gateway outbox to 256 messages to prevent slow-consumer memory DoS.", "Validates job_update/job_result IDs, status/hw allowlists, integer return_code & error lengths."],
+          badges: ["WSS", "Outbox 256", "Allowlisted"]
+        },
+        {
+          id: "srv-db", layer: "3. Central Server", name: "Central Data & RBAC Store", path: "server/db.py (CentralStore)",
+          summary: "Parameterized SQLite WAL layer enforcing auth, RBAC, ownership isolation, live availability, and quotas.",
+          details: ["Uses scrypt login + dummy_verify_password() timing equalization on unknown usernames.", "Blocks cross-gateway hijack of an online gateway's board (audited as board_hijack_blocked).", "Enforces immutable terminal job states, 100 files / 512 MiB project quotas, retention purge & leading-whitespace CSV formula protection."],
+          badges: ["SQLite WAL", "RBAC / IDOR", "Audit log"]
+        },
+        {
+          id: "st-central-db", layer: "4. Server Storage", name: "Central SQLite Database", path: "data/server/central.db",
+          summary: "Persistent central record store tightened to mode 0600 on startup when owned by server user.",
+          details: ["12 active app tables: users, sessions, hosts, audit_log, gateways, boards, reservations, projects, project_artifacts, remote_jobs, job_events, platform_settings.", "Plus sqlite_sequence and dormant read-only ssh_sessions (zero active routes).", "All queries strictly parameterized; WAL journaling enabled."],
+          badges: ["0600", "WAL", "14 tables"]
+        },
+        {
+          id: "st-proj-art", layer: "4. Server Storage", name: "Project Bitstream Library", path: "data/server/project_artifacts/",
+          summary: "Permanent server-side storage for user-uploaded .bit project assets, tightened to 0700.",
+          details: ["Files stored under unique artifact_id.bit to prevent filename collisions or path traversal.", "Never deleted by ephemeral job TTL or disk-quota purge routines.", "Quotas: MAX_ARTIFACTS_PER_PROJECT = 100, MAX_BYTES_PER_PROJECT = 512 MiB."],
+          badges: ["0700", "Permanent", "512 MiB/proj"]
+        },
+        {
+          id: "st-job-stg", layer: "4. Server Storage", name: "Ephemeral Job Staging", path: "data/server/bitstreams/",
+          summary: "Temporary per-job .bit copies staged for gateway HTTPS download, tightened to 0700.",
+          details: ["Served with Cache-Control: no-store, symlink rejection & directory containment checks.", "Configurable purge: 168 h terminal TTL, 2 GiB quota, 1 h orphan .uploading.bit cleanup.", "Active-job artifacts are never removed; purged jobs return HTTP 410."],
+          badges: ["0700", "168 h TTL", "2 GiB cap"]
+        },
+        {
+          id: "st-tls", layer: "4. Server Storage", name: "TLS Certificates & Keys", path: "data/server/tls/",
+          summary: "Stores server certificate and 0600 private key (currently temporary LAN dev cert).",
+          details: ["lan_dev.crt SANs: IP 10.240.158.21, localhost, 127.0.0.1 (expires 2027-01-21).", "Private keys (*.key) are gitignored and created atomically with os.open(..., 0o600).", "Institutional IT CA certificate planned for production."],
+          badges: ["0600 key", "Dev cert"]
+        },
+        {
+          id: "cm-sec", layer: "5. Shared Core", name: "Security Helpers", path: "common/security.py",
+          summary: "Shared cryptographic, token, secret-file, and TLS certificate helper module.",
+          details: ["scrypt hash/verify with bounded cost (1024<=n<=131072, power-of-2; r<=16; p<=8).", "dummy_verify_password() equalizes timing for nonexistent usernames.", "Atomic 0600 secret/key writes, SHA-256 token hashing, redact_secret(), cert expiry check."],
+          badges: ["scrypt", "0600 I/O"]
+        },
+        {
+          id: "cm-bit", layer: "5. Shared Core", name: "Bitstream Validator", path: "common/bitstream.py",
+          summary: "Validates Xilinx 7-series .bit files on host, server, and gateway before programming.",
+          details: ["Parses header metadata, validates sync word, rejects empty/corrupt/bad extensions.", "Enforces DEFAULT_MAX_BITSTREAM_BYTES (64 MiB) and safe path checks.", "Provides SHA-256 compute helpers for files and byte buffers."],
+          badges: ["64 MiB max", "Sync check"]
+        },
+        {
+          id: "cm-brd", layer: "5. Shared Core", name: "Board Profile Registry", path: "common/boards.py",
+          summary: "Static allowlist of supported FPGA board profiles preventing arbitrary target injection.",
+          details: ["Maps pynq_z2 -> xc7z020clg400-1, expected JTAG model, and openFPGALoader board flag.", "Rejects unsupported board IDs via UnsupportedBoardError."],
+          badges: ["Allowlist", "pynq_z2"]
+        },
+        {
+          id: "cm-ws", layer: "5. Shared Core", name: "WebSocket Client", path: "common/ws.py",
+          summary: "Minimal pure-stdlib RFC 6455 WebSocket framing and client handshake over TCP/TLS.",
+          details: ["Zero external WebSocket packages required.", "Handles IPv6-safe Host header formatting ([::1]:port) and frame masking."],
+          badges: ["RFC 6455", "Stdlib"]
+        },
+        {
+          id: "gw-agent", layer: "6. Gateway Agent", name: "Agent CLI & Config", path: "gateway/agent.py, gateway/config.py",
+          summary: "Gateway daemon entrypoint and immutable runtime configuration dataclass.",
+          details: ["Subcommands: scan, list-usb, boards, validate, program, jobs, board-status, run-agent.", "Resolves gateway token from --token-file or env; never prints token to logs.", "Supports isolated --data-dir, 120 s programming timeout & SIGTERM graceful shutdown."],
+          badges: ["SIGTERM", "120 s timeout"]
+        },
+        {
+          id: "gw-remote", layer: "6. Gateway Agent", name: "Remote Sync Client", path: "gateway/services/remote_client.py",
+          summary: "Outbound-only WSS + HTTPS client bridging the gateway to the central server (no inbound ports).",
+          details: ["Sends periodic heartbeats and live hardware scans (non-blocking _scan_lock).", "Validates download_path via strict SAFE_DOWNLOAD_PATH_RE before attaching gateway token.", "Caps _outbox at 512 and per-board _intake_queues at 64 to bound RAM usage."],
+          badges: ["Outbound", "Regex guard", "512 / 64 cap"]
+        },
+        {
+          id: "gw-jmgr", layer: "6. Gateway Agent", name: "Job Queue Manager", path: "gateway/services/job_manager.py",
+          summary: "Persistent per-board FIFO job queue serialized on a worker thread with cancellation and logs.",
+          details: ["Guarantees one physical FPGA never receives concurrent programming jobs.", "Rejects invalid/duplicate job IDs and cancelling already-completed jobs.", "Enforces 0600 permissions on gateway.db at startup."],
+          badges: ["FIFO", "Persistent", "0600 DB"]
+        },
+        {
+          id: "gw-bmgr", layer: "6. Gateway Agent", name: "Board State Manager", path: "gateway/services/board_manager.py",
+          summary: "Tracks gateway-local board availability, idle/busy transitions, and health state.",
+          details: ["Coordinates single-board busy locks across jobs and hardware scans.", "Reports honest offline/unknown state when USB or JTAG scan fails."],
+          badges: ["State lock", "Honest status"]
+        },
+        {
+          id: "gw-prog", layer: "6. Gateway Agent", name: "FPGA Programmer Service", path: "gateway/services/programmer.py",
+          summary: "Hardened execution wrapper invoking openFPGALoader safely against validated bitstreams.",
+          details: ["Acquires both in-process lock and cross-process fcntl.flock.", "Builds fixed argv vector with shell=False and start_new_session=True.", "Kills entire process group on timeout; captures exit code, duration, stdout/stderr."],
+          badges: ["flock", "shell=False", "PG kill"]
+        },
+        {
+          id: "gw-det", layer: "6. Gateway Agent", name: "USB / JTAG Detector", path: "gateway/hardware/detector.py",
+          summary: "Detects FTDI USB bridges and JTAG FPGA chains using lsusb, udevadm & openFPGALoader.",
+          details: ["Strictly validates busdev_num and ftdi_serial selectors against shell metacharacters.", "Checks both USB presence and verified JTAG FPGA model before reporting detected."],
+          badges: ["lsusb/udev", "Validated"]
+        },
+        {
+          id: "gw-inv", layer: "6. Gateway Agent", name: "USB Path Inventory", path: "gateway/hardware/inventory.py",
+          summary: "Optional multi-board boards.json loader mapping persistent physical USB paths to board IDs.",
+          details: ["Defaults to single pynq_z2 board when boards.json is omitted.", "Validates physical USB path syntax and fails closed if shared FTDI serials are ambiguous."],
+          badges: ["boards.json", "Fail-closed"]
+        },
+        {
+          id: "gw-store", layer: "6. Gateway Agent", name: "Gateway Local State", path: "data/gateway.db, gateway.token, jobs/, locks/, logs/",
+          summary: "Local SQLite queue/logs DB, secret token file, temporary downloads, flock files, and logs.",
+          details: ["gateway.db (0600): jobs, job_logs, board_states, sqlite_sequence.", "gateway.token (0600, gitignored): bearer token authenticating WSS & downloads.", "Temporary job .bit files cleaned after execution when cleanup_job_artifacts=True."],
+          badges: ["0600", "Local state"]
+        },
+        {
+          id: "hw-usb", layer: "7. Physical Hardware", name: "FTDI USB-JTAG Cable", path: "udev 99-openfpgaloader.rules",
+          summary: "USB bridge connecting HP 280 Pro G4 Ubuntu gateway to PYNQ-Z2 programming interface.",
+          details: ["Grants non-root access via GROUP='plugdev', MODE='664'.", "Selected unambiguously by busdev_num / physical USB path."],
+          badges: ["FTDI", "plugdev"]
+        },
+        {
+          id: "hw-pynq", layer: "7. Physical Hardware", name: "PYNQ-Z2 FPGA Board", path: "XC7Z020-1CLG400 · JP4=JTAG",
+          summary: "Target Xilinx Zynq-7000 board programmed directly via JTAG without Linux, SD card, or SSH.",
+          details: ["JP4 jumper set to JTAG mode; powered via USB/DC.", "Physical LED0 ~1 Hz blink programming milestone confirmed PASS."],
+          badges: ["XC7Z020", "JTAG"]
+        },
+        {
+          id: "dp-systemd", layer: "8. Deploy Templates", name: "Hardened systemd Units", path: "deploy/systemd/*.service",
+          summary: "Uninstalled production templates targeting /opt/fpga-nexus under dedicated fpga-nexus user.",
+          details: ["Uses LoadCredential=gateway_token, ProtectSystem=strict, UMask=0027.", "Gateway unit adds SupplementaryGroups=plugdev for non-root USB-JTAG access."],
+          badges: ["Not installed", "Stage E3"]
+        },
+        {
+          id: "dp-examples", layer: "8. Deploy Templates", name: "Config Examples", path: "deploy/env/gateway.env.example, boards.json.example",
+          summary: "Example environment and multi-board inventory files for future separate-machine rollout.",
+          details: ["gateway.env holds non-secret URLs/IDs only (no plaintext tokens).", "boards.json.example illustrates pynq_z2_slot1 / slot2 physical USB path pinning."],
+          badges: ["Templates", "No secrets"]
+        },
+      ];
+
+      const EDGES = [
+        { from: "user-browser", to: "web-shell", flow: "control", label: "HTTPS" },
+        { from: "admin-browser", to: "web-shell", flow: "control", label: "HTTPS" },
+        { from: "host-cli", to: "srv-app", flow: "bitstream", label: "HTTPS + Bearer" },
+        { from: "web-shell", to: "web-api", flow: "control" },
+        { from: "web-app", to: "web-api", flow: "control" },
+        { from: "web-admin", to: "web-api", flow: "control" },
+        { from: "web-api", to: "srv-app", flow: "control", label: "REST JSON / .bit" },
+        { from: "srv-main", to: "srv-app", flow: "control", label: "TLS Bind" },
+        { from: "srv-main", to: "st-tls", flow: "control", label: "SIGHUP" },
+        { from: "srv-main", to: "gw-agent", flow: "deploy", dashed: true, label: "optional local" },
+        { from: "srv-app", to: "srv-ws", flow: "control" },
+        { from: "srv-app", to: "srv-db", flow: "control" },
+        { from: "srv-ws", to: "srv-db", flow: "hardware" },
+        { from: "srv-db", to: "st-central-db", flow: "control", label: "WAL" },
+        { from: "srv-db", to: "st-proj-art", flow: "bitstream", label: "save .bit" },
+        { from: "srv-db", to: "st-job-stg", flow: "bitstream", label: "stage copy" },
+        { from: "srv-ws", to: "gw-remote", flow: "hardware", label: "WSS heartbeats / dispatch" },
+        { from: "gw-remote", to: "srv-app", flow: "bitstream", label: "GET /bitstream" },
+        { from: "gw-agent", to: "gw-remote", flow: "control" },
+        { from: "gw-agent", to: "gw-bmgr", flow: "hardware" },
+        { from: "gw-agent", to: "gw-jmgr", flow: "bitstream" },
+        { from: "gw-agent", to: "gw-inv", flow: "hardware" },
+        { from: "gw-remote", to: "gw-jmgr", flow: "bitstream" },
+        { from: "gw-remote", to: "gw-bmgr", flow: "hardware" },
+        { from: "gw-remote", to: "gw-det", flow: "hardware" },
+        { from: "gw-jmgr", to: "gw-prog", flow: "bitstream", label: "FIFO" },
+        { from: "gw-jmgr", to: "gw-store", flow: "bitstream" },
+        { from: "gw-prog", to: "gw-det", flow: "hardware" },
+        { from: "gw-inv", to: "gw-det", flow: "hardware" },
+        { from: "gw-prog", to: "hw-usb", flow: "bitstream", label: "openFPGALoader" },
+        { from: "gw-det", to: "hw-usb", flow: "hardware", label: "lsusb / JTAG" },
+        { from: "hw-usb", to: "hw-pynq", flow: "bitstream", label: "JTAG" },
+        { from: "srv-db", to: "cm-sec", flow: "shared", dashed: true },
+        { from: "srv-db", to: "cm-bit", flow: "shared", dashed: true },
+        { from: "srv-db", to: "cm-brd", flow: "shared", dashed: true },
+        { from: "gw-remote", to: "cm-ws", flow: "shared", dashed: true },
+        { from: "gw-prog", to: "cm-bit", flow: "shared", dashed: true },
+        { from: "gw-prog", to: "cm-brd", flow: "shared", dashed: true },
+        { from: "gw-agent", to: "cm-sec", flow: "shared", dashed: true },
+        { from: "host-cli", to: "cm-bit", flow: "shared", dashed: true },
+        { from: "dp-systemd", to: "srv-main", flow: "deploy", dashed: true },
+        { from: "dp-systemd", to: "gw-agent", flow: "deploy", dashed: true },
+        { from: "dp-examples", to: "gw-inv", flow: "deploy", dashed: true },
+      ];
+
+      const SEQUENCE_STEPS = [
+        ["1", "User -> Server", "Authenticate", "Browser submits credentials; server verifies bounded scrypt hash (with dummy verify for unknown users) and returns a 256-bit Bearer token.", "POST /api/v1/auth/login -> 200 {token}"],
+        ["2", "Gateway -> Server", "Live Hardware Scan", "Gateway scans USB/FTDI & JTAG chain over lsusb/udevadm and reports board status over WSS. Offline/stale gateways never appear Available.", "WSS /ws/gateway heartbeat + board_status"],
+        ["3", "User -> Server", "Reserve Live Board", "Server atomically checks gateway online + USB/JTAG detected + not busy/maintenance and writes a unique active reservation.", "POST /api/v1/boards/{id}/reserve -> 201"],
+        ["4", "User -> Server", "Save .bit to Project", "Browser hashes .bit via SHA-256 and uploads once into the user's permanent project library (max 100 files / 512 MiB per project).", "POST /api/v1/projects/{pid}/artifacts -> 201"],
+        ["5", "Server -> Storage", "Validate & Persist", "Validates extension, 64 MiB limit, Xilinx sync word & SHA-256; writes atomically to project_artifacts/{artifact_id}.bit (0700).", "data/server/project_artifacts/*.bit"],
+        ["6", "User -> Server", "Submit Job from Artifact", "User selects board, project, and saved bitstream file (no re-upload). Server verifies ownership & reservation, stages copy to bitstreams/{job_id}.bit.", "POST /api/v1/jobs/from-artifact -> 202"],
+        ["7", "Server -> Gateway", "Dispatch via WSS", "Central server pushes job metadata (job_id, download_path, sha256, board_id) through bounded WSS outbox (max 256).", "WSS job_dispatch"],
+        ["8", "Gateway -> Server", "Download Bitstream", "Gateway validates download_path against strict SAFE_DOWNLOAD_PATH_RE, then fetches staged .bit (symlink-safe, Cache-Control: no-store).", "HTTPS GET /api/v1/gateway/jobs/{jid}/bitstream"],
+        ["9", "Gateway -> Programmer", "FIFO Queue & Locks", "GatewayJobManager serializes per-board FIFO queue; programmer acquires in-process lock + cross-process flock and re-verifies SHA-256 & JTAG ID.", "gateway.db + data/locks/*.lock"],
+        ["10", "Programmer -> PYNQ-Z2", "USB-JTAG Flashing", "Runs fixed openFPGALoader argv (shell=False, start_new_session=True, timeout 120 s) to flash XC7Z020 directly over JTAG.", "openFPGALoader -b pynq_z2 ..."],
+        ["11", "Gateway -> Server", "Status & Logs", "Captures stdout/stderr, duration & exit code; sends allowlisted job_update/job_result (terminal states are immutable).", "WSS job_update / job_result"],
+        ["12", "User -> Server", "Confirm & Release", "User inspects logs, confirms physical hardware behavior (e.g., LED0 blink), and releases the reservation for the next user.", "POST /hardware-confirm & /boards/{id}/release"],
+      ];
+
+      const compMap = Object.fromEntries(COMPONENTS.map(c => [c.id, c]));
+      let activeFlow = "all";
+      let selectedId = null;
+
+      // Render sequence cards
+      const seqGrid = document.getElementById("seqGrid");
+      SEQUENCE_STEPS.forEach(([num, actor, title, desc, ep]) => {
+        const card = document.createElement("div");
+        card.className = "seq-step";
+        const top = document.createElement("div");
+        top.className = "seq-step-top";
+        const n = document.createElement("span");
+        n.className = "seq-num";
+        n.textContent = "STEP " + num;
+        const a = document.createElement("span");
+        a.className = "seq-arrow";
+        a.textContent = actor;
+        top.append(n, a);
+        const h = document.createElement("h4");
+        h.textContent = title;
+        const p = document.createElement("p");
+        p.textContent = desc;
+        const c = document.createElement("code");
+        c.textContent = ep;
+        card.append(top, h, p, c);
+        seqGrid.appendChild(card);
+      });
+
+      // Render directory table
+      const dirBody = document.getElementById("dirBody");
+      function renderDirectory(query) {
+        dirBody.textContent = "";
+        const q = (query || "").trim().toLowerCase();
+        COMPONENTS.forEach(comp => {
+          const hay = [comp.layer, comp.name, comp.path, comp.summary, comp.details.join(" "), comp.badges.join(" ")].join(" ").toLowerCase();
+          if (q && !hay.includes(q)) return;
+          const tr = document.createElement("tr");
+          const cells = [comp.layer, comp.name, comp.path, comp.summary, comp.badges.join(" · ")];
+          cells.forEach((val, idx) => {
+            const td = document.createElement("td");
+            if (idx === 2) {
+              const code = document.createElement("code");
+              code.textContent = val;
+              td.appendChild(code);
+            } else if (idx === 1) {
+              const strong = document.createElement("strong");
+              strong.textContent = val;
+              td.appendChild(strong);
+            } else {
+              td.textContent = val;
+            }
+            tr.appendChild(td);
+          });
+          dirBody.appendChild(tr);
+        });
+      }
+      renderDirectory("");
+
+      // Draw SVG connectors dynamically from real DOM boxes
+      const stage = document.getElementById("diagramStage");
+      const svg = document.getElementById("edgeSvg");
+
+      function makeSvgEl(tag, attrs) {
+        const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+        return el;
+      }
+
+      function edgeVisible(e) {
+        if (selectedId) return e.from === selectedId || e.to === selectedId;
+        if (activeFlow !== "all") return e.flow === activeFlow;
+        return true;
+      }
+
+      function drawEdges() {
+        const stageRect = stage.getBoundingClientRect();
+        if (stageRect.width === 0 || stageRect.height === 0) return;
+
+        svg.setAttribute("viewBox", `0 0 ${stageRect.width} ${stageRect.height}`);
+        svg.setAttribute("width", String(stageRect.width));
+        svg.setAttribute("height", String(stageRect.height));
+        svg.textContent = "";
+
+        const defs = makeSvgEl("defs", {});
+        Object.entries(FLOW_COLORS).forEach(([flow, color]) => {
+          const marker = makeSvgEl("marker", {
+            id: "arrow-" + flow,
+            viewBox: "0 0 10 10",
+            refX: 8, refY: 5,
+            markerWidth: 6, markerHeight: 6,
+            orient: "auto-start-reverse"
+          });
+          marker.appendChild(makeSvgEl("path", { d: "M 0 1.2 L 9 5 L 0 8.8 z", fill: color }));
+          defs.appendChild(marker);
+        });
+        svg.appendChild(defs);
+
+        const rects = {};
+        stage.querySelectorAll(".node[data-id]").forEach(el => {
+          const r = el.getBoundingClientRect();
+          rects[el.dataset.id] = {
+            l: r.left - stageRect.left,
+            r: r.right - stageRect.left,
+            t: r.top - stageRect.top,
+            b: r.bottom - stageRect.top,
+            cx: (r.left + r.right) / 2 - stageRect.left,
+            cy: (r.top + r.bottom) / 2 - stageRect.top,
+          };
+        });
+
+        const labelsToDraw = [];
+
+        EDGES.forEach(e => {
+          const a = rects[e.from], b = rects[e.to];
+          if (!a || !b) return;
+          const color = FLOW_COLORS[e.flow] || "#64748B";
+          const vis = edgeVisible(e);
+          const sameRow = Math.abs(a.cy - b.cy) < 35;
+
+          let x1, y1, x2, y2, d;
+          if (sameRow) {
+            const goRight = b.cx > a.cx;
+            x1 = goRight ? a.r : a.l;
+            y1 = a.cy;
+            x2 = goRight ? b.l : b.r;
+            y2 = b.cy;
+            d = `M ${x1} ${y1} L ${x2} ${y2}`;
+          } else {
+            const goDown = b.cy > a.cy;
+            x1 = a.cx;
+            y1 = goDown ? a.b : a.t;
+            x2 = b.cx;
+            y2 = goDown ? b.t : b.b;
+            const midY = (y1 + y2) / 2;
+            d = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+          }
+
+          const path = makeSvgEl("path", {
+            d,
+            stroke: color,
+            "marker-end": `url(#arrow-${e.flow})`,
+            class: `edge-path${e.dashed ? " dashed" : ""}${vis ? (selectedId || activeFlow !== "all" ? " hi" : "") : " dim"}`
+          });
+          svg.appendChild(path);
+
+          if (e.label && vis && (selectedId || activeFlow !== "all")) {
+            labelsToDraw.push({ x: (x1 + x2) / 2, y: (y1 + y2) / 2, text: e.label, color });
+          }
+        });
+
+        labelsToDraw.forEach(lbl => {
+          const w = lbl.text.length * 5.8 + 10;
+          const rect = makeSvgEl("rect", {
+            x: lbl.x - w / 2, y: lbl.y - 8, width: w, height: 15, rx: 4,
+            class: "edge-label-bg", stroke: lbl.color
+          });
+          const text = makeSvgEl("text", {
+            x: lbl.x, y: lbl.y + 3, "text-anchor": "middle", class: "edge-label"
+          });
+          text.textContent = lbl.text;
+          svg.appendChild(rect);
+          svg.appendChild(text);
+        });
+      }
+
+      // Highlight nodes + Guided Voice Tour narration
+      const NARRATIONS = {
+        "user-browser": "First, in layer one, we have the Standard User Browser. This is where students and engineers open the FPGA Nexus website using secure HTTPS. From here, a user creates an account, logs in, sees which FPGA boards are actually turned on and ready, reserves a board for their session, saves their compiled dot bit design files inside their project, starts programming the board, and finally confirms that their hardware works before releasing the board for the next person.",
+        "admin-browser": "Next is the Administrator Browser. This looks like the same website, but it opens a completely separate Admin Portal meant only for trusted lab administrators. Every admin action is double-checked on the server, never just hidden in the browser. Administrators use it to approve or suspend user accounts, manage roles, mark boards for maintenance, watch live gateway health, inspect charts and activity logs, adjust lab settings, and download safe CSV reports.",
+        "host-cli": "Beside the browsers is the Host CLI, a command-line helper and Python toolkit for engineers who prefer working straight from their terminal. It lets a host computer register itself, log in, check available boards, and upload a compiled bitstream file over encrypted HTTPS. For safety, it refuses to send login tokens over unencrypted plain HTTP to any remote machine.",
+        "web-shell": "Moving down to layer two, the Web Frontend starts with the SPA Shell and Arctic White Theme. Think of this as the clean visual frame of the website. It keeps the user portal and admin portal cleanly separated, adapts smoothly to laptops and tablets, adds version tags to stylesheets and scripts so browsers always load fresh updates, and avoids inline scripts so strong Content Security Policies stay enforced.",
+        "web-api": "Beside it sits the API and Crypto Client. Every time a user clicks a button in the website, this helper handles the conversation with the central server. It keeps the user's temporary login token in session storage, attaches it to each request, calculates a SHA-256 fingerprint of any uploaded bitstream right inside the browser before it even leaves the computer, and turns raw server errors into clear messages.",
+        "web-app": "Next is the User Portal Logic. This JavaScript file powers all six screens a normal user sees: the Dashboard, Explore Boards, My Projects where bitstreams stay saved permanently, the five-step Upload and Program wizard, My Jobs with the live last-submission tracker, and My Account. Notice that it intentionally hides raw USB-JTAG hardware diagnostics from normal users and never injects raw HTML, which helps block cross-site scripting attacks.",
+        "web-admin": "The last block in the frontend is the Admin Portal Logic. It drives all nine admin screens, including platform statistics, user management, reservations, hardware and gateway diagnostics, jobs, projects, analytics, the audit log, and settings. Every chart and counter comes live from the central database, with zero fake placeholder numbers.",
+        "srv-main": "Now we enter layer three, the Central Server, which is the brain of FPGA Nexus. It begins with the Server CLI and TLS Supervisor. Before it even opens a network port, it checks and loads the encryption certificate so the server never starts half-configured. When certificates are renewed, sending a SIGHUP signal reloads them gracefully without dropping active connections, and if anything is wrong, it safely keeps the old working certificate. It also handles creating admins, generating gateway tokens securely, and optionally running a local gateway alongside the server.",
+        "srv-app": "Right next to it is the REST Router and Security Layer. Think of this as the main front desk of the backend. It answers every web API request and serves the website files while attaching security headers like CSP and nosniff. It hides the server software version, limits login attempts and user uploads to thirty per minute, times out slow stalled connections after thirty seconds, rejects bad content types, checks for null bytes and bad filenames, and blocks symlink tricks on bitstream downloads.",
+        "srv-ws": "Beside the router sits the Gateway WebSocket Hub. Instead of the central server reaching out into lab PCs, each gateway dials into this hub over an encrypted WebSocket connection. The hub checks the gateway's secret token, validates the handshake key, limits each outgoing message queue to two hundred fifty-six items so a slow connection cannot eat up memory, sends programming jobs downstream, and strictly filters incoming status updates.",
+        "srv-db": "Completing layer three is the Central Data and RBAC Store. Every piece of application logic and permission check lives right here. It verifies passwords with scrypt and even runs a fake check for unknown usernames so attackers cannot guess valid accounts by timing responses. It blocks one gateway from hijacking a board owned by another online gateway, ensures finished jobs cannot be overwritten, enforces project file quotas, cleans up old temporary job files, keeps CSV exports safe from spreadsheet formulas, and writes an append-only audit log.",
+        "st-central-db": "In layer four, Server Storage, the first block is the Central Database, a SQLite database running in write-ahead log mode and locked down to owner-only permissions. It stores twelve active application tables covering users, sessions, gateways, boards, reservations, projects, saved bitstreams, programming jobs, events, settings, hosts, and the audit log. One old ssh_sessions table remains quietly read-only for history, with zero active routes pointing to it.",
+        "st-proj-art": "Next is the Project Bitstream Library. This protected folder is where uploaded dot bit files live permanently inside a user's project. Each file gets a unique internal ID so uploading two files with the same name never overwrites either one. Unlike temporary job files, these saved assets are never deleted by routine cleanup, and each project is capped at one hundred files or five hundred twelve megabytes.",
+        "st-job-stg": "Below that is the Job Staging Area. Whenever a user starts a programming job from their project library, the server places a temporary copy of that exact bitstream here so the gateway can download it securely with caching turned off. Old completed job copies are automatically cleaned up after seven days or above two gigabytes, and abandoned partial uploads vanish after one hour, while active running jobs are always protected.",
+        "st-tls": "Beside staging are the TLS Certificates and Private Key files. Right now they hold a temporary self-signed certificate for local lab testing on the Ethernet network. The private key file is locked to owner-only permissions, kept out of Git completely, and created atomically so no brief unsafe permission window ever occurs. For full production, an institutional IT certificate will replace the dev certificate here.",
+        "cm-sec": "On the right side, layer five holds the Shared Core Library used by both server and gateway. Security Helpers provides password hashing with safe upper bounds on memory and CPU cost so a tampered database cannot freeze the server, dummy timing-safe checks, secure random tokens hashed with SHA-256, owner-only secret file helpers, certificate expiry checks, and log redaction so secrets never leak to screen.",
+        "cm-bit": "Next is the Bitstream Validator. Before a file is trusted anywhere—on the host, on the server, or on the gateway—this shared tool opens its header, confirms it is a genuine Xilinx 7-series dot bit file with the right sync word, checks that it stays under sixty-four megabytes, verifies safe file paths, and computes its SHA-256 fingerprint.",
+        "cm-brd": "Below that is the Board Profile Registry. This is simply a strict allowlist of FPGA boards the platform officially supports, such as the PYNQ-Z2 with its XC7Z020 chip. Using an allowlist stops anyone from slipping unexpected board names or flags into programming commands.",
+        "cm-ws": "The fourth shared module is the WebSocket Client. Written purely with Python's built-in libraries and zero outside packages, it handles encrypted WebSocket connections, framing, and IPv6-safe host headers between the gateway agent and the central server.",
+        "gw-agent": "Now we reach layer six, the Gateway Agent, running on the Ubuntu PC physically wired to the FPGA hardware. Notice that it opens zero incoming network ports—it only dials outbound to the central server. The Agent CLI and Config block handles commands like scanning boards, listing USB devices, programming locally, or running continuously. It reads its secret token safely from a file or environment variable without ever printing it, sets a one hundred twenty second programming timeout, and shuts down cleanly on SIGTERM.",
+        "gw-remote": "Next is the Remote Sync Client, which acts as the gateway's messenger to the central server. It keeps the WebSocket link alive, sends regular heartbeats and fresh USB scan results, and downloads staged bitstreams over HTTPS. Before it sends its secret token to fetch a file, it checks the download path against a strict pattern so it cannot be tricked into hitting the wrong URL. It also bounds its internal queues and stops multiple scan threads from piling up at once.",
+        "gw-jmgr": "Beside it is the Job Queue Manager. Imagine a tidy single-file line for each physical FPGA board. Using a persistent first-in, first-out queue saved inside the gateway database, this manager guarantees that two users can never clash and program the same board at the same time. It also blocks duplicate job IDs, handles cancellations for queued jobs, and records every line of programming output.",
+        "gw-bmgr": "Next is the Board State Manager. It tracks whether each connected board is idle, busy programming, or offline right here on the gateway side, making sure hardware state stays honest and never pretends an unplugged board is ready to use.",
+        "gw-prog": "Moving to the lower row of the gateway, the FPGA Programmer is the component that actually flashes the chip. It re-checks the bitstream, grabs both an in-process lock and an operating-system file lock, and launches openFPGALoader with a fixed list of arguments and shell execution completely turned off—eliminating shell command injection. It runs inside its own process group so if a flash ever hangs past the timeout, the entire process tree is terminated cleanly.",
+        "gw-det": "Beside the programmer is the USB and JTAG Detector. It uses Linux tools like lsusb, udevadm, and JTAG chain scans to check whether a physical FPGA is actually plugged in and powered on. Every USB bus number and serial selector is strictly validated before being passed to any command.",
+        "gw-inv": "Next is the USB Path Inventory. If a lab connects multiple identical FPGA boards that happen to share the same factory FTDI serial number, this module reads an optional boards.json file to pin each board ID to its exact physical USB port. If the mapping ever looks ambiguous, it fails closed rather than accidentally flashing the wrong student's board.",
+        "gw-store": "Completing the gateway layer is Gateway Local State. This holds the owner-only gateway database for local jobs and logs, the secret owner-only gateway token file that stays out of Git, temporary downloaded bitstreams that are cleaned up after flashing, lock files for safe concurrency, and the programming log.",
+        "hw-usb": "Now we touch layer seven, Physical Hardware. First is the FTDI USB-JTAG Interface cable bridging the Ubuntu gateway PC to the FPGA board. Linux udev rules grant safe non-root access to the plugdev group, so the gateway never needs administrator root privileges just to program a chip.",
+        "hw-pynq": "And connected to that cable is the PYNQ-Z2 FPGA Board itself, powered by a Xilinx Zynq XC7Z020 chip with jumper JP4 set to JTAG mode. Because the gateway programs the chip directly over USB-JTAG, this board needs no SD card, no embedded Linux, no separate Ethernet cable, and no SSH server. Physical programming has already been verified with LED0 blinking cleanly at about one hertz.",
+        "dp-systemd": "Finally, layer eight holds our Production Templates—ready for future deployment, though not installed yet. The hardened systemd service units run both server and gateway under a locked-down non-root fpga-nexus account, pass secret tokens securely with LoadCredential, lock the filesystem read-only with ProtectSystem strict, restrict default file permissions, and grant USB access cleanly through plugdev.",
+        "dp-examples": "And the last block is the Config Templates folder. It provides safe example files showing how to set non-secret gateway URLs and map multiple boards by physical USB port when deploying across separate machines in the lab. And that completes the entire FPGA Nexus architecture from browser click all the way down to the blinking FPGA hardware."
+      };
+
+      const TOUR_ORDER = COMPONENTS.map(c => c.id);
+      const speechSupported = ("speechSynthesis" in window) && ("SpeechSynthesisUtterance" in window);
+
+      const tourStartBtn = document.getElementById("tourStartBtn");
+      const tourPauseBtn = document.getElementById("tourPauseBtn");
+      const tourPrevBtn = document.getElementById("tourPrevBtn");
+      const tourNextBtn = document.getElementById("tourNextBtn");
+      const tourStopBtn = document.getElementById("tourStopBtn");
+      const voiceSelect = document.getElementById("voiceSelect");
+      const rateSelect = document.getElementById("rateSelect");
+      const tourFill = document.getElementById("tourFill");
+      const tourStatus = document.getElementById("tourStatus");
+      const tourLabel = document.getElementById("tourLabel");
+      const tourVoiceNote = document.getElementById("tourVoiceNote");
+      const tourText = document.getElementById("tourText");
+      const explainBlockBtn = document.getElementById("explainBlockBtn");
+
+      let availableVoices = [];
+      let tourActive = false;
+      let tourPaused = false;
+      let tourSingleMode = false;
+      let tourIdx = 0;
+      let tourToken = 0;
+      let activeUtterance = null;
+      let fallbackTimer = null;
+      const tourAudio = new Audio();
+      tourAudio.preload = "auto";
+      let preloadedAudio = null;
+      let audioMode = "mp3";
+
+      function scoreVoice(v) {
+        const name = (v.name || "").toLowerCase();
+        const lang = (v.lang || "").toLowerCase();
+        let score = 0;
+        if (lang.startsWith("en")) score += 50;
+        if (lang === "en-us" || lang === "en-gb" || lang === "en-in") score += 15;
+        if (/natural|neural|online|premium|enhanced|studio/.test(name)) score += 60;
+        if (/google|microsoft|aria|ava|jenny|guy|samantha|daniel|karen|moira|rishi|zira|libby|sonia/.test(name)) score += 40;
+        if (/espeak|festival|mbrola|compact/.test(name)) score -= 30;
+        if (v.default) score += 8;
+        return score;
+      }
+
+      function populateVoices() {
+        const prev = voiceSelect.value || "mp3";
+        voiceSelect.textContent = "";
+        const mp3Opt = document.createElement("option");
+        mp3Opt.value = "mp3";
+        mp3Opt.textContent = "Ava Neural — Offline MP3 (Natural)";
+        voiceSelect.appendChild(mp3Opt);
+
+        if (speechSupported) {
+          const voices = window.speechSynthesis.getVoices() || [];
+          availableVoices = voices.slice().sort((a, b) => scoreVoice(b) - scoreVoice(a));
+          availableVoices.forEach((v, i) => {
+            const opt = document.createElement("option");
+            opt.value = String(i);
+            opt.textContent = `${v.name} (${v.lang})`;
+            voiceSelect.appendChild(opt);
+          });
+        }
+        voiceSelect.value = (prev === "mp3" || (prev !== "" && !Number.isNaN(parseInt(prev, 10)) && availableVoices[parseInt(prev, 10)])) ? prev : "mp3";
+        audioMode = voiceSelect.value === "mp3" ? "mp3" : "speech";
+        tourVoiceNote.textContent = audioMode === "mp3"
+          ? "Using embedded offline Ava Neural MP3 narration (works in Brave, Chrome, Firefox, Edge & Safari)."
+          : (availableVoices.length ? `Using ${availableVoices[parseInt(voiceSelect.value, 10) || 0].name}.` : "Captions mode ready.");
+      }
+
+      if (speechSupported) {
+        populateVoices();
+        window.speechSynthesis.onvoiceschanged = populateVoices;
+      } else {
+        populateVoices();
+      }
+
+      function toSpokenText(text) {
+        return text
+          .replace(/\bPYNQ-Z2\b/g, "pink zee two")
+          .replace(/\bXC7Z020\b/g, "X C 7 Z 0 2 0")
+          .replace(/\bopenFPGALoader\b/g, "open F P G A loader")
+          .replace(/\bSQLite\b/g, "S Q Lite")
+          .replace(/\bSHA-256\b/g, "Shah two fifty-six")
+          .replace(/\bscrypt\b/g, "ess-crypt")
+          .replace(/\bJTAG\b/g, "jay tag")
+          .replace(/\bUSB-JTAG\b/g, "U S B jay tag")
+          .replace(/\bHTTPS\b/g, "H T T P S")
+          .replace(/\bHTTP\b/g, "H T T P")
+          .replace(/\bWSS\b/g, "secure WebSocket")
+          .replace(/\bRBAC\b/g, "role-based access control")
+          .replace(/\bFTDI\b/g, "F T D I")
+          .replace(/\bTLS\b/g, "T L S")
+          .replace(/\bCSP\b/g, "content security policy")
+          .replace(/\bCSV\b/g, "C S V")
+          .replace(/\bCLI\b/g, "command line tool")
+          .replace(/\bAPI\b/g, "A P I")
+          .replace(/\bSPA\b/g, "single-page app")
+          .replace(/\bWAL\b/g, "write-ahead log")
+          .replace(/\bFIFO\b/g, "first-in, first-out")
+          .replace(/\bSIGTERM\b/g, "sig-term")
+          .replace(/\bSIGHUP\b/g, "sig-hup")
+          .replace(/\bsystemd\b/g, "system D")
+          .replace(/\budevadm\b/g, "u-dev admin")
+          .replace(/\blsusb\b/g, "list U S B")
+          .replace(/\budev\b/g, "u-dev")
+          .replace(/\bplugdev\b/g, "plug-dev")
+          .replace(/\bsymlink\b/g, "symbolic link")
+          .replace(/\bnosniff\b/g, "no-sniff")
+          .replace(/\bIPv6\b/g, "I P version 6")
+          .replace(/\bboards\.json\b/g, "boards dot jay-son")
+          .replace(/\bssh_sessions\b/g, "old S S H sessions")
+          .replace(/\bSSH\b/g, "S S H")
+          .replace(/\bdot bit\b/g, "dot bit")
+          .replace(/->/g, " to ");
+      }
+
+      function splitSentences(text) {
+        return (text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) || [text]).map(s => s.trim()).filter(Boolean);
+      }
+
+      function cancelSpeech() {
+        tourToken += 1;
+        activeUtterance = null;
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        try {
+          tourAudio.onended = null;
+          tourAudio.onerror = null;
+          tourAudio.pause();
+          tourAudio.currentTime = 0;
+        } catch (_) {}
+        if (speechSupported) {
+          try { window.speechSynthesis.cancel(); } catch (_) {}
+        }
+      }
+
+      function setTourButtons() {
+        tourStartBtn.textContent = tourActive && tourPaused ? "Resume Tour" : (tourActive ? "Restart Tour" : "Start Voice Tour");
+        tourPauseBtn.disabled = !tourActive;
+        tourPauseBtn.textContent = tourPaused ? "Resume" : "Pause";
+        tourPrevBtn.disabled = !tourActive || tourSingleMode || tourIdx <= 0;
+        tourNextBtn.disabled = !tourActive || tourSingleMode || tourIdx >= TOUR_ORDER.length - 1;
+        tourStopBtn.disabled = !tourActive;
+      }
+
+      function clearSpeakingClass() {
+        stage.querySelectorAll(".node.speaking").forEach(el => el.classList.remove("speaking"));
+      }
+
+      function updateInspector() {
+        const title = document.getElementById("insTitle");
+        const path = document.getElementById("insPath");
+        const summary = document.getElementById("insSummary");
+        const details = document.getElementById("insDetails");
+        const conns = document.getElementById("insConns");
+
+        explainBlockBtn.disabled = !(selectedId && compMap[selectedId]);
+
+        if (!selectedId || !compMap[selectedId]) {
+          title.textContent = "Select a component";
+          path.textContent = "Click any block in the diagram";
+          summary.textContent = "Inspect every module's exact responsibilities, security guarantees, limits, and inbound/outbound dependencies across the FPGA Nexus architecture.";
+          details.textContent = "";
+          [
+            "Pure Python 3.12 stdlib runtime (+ optional distro cryptography).",
+            "Live board availability strictly requires online gateway + verified USB/JTAG.",
+            "Legacy direct PYNQ SSH / SD-card architecture is retired."
+          ].forEach(t => {
+            const li = document.createElement("li");
+            li.textContent = t;
+            details.appendChild(li);
+          });
+          conns.textContent = "";
+          const chip = document.createElement("div");
+          chip.className = "conn-chip";
+          chip.textContent = "Flow filter: " + activeFlow.toUpperCase();
+          const sp = document.createElement("span");
+          sp.textContent = "Click any node to highlight its direct edges & protocol labels.";
+          chip.appendChild(sp);
+          conns.appendChild(chip);
+          return;
+        }
+
+        const c = compMap[selectedId];
+        title.textContent = c.name;
+        path.textContent = c.path;
+        summary.textContent = c.summary;
+        details.textContent = "";
+        c.details.forEach(item => {
+          const li = document.createElement("li");
+          li.textContent = item;
+          details.appendChild(li);
+        });
+
+        conns.textContent = "";
+        const related = EDGES.filter(e => e.from === c.id || e.to === c.id);
+        related.forEach(e => {
+          const chip = document.createElement("div");
+          chip.className = "conn-chip";
+          const isOut = e.from === c.id;
+          const peer = compMap[isOut ? e.to : e.from];
+          chip.textContent = (isOut ? "-> " : "<- ") + (peer ? peer.name : (isOut ? e.to : e.from));
+          const sp = document.createElement("span");
+          sp.textContent = e.flow.toUpperCase() + (e.label ? " · " + e.label : "");
+          chip.appendChild(sp);
+          conns.appendChild(chip);
+        });
+      }
+
+      function switchToDiagramTab() {
+        document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "diagram"));
+        document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === "tab-diagram"));
+      }
+
+      function highlightAndScroll(id) {
+        activeFlow = "all";
+        document.querySelectorAll(".flow-btn").forEach(b => b.classList.toggle("active", b.dataset.flow === "all"));
+        selectedId = id;
+        applyFilters();
+        clearSpeakingClass();
+        const el = stage.querySelector(`.node[data-id="${id}"]`);
+        if (el) {
+          el.classList.add("speaking");
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
+
+      function speakBlockAudio(id, text, token, onDone) {
+        const rate = parseFloat(rateSelect.value) || 1.0;
+        const sentences = splitSentences(text);
+
+        if (voiceSelect.value === "mp3") {
+          audioMode = "mp3";
+          const nextIdx = TOUR_ORDER.indexOf(id) + 1;
+          if (nextIdx > 0 && nextIdx < TOUR_ORDER.length) {
+            preloadedAudio = new Audio(`architecture-audio/${TOUR_ORDER[nextIdx]}.mp3`);
+            preloadedAudio.preload = "auto";
+          }
+          tourAudio.src = `architecture-audio/${id}.mp3`;
+          tourAudio.playbackRate = rate;
+          tourAudio.onended = () => {
+            if (token !== tourToken) return;
+            onDone();
+          };
+          tourAudio.onerror = () => {
+            if (token !== tourToken) return;
+            tourVoiceNote.textContent = "Offline MP3 file not found next to HTML — falling back to browser speech/captions.";
+            speakSentences(sentences, token, onDone);
+          };
+          const playPromise = tourAudio.play();
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(() => {
+              if (token !== tourToken) return;
+              tourVoiceNote.textContent = "Audio playback blocked or missing MP3 — falling back to browser speech/captions.";
+              speakSentences(sentences, token, onDone);
+            });
+          }
+          return;
+        }
+
+        audioMode = "speech";
+        speakSentences(sentences, token, onDone);
+      }
+
+      function speakSentences(sentences, token, onDone) {
+        const idxVoice = parseInt(voiceSelect.value, 10);
+        const hasRealVoice = speechSupported && availableVoices.length > 0;
+        const rate = parseFloat(rateSelect.value) || 1.0;
+
+        if (!hasRealVoice) {
+          const totalWords = sentences.join(" ").split(/\s+/).length;
+          const ms = Math.max(3500, Math.round((totalWords / (2.6 * rate)) * 1000));
+          fallbackTimer = setTimeout(() => {
+            if (token !== tourToken) return;
+            onDone();
+          }, ms);
+          return;
+        }
+
+        let sIdx = 0;
+        function next() {
+          if (token !== tourToken) return;
+          if (sIdx >= sentences.length) {
+            onDone();
+            return;
+          }
+          const utt = new SpeechSynthesisUtterance(toSpokenText(sentences[sIdx]));
+          utt.rate = rate;
+          utt.pitch = 1.0;
+          if (!Number.isNaN(idxVoice) && availableVoices[idxVoice]) {
+            utt.voice = availableVoices[idxVoice];
+            utt.lang = availableVoices[idxVoice].lang;
+          } else {
+            utt.lang = "en-US";
+          }
+          utt.onend = () => {
+            if (token !== tourToken) return;
+            sIdx += 1;
+            fallbackTimer = setTimeout(next, 140);
+          };
+          utt.onerror = () => {
+            if (token !== tourToken) return;
+            sIdx += 1;
+            fallbackTimer = setTimeout(next, 120);
+          };
+          activeUtterance = utt;
+          window.speechSynthesis.speak(utt);
+        }
+        fallbackTimer = setTimeout(next, 60);
+      }
+
+      function finishTour() {
+        cancelSpeech();
+        tourActive = false;
+        tourPaused = false;
+        tourSingleMode = false;
+        clearSpeakingClass();
+        tourFill.style.width = "100%";
+        tourStatus.textContent = "Tour Complete · 31/31 blocks";
+        tourLabel.textContent = "Tour Finished";
+        tourText.textContent = "You have toured every active block in FPGA Nexus—from browser click down to USB-JTAG programming of the PYNQ-Z2 board. Click any block to revisit it or press Start Voice Tour to replay.";
+        setTourButtons();
+      }
+
+      function stopTour() {
+        cancelSpeech();
+        tourActive = false;
+        tourPaused = false;
+        tourSingleMode = false;
+        clearSpeakingClass();
+        tourStatus.textContent = "Ready · 31 blocks";
+        tourLabel.textContent = "Guided Voice Narration";
+        tourVoiceNote.textContent = voiceSelect.value === "mp3"
+          ? "Using embedded offline Ava Neural MP3 narration (works in Brave, Chrome, Firefox, Edge & Safari)."
+          : (availableVoices.length ? `Using ${availableVoices[Math.max(0, parseInt(voiceSelect.value, 10) || 0)].name}` : "Captions mode ready.");
+        tourFill.style.width = "0%";
+        setTourButtons();
+      }
+
+      function playTourStep(index) {
+        cancelSpeech();
+        const token = tourToken;
+        tourIdx = index;
+        const id = TOUR_ORDER[tourIdx];
+        const comp = compMap[id];
+        const text = NARRATIONS[id] || (comp ? comp.summary : "");
+        const pct = Math.round(((tourIdx + 1) / TOUR_ORDER.length) * 100);
+
+        switchToDiagramTab();
+        highlightAndScroll(id);
+        tourFill.style.width = pct + "%";
+        tourStatus.textContent = `Block ${tourIdx + 1} of ${TOUR_ORDER.length}`;
+        tourLabel.textContent = `Now Explaining: ${comp.name} (${comp.layer})`;
+        tourText.textContent = text;
+        setTourButtons();
+
+        speakBlockAudio(id, text, token, () => {
+          if (token !== tourToken) return;
+          if (tourSingleMode) {
+            tourActive = false;
+            tourPaused = false;
+            tourSingleMode = false;
+            clearSpeakingClass();
+            tourStatus.textContent = "Finished explaining block";
+            setTourButtons();
+            return;
+          }
+          if (tourIdx + 1 < TOUR_ORDER.length) {
+            fallbackTimer = setTimeout(() => {
+              if (token !== tourToken) return;
+              playTourStep(tourIdx + 1);
+            }, 420);
+          } else {
+            finishTour();
+          }
+        });
+      }
+
+      function startSingleBlockExplanation(id) {
+        if (!id || !compMap[id]) return;
+        cancelSpeech();
+        tourActive = true;
+        tourPaused = false;
+        tourSingleMode = true;
+        const idx = TOUR_ORDER.indexOf(id);
+        tourIdx = idx >= 0 ? idx : 0;
+        const token = tourToken;
+        const comp = compMap[id];
+        const text = NARRATIONS[id] || comp.summary;
+
+        switchToDiagramTab();
+        highlightAndScroll(id);
+        tourFill.style.width = `${Math.round(((tourIdx + 1) / TOUR_ORDER.length) * 100)}%`;
+        tourStatus.textContent = `Single block · ${tourIdx + 1} of ${TOUR_ORDER.length}`;
+        tourLabel.textContent = `Explaining: ${comp.name} (${comp.layer})`;
+        tourText.textContent = text;
+        setTourButtons();
+
+        speakBlockAudio(id, text, token, () => {
+          if (token !== tourToken) return;
+          tourActive = false;
+          tourPaused = false;
+          tourSingleMode = false;
+          clearSpeakingClass();
+          tourStatus.textContent = "Finished explaining block";
+          setTourButtons();
+        });
+      }
+
+      function applyFilters() {
+        const q = (document.getElementById("searchBox").value || "").trim().toLowerCase();
+        const connectedSet = new Set();
+        if (selectedId) {
+          connectedSet.add(selectedId);
+          EDGES.forEach(e => {
+            if (e.from === selectedId) connectedSet.add(e.to);
+            if (e.to === selectedId) connectedSet.add(e.from);
+          });
+        }
+        const flowSet = new Set();
+        if (activeFlow !== "all") {
+          EDGES.forEach(e => {
+            if (e.flow === activeFlow) { flowSet.add(e.from); flowSet.add(e.to); }
+          });
+        }
+
+        stage.querySelectorAll(".node[data-id]").forEach(el => {
+          const id = el.dataset.id;
+          const c = compMap[id];
+          el.classList.toggle("selected", id === selectedId);
+          let dim = false;
+          if (selectedId && !connectedSet.has(id)) dim = true;
+          else if (!selectedId && activeFlow !== "all" && !flowSet.has(id)) dim = true;
+          el.classList.toggle("dim", dim);
+
+          const hit = q && c && [c.layer, c.name, c.path, c.summary, c.details.join(" "), c.badges.join(" ")].join(" ").toLowerCase().includes(q);
+          el.classList.toggle("search-hit", Boolean(hit));
+        });
+
+        renderDirectory(q);
+        updateInspector();
+        requestAnimationFrame(drawEdges);
+      }
+
+      // Tour button handlers
+      tourStartBtn.addEventListener("click", () => {
+        if (tourActive && tourPaused) {
+          tourPaused = false;
+          if (audioMode === "mp3" && tourAudio.src && tourAudio.paused && tourAudio.currentTime > 0) {
+            tourAudio.play().catch(() => playTourStep(tourIdx));
+            setTourButtons();
+          } else if (speechSupported && window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+            setTourButtons();
+          } else if (tourSingleMode) {
+            startSingleBlockExplanation(selectedId);
+          } else {
+            playTourStep(tourIdx);
+          }
+          return;
+        }
+        tourActive = true;
+        tourPaused = false;
+        tourSingleMode = false;
+        playTourStep(0);
+      });
+
+      tourPauseBtn.addEventListener("click", () => {
+        if (!tourActive) return;
+        if (!tourPaused) {
+          tourPaused = true;
+          if (audioMode === "mp3" && !tourAudio.paused) {
+            tourAudio.pause();
+          } else if (speechSupported && window.speechSynthesis.speaking) {
+            window.speechSynthesis.pause();
+          } else {
+            cancelSpeech();
+          }
+        } else {
+          tourPaused = false;
+          if (audioMode === "mp3" && tourAudio.src && tourAudio.paused) {
+            tourAudio.play().catch(() => {
+              if (tourSingleMode) startSingleBlockExplanation(selectedId);
+              else playTourStep(tourIdx);
+            });
+          } else if (speechSupported && window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          } else if (tourSingleMode) {
+            startSingleBlockExplanation(selectedId);
+          } else {
+            playTourStep(tourIdx);
+          }
+        }
+        setTourButtons();
+      });
+
+      tourPrevBtn.addEventListener("click", () => {
+        if (tourActive && !tourSingleMode && tourIdx > 0) {
+          tourPaused = false;
+          playTourStep(tourIdx - 1);
+        }
+      });
+
+      tourNextBtn.addEventListener("click", () => {
+        if (tourActive && !tourSingleMode && tourIdx + 1 < TOUR_ORDER.length) {
+          tourPaused = false;
+          playTourStep(tourIdx + 1);
+        }
+      });
+
+      tourStopBtn.addEventListener("click", stopTour);
+      explainBlockBtn.addEventListener("click", () => startSingleBlockExplanation(selectedId));
+
+      voiceSelect.addEventListener("change", () => {
+        if (voiceSelect.value === "mp3") {
+          audioMode = "mp3";
+          tourVoiceNote.textContent = "Using embedded offline Ava Neural MP3 narration (works in Brave, Chrome, Firefox, Edge & Safari).";
+        } else {
+          audioMode = "speech";
+          const idx = parseInt(voiceSelect.value, 10);
+          if (!Number.isNaN(idx) && availableVoices[idx]) {
+            tourVoiceNote.textContent = `Using ${availableVoices[idx].name} · switch voice or speed anytime.`;
+          }
+        }
+        if (tourActive && !tourPaused) {
+          if (tourSingleMode) startSingleBlockExplanation(selectedId);
+          else playTourStep(tourIdx);
+        }
+      });
+
+      rateSelect.addEventListener("change", () => {
+        const rate = parseFloat(rateSelect.value) || 1.0;
+        if (audioMode === "mp3") {
+          tourAudio.playbackRate = rate;
+        } else if (tourActive && !tourPaused) {
+          if (tourSingleMode) startSingleBlockExplanation(selectedId);
+          else playTourStep(tourIdx);
+        }
+      });
+
+      // Wire diagram events
+      stage.querySelectorAll(".node[data-id]").forEach(el => {
+        el.addEventListener("click", () => {
+          if (tourActive) stopTour();
+          selectedId = (selectedId === el.dataset.id) ? null : el.dataset.id;
+          applyFilters();
+        });
+      });
+
+      document.querySelectorAll(".flow-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          if (tourActive) stopTour();
+          document.querySelectorAll(".flow-btn").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeFlow = btn.dataset.flow;
+          selectedId = null;
+          applyFilters();
+        });
+      });
+
+      document.getElementById("searchBox").addEventListener("input", applyFilters);
+
+      document.getElementById("resetBtn").addEventListener("click", () => {
+        stopTour();
+        document.getElementById("searchBox").value = "";
+        activeFlow = "all";
+        selectedId = null;
+        document.querySelectorAll(".flow-btn").forEach(b => b.classList.toggle("active", b.dataset.flow === "all"));
+        applyFilters();
+      });
+
+      document.querySelectorAll(".tab-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+          document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+          btn.classList.add("active");
+          document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+          if (btn.dataset.tab === "diagram") requestAnimationFrame(drawEdges);
+        });
+      });
+
+      window.addEventListener("beforeunload", () => cancelSpeech());
+      window.addEventListener("resize", () => requestAnimationFrame(drawEdges));
+      window.addEventListener("load", () => applyFilters());
+      requestAnimationFrame(drawEdges);
+    })();
+  </script>
+</body>
+</html>

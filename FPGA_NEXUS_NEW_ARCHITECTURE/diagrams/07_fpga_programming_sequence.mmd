@@ -1,0 +1,12 @@
+sequenceDiagram
+    participant U as User / Web
+    participant S as Central Server
+    participant G as Gateway Agent
+    participant F as PYNQ-Z2 (JTAG)
+    U->>S: POST /api/v1/boards/pynq_z2/reserve
+    U->>S: POST /api/v1/jobs (.bit + SHA-256)
+    S->>G: WSS job_assign
+    G->>S: HTTPS GET bitstream
+    G->>F: openFPGALoader -b pynq_z2 .bit
+    G->>S: WSS job_result (programmed, rc=0)
+    S-->>U: GET /api/v1/jobs/{id}

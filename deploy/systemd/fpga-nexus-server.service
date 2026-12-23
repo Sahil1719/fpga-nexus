@@ -1,0 +1,39 @@
+[Unit]
+Description=FPGA Nexus Central Server (HTTPS + WSS Coordinator)
+After=network-online.target systemd-timesyncd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fpga-nexus
+Group=fpga-nexus
+WorkingDirectory=/opt/fpga-nexus
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/fpga-nexus/server.env
+ExecStart=/usr/bin/python3 -m server.main \
+    --host ${FPGA_NEXUS_BIND_HOST} \
+    --port ${FPGA_NEXUS_BIND_PORT} \
+    --data-dir /var/lib/fpga-nexus-server \
+    --tls-cert /etc/fpga-nexus/tls/server.crt \
+    --tls-key /etc/fpga-nexus/tls/server.key \
+    --bitstream-retention-hours 168 \
+    --bitstream-max-gib 2 \
+    --upload-temp-max-age-seconds 3600
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/fpga-nexus-server
+UMask=0027
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+RestrictRealtime=true
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

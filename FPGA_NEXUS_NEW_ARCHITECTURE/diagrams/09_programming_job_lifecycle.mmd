@@ -1,0 +1,9 @@
+stateDiagram-v2
+    [*] --> queued
+    queued --> cancelled : user cancel
+    queued --> dispatched : WSS job_assign
+    dispatched --> validating : GW downloads + hashes
+    validating --> programming : JTAG + lock acquired
+    programming --> programmed : rc=0 (requires_user_confirmation)
+    validating --> failed : invalid .bit / hash
+    programming --> failed : USB / JTAG / timeout

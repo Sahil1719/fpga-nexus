@@ -1,0 +1,32 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Large external toolchain & build intermediates (kept intact on disk)
+toolchain/
+build/
+
+# Secrets, certificates, tokens & environment files (NEVER commit)
+data/server/tls/*.key
+data/server/tls/*.crt
+data/server/tls/*.pem
+data/server/tls/*.csr
+*.key
+*.pem.key
+*.token
+*.env
+!*.env.example
+
+# Runtime databases, logs, uploaded/staged bitstreams & local state (NEVER commit)
+data/*.db
+data/server/*.db
+data/logs/
+data/jobs/
+data/locks/
+data/server/bitstreams/
+data/server/project_artifacts/
+*.db-wal
+*.db-shm
+*.tmp

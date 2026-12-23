@@ -1,0 +1,7 @@
+flowchart TB
+    subgraph OLD["DEPRECATED (Discarded)"]
+      B1[Browser Terminal] --> S1[SSH Coordinator] --> N1[2nd USB NIC] --> P1[PYNQ Linux SD/SSH] --> F1[FPGA PL]
+    end
+    subgraph NEW["NEW ARCHITECTURE (Active)"]
+      H2[Host PC Build] --> W2[Website / Server] -->|WSS/HTTPS| G2[Ubuntu Gateway] -->|USB-JTAG| F2[PYNQ-Z2 FPGA]
+    end

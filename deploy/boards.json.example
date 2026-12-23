@@ -1,0 +1,11 @@
+{
+  "boards": [
+    {
+      "board_id": "pynq_z2_slot1",
+      "profile_id": "pynq_z2",
+      "display_name": "PYNQ-Z2 Lab Slot 1",
+      "usb_path": "pci-0000:00:14.0-usb-0:10",
+      "ftdi_serial": null
+    }
+  ]
+}

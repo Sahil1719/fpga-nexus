@@ -1,0 +1,10 @@
+flowchart TD
+    A[Request] --> B{Auth / Reserve?}
+    B -->|No| X[HTTP 401/403/429]
+    B -->|Yes| C{.bit + SHA-256 OK?}
+    C -->|No| Y[Delete temp + HTTP 400]
+    C -->|Yes| D{Lock + JTAG OK?}
+    D -->|No| Z[Mark failed + release lock]
+    D -->|Yes| E[Run openFPGALoader]
+    E -->|rc!=0 / timeout| Z
+    E -->|rc=0| OK[programmed + JSONL + WSS result]

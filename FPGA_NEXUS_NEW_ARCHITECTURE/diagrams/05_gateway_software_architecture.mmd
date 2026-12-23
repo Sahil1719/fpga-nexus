@@ -1,0 +1,6 @@
+flowchart TB
+    CLI["gateway/agent.py"] --> BM["BoardManager (6-axis DB)"]
+    RC["GatewayRemoteClient (WSS/HTTPS)"] --> BM
+    RC --> JM["GatewayJobManager (SQLite FIFO)"]
+    JM --> PG["FPGAProgrammer (locks + .bit + shell=False)"]
+    PG --> DT["detector.py (lsusb + openFPGALoader --detect)"]

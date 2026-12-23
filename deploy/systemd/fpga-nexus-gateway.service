@@ -1,0 +1,43 @@
+[Unit]
+Description=FPGA Nexus USB-JTAG Gateway Agent
+After=network-online.target systemd-timesyncd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fpga-nexus
+Group=fpga-nexus
+SupplementaryGroups=plugdev
+WorkingDirectory=/opt/fpga-nexus
+Environment=FPGA_NEXUS_DATA_DIR=/var/lib/fpga-nexus
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Optional non-secret settings (server URL, gateway ID, CA cert path, heartbeat)
+EnvironmentFile=-/etc/fpga-nexus/gateway.env
+# Secret token delivered read-only (0400) inside $CREDENTIALS_DIRECTORY/gateway_token
+LoadCredential=gateway_token:/etc/fpga-nexus/gateway.token
+ExecStart=/usr/bin/python3 -m gateway.agent run-agent \
+    --server-ws ${FPGA_NEXUS_SERVER_WS} \
+    --gateway-id ${FPGA_NEXUS_GATEWAY_ID} \
+    --ca-cert ${FPGA_NEXUS_CA_CERT} \
+    --data-dir /var/lib/fpga-nexus \
+    --boards-config /etc/fpga-nexus/boards.json \
+    --strict-security
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/fpga-nexus
+UMask=0027
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+RestrictRealtime=true
+MemoryMax=512M
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target

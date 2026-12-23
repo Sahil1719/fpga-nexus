@@ -1,0 +1,2726 @@
+"""Central SQLite WAL store backing FPGA Nexus Server (Milestones 6, 7, 8).
+
+Stores:
+- ``users`` (scrypt password hashes, roles: ``user`` | ``admin``)
+- ``sessions`` (SHA-256 hashed bearer tokens, expiry, revocation)
+- ``hosts`` (registered host PCs performing local synthesis/PnR/bitstream build)
+- ``gateways`` (SHA-256 hashed gateway auth tokens, online status, heartbeat)
+- ``boards`` (board state reported by gateways + centralized availability view)
+- ``reservations`` (active/released/expired reservations, TTL, unique active/board)
+- ``remote_jobs`` (submitted jobs, ownership, bitstream metadata, lifecycle & results)
+- ``audit_log`` (security and operational audit trail)
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from common.boards import SUPPORTED_BOARDS
+from common.security import (
+    dummy_verify_password,
+    generate_token,
+    hash_password,
+    hash_token,
+    verify_password,
+)
+
+SAFE_ASCII_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,47}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+SAFE_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
+CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+DEFAULT_PLATFORM_SETTINGS: Dict[str, object] = {
+    "min_reservation_ttl_seconds": 60,
+    "max_reservation_ttl_seconds": 3600,
+    "max_concurrent_reservations_per_user": 1,
+    "registration_policy": "open",  # open | approval_required | disabled
+    "maintenance_mode": False,
+    "bitstream_retention_hours": 168.0,
+    "bitstream_max_mib": 2048,
+}
+
+
+def _csv_safe(val: object) -> str:
+    s = "" if val is None else str(val)
+    if s and (s[0] in ("=", "+", "-", "@", "\t", "\r") or s.lstrip()[:1] in ("=", "+", "-", "@")):
+        return "'" + s
+    return s
+
+
+def _strip_ctrl(val: str, max_len: int) -> str:
+    return CTRL_CHARS_RE.sub("", val or "").strip()[:max_len]
+
+
+def _reject_nul(val: str, field_name: str) -> None:
+    if "\x00" in (val or ""):
+        raise ServerStoreError(400, f"invalid_{field_name}", f"{field_name} must not contain NUL bytes")
+
+
+def _now_dt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat()
+
+
+def _parse_iso(val: Optional[str]) -> Optional[datetime]:
+    return datetime.fromisoformat(val) if val else None
+
+
+class ServerStoreError(RuntimeError):
+    """Domain error mapped to HTTP status codes by ``server/app.py``."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_SECONDS = 45.0
+MAX_ARTIFACTS_PER_PROJECT = 100
+MAX_BYTES_PER_PROJECT = 512 * 1024 * 1024  # 512 MiB per project library
+ALLOWED_GATEWAY_JOB_STATUSES = frozenset({"validating", "programming", "programmed", "failed", "cancelled"})
+ALLOWED_HW_TEST_STATUSES = frozenset({"not_run", "requires_user_confirmation", "hardware_test_failed", "passed_user_visual_confirmation"})
+ALLOWED_BOARD_OPS = frozenset({"operational", "offline", "fault"})
+ALLOWED_BOARD_PROG = frozenset({"idle", "programming"})
+
+
+def _tighten_mode(path: Path, mode: int) -> None:
+    """Restrict permissions on files/dirs owned by the current process user."""
+    try:
+        st = path.lstat()
+        if st.st_uid == __import__("os").getuid() and not path.is_symlink():
+            path.chmod(mode)
+    except OSError:
+        pass
+
+
+class CentralStore:
+    """Thread-safe SQLite store for authentication, reservations, gateways, hosts, and jobs."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        bitstreams_dir: Path,
+        *,
+        gateway_stale_seconds: float = DEFAULT_GATEWAY_HEARTBEAT_TIMEOUT_SECONDS,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.bitstreams_dir = Path(bitstreams_dir)
+        self.project_artifacts_dir = self.bitstreams_dir.parent / "project_artifacts"
+        self.gateway_stale_seconds = float(gateway_stale_seconds)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.bitstreams_dir.mkdir(parents=True, exist_ok=True)
+        self.project_artifacts_dir.mkdir(parents=True, exist_ok=True)
+        _tighten_mode(self.bitstreams_dir, 0o700)
+        _tighten_mode(self.project_artifacts_dir, 0o700)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+        _tighten_mode(self.db_path, 0o600)
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA trusted_schema=OFF;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA secure_delete=ON;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS hosts (
+                    host_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    hostname TEXT NOT NULL,
+                    os_info TEXT,
+                    toolchain_info TEXT,
+                    created_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS gateways (
+                    gateway_id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'offline',
+                    capabilities_json TEXT,
+                    last_heartbeat_at TEXT,
+                    connected_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS boards (
+                    board_id TEXT PRIMARY KEY,
+                    gateway_id TEXT NOT NULL,
+                    display_name TEXT,
+                    fpga_part TEXT NOT NULL,
+                    usb_detected INTEGER NOT NULL DEFAULT 0,
+                    jtag_detected INTEGER NOT NULL DEFAULT 0,
+                    hardware_detected INTEGER NOT NULL DEFAULT 0,
+                    operational_status TEXT NOT NULL DEFAULT 'offline',
+                    programming_state TEXT NOT NULL DEFAULT 'idle',
+                    error_json TEXT,
+                    last_scan_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (gateway_id) REFERENCES gateways(gateway_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    board_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    released_at TEXT,
+                    FOREIGN KEY (board_id) REFERENCES boards(board_id) ON DELETE CASCADE,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_reservation_per_board
+                    ON reservations(board_id) WHERE status = 'active';
+                CREATE TABLE IF NOT EXISTS remote_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    host_id TEXT,
+                    gateway_id TEXT NOT NULL,
+                    board_id TEXT NOT NULL,
+                    reservation_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    bitstream_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    fpga_part TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    hardware_test_status TEXT NOT NULL DEFAULT 'not_run',
+                    return_code INTEGER,
+                    error_code TEXT,
+                    error_message TEXT,
+                    result_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id),
+                    FOREIGN KEY (board_id) REFERENCES boards(board_id),
+                    FOREIGN KEY (gateway_id) REFERENCES gateways(gateway_id)
+                );
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    actor_type TEXT NOT NULL,
+                    actor_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    resource_type TEXT,
+                    resource_id TEXT,
+                    outcome TEXT NOT NULL,
+                    details_json TEXT
+                );
+                CREATE TABLE IF NOT EXISTS projects (
+                    project_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    board_id TEXT NOT NULL,
+                    fpga_part TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    last_bitstream_name TEXT,
+                    last_bitstream_sha256 TEXT,
+                    last_bitstream_size INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS ssh_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    board_id TEXT NOT NULL,
+                    reservation_id TEXT NOT NULL,
+                    gateway_id TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    ssh_user TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    ticket_hash TEXT,
+                    ticket_expires_at TEXT,
+                    ticket_used INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    connected_at TEXT,
+                    terminated_at TEXT,
+                    terminated_reason TEXT,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+                    FOREIGN KEY (board_id) REFERENCES boards(board_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS job_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    actor_type TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    FOREIGN KEY (job_id) REFERENCES remote_jobs(job_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events(job_id, id);
+                CREATE TABLE IF NOT EXISTS project_artifacts (
+                    artifact_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    file_type TEXT NOT NULL DEFAULT 'bitstream',
+                    storage_relpath TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    target_part TEXT,
+                    status TEXT NOT NULL DEFAULT 'stored',
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_project_artifacts_project_id ON project_artifacts(project_id, created_at DESC);
+                """
+            )
+            # Additive, non-destructive column migrations for board identity & maintenance metadata.
+            bcols = {r[1] for r in self._conn.execute("PRAGMA table_info(boards)").fetchall()}
+            if "usb_identity_json" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN usb_identity_json TEXT;")
+            if "detected_fpga_model" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN detected_fpga_model TEXT;")
+            if "maintenance_mode" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN maintenance_mode INTEGER NOT NULL DEFAULT 0;")
+            if "maintenance_note" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN maintenance_note TEXT;")
+            # Additive, non-destructive column migrations for user profile & lifecycle status.
+            ucols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "full_name" not in ucols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN full_name TEXT NOT NULL DEFAULT '';")
+            if "email" not in ucols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT '';")
+            if "status" not in ucols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active';")
+            if "updated_at" not in ucols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN updated_at TEXT;")
+            # Additive column migration for server-side bitstream retention lifecycle & project artifact links.
+            jcols = {r[1] for r in self._conn.execute("PRAGMA table_info(remote_jobs)").fetchall()}
+            if "bitstream_purged_at" not in jcols:
+                self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN bitstream_purged_at TEXT;")
+            if "project_id" not in jcols:
+                self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN project_id TEXT;")
+            if "artifact_id" not in jcols:
+                self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN artifact_id TEXT;")
+            # Platform settings table (seeded non-destructively).
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS platform_settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    updated_by TEXT
+                );
+                """
+            )
+            now_seed = _iso(_now_dt())
+            for sk, sv in DEFAULT_PLATFORM_SETTINGS.items():
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO platform_settings (key, value_json, updated_at, updated_by) VALUES (?, ?, ?, 'system')",
+                    (sk, json.dumps(sv), now_seed),
+                )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def audit(
+        self,
+        actor_type: str,
+        actor_id: str,
+        action: str,
+        outcome: str,
+        *,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        details: Optional[Dict[str, object]] = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO audit_log
+                    (timestamp, actor_type, actor_id, action, resource_type, resource_id, outcome, details_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _iso(_now_dt()),
+                    _strip_ctrl(actor_type, 32),
+                    _strip_ctrl(actor_id, 64),
+                    _strip_ctrl(action, 64),
+                    _strip_ctrl(resource_type, 32) if resource_type else None,
+                    _strip_ctrl(resource_id, 64) if resource_id else None,
+                    _strip_ctrl(outcome, 32),
+                    json.dumps(details) if details else None,
+                ),
+            )
+            self._conn.commit()
+
+    def list_audit_logs(self, limit: int = 100) -> List[Dict[str, object]]:
+        lim = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (lim,)
+            ).fetchall()
+        return [
+            {
+                **dict(r),
+                "details": json.loads(r["details_json"]) if r["details_json"] else None,
+            }
+            for r in rows
+        ]
+
+    # ---- Platform Settings ----
+    def get_platform_settings(self) -> Dict[str, object]:
+        out = dict(DEFAULT_PLATFORM_SETTINGS)
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value_json FROM platform_settings").fetchall()
+        for r in rows:
+            if r["key"] in out:
+                try:
+                    out[r["key"]] = json.loads(r["value_json"])
+                except json.JSONDecodeError:
+                    pass
+        return out
+
+    def get_public_policy(self) -> Dict[str, object]:
+        s = self.get_platform_settings()
+        return {
+            "registration_policy": s["registration_policy"],
+            "min_reservation_ttl_seconds": s["min_reservation_ttl_seconds"],
+            "max_reservation_ttl_seconds": s["max_reservation_ttl_seconds"],
+            "max_concurrent_reservations_per_user": s["max_concurrent_reservations_per_user"],
+            "maintenance_mode": bool(s["maintenance_mode"]),
+        }
+
+    def update_platform_settings(self, admin_user: Dict[str, object], patch: Dict[str, object]) -> Dict[str, object]:
+        cur = self.get_platform_settings()
+        allowed = set(DEFAULT_PLATFORM_SETTINGS.keys())
+        unknown = [k for k in patch.keys() if k not in allowed]
+        if unknown:
+            raise ServerStoreError(400, "unknown_setting", f"Unknown setting(s): {', '.join(sorted(unknown))}")
+        updated = dict(cur)
+        for k, v in patch.items():
+            if k in ("min_reservation_ttl_seconds", "max_reservation_ttl_seconds"):
+                if isinstance(v, bool) or not isinstance(v, int) or v < 30 or v > 86400:
+                    raise ServerStoreError(400, "invalid_setting", f"{k} must be an integer between 30 and 86400")
+                updated[k] = v
+            elif k == "max_concurrent_reservations_per_user":
+                if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 20:
+                    raise ServerStoreError(400, "invalid_setting", f"{k} must be an integer between 1 and 20")
+                updated[k] = v
+            elif k == "registration_policy":
+                if v not in ("open", "approval_required", "disabled"):
+                    raise ServerStoreError(400, "invalid_setting", "registration_policy must be open, approval_required, or disabled")
+                updated[k] = v
+            elif k == "maintenance_mode":
+                if not isinstance(v, bool):
+                    raise ServerStoreError(400, "invalid_setting", "maintenance_mode must be a boolean")
+                updated[k] = v
+            elif k == "bitstream_retention_hours":
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 or v > 8760:
+                    raise ServerStoreError(400, "invalid_setting", "bitstream_retention_hours must be 0 to 8760")
+                updated[k] = float(v)
+            elif k == "bitstream_max_mib":
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 102400:
+                    raise ServerStoreError(400, "invalid_setting", "bitstream_max_mib must be 0 to 102400")
+                updated[k] = v
+        if int(updated["min_reservation_ttl_seconds"]) > int(updated["max_reservation_ttl_seconds"]):
+            raise ServerStoreError(400, "invalid_setting", "min_reservation_ttl_seconds cannot exceed max_reservation_ttl_seconds")
+        now = _iso(_now_dt())
+        with self._lock:
+            for k in patch.keys():
+                self._conn.execute(
+                    """
+                    INSERT INTO platform_settings (key, value_json, updated_at, updated_by)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at,
+                        updated_by = excluded.updated_by
+                    """,
+                    (k, json.dumps(updated[k]), now, admin_user["user_id"]),
+                )
+            self._conn.commit()
+        self.audit("admin", admin_user["user_id"], "settings_update", "ok", resource_type="settings", resource_id="platform", details=dict(patch))
+        return updated
+
+    # ---- Users & Sessions (Milestone 8 + Portal RBAC) ----
+    @staticmethod
+    def _user_public_dict(row: sqlite3.Row) -> Dict[str, object]:
+        keys = set(row.keys())
+        return {
+            "user_id": row["user_id"],
+            "username": row["username"],
+            "role": row["role"],
+            "full_name": row["full_name"] if "full_name" in keys else "",
+            "email": row["email"] if "email" in keys else "",
+            "status": (row["status"] if "status" in keys else "active") or "active",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"] if "updated_at" in keys else None,
+        }
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        role: str = "user",
+        full_name: str = "",
+        email: str = "",
+        status: Optional[str] = None,
+    ) -> Dict[str, object]:
+        _reject_nul(username, "username")
+        _reject_nul(full_name, "full_name")
+        _reject_nul(email, "email")
+        uname = (username or "").strip().lower()
+        if not SAFE_ASCII_USERNAME_RE.match(uname):
+            raise ServerStoreError(
+                400,
+                "invalid_username",
+                "Username must be 3-48 ASCII alphanumeric, '_', '-', or '.' chars starting with alphanumeric",
+            )
+        if role not in ("user", "admin"):
+            raise ServerStoreError(400, "invalid_role", "Role must be 'user' or 'admin'")
+        clean_name = _strip_ctrl(full_name, 100)
+        clean_email = _strip_ctrl(email, 254).lower()
+        if clean_email and not SAFE_EMAIL_RE.match(clean_email):
+            raise ServerStoreError(400, "invalid_email", "Invalid email address format")
+        eff_status = status if status is not None else "active"
+        if eff_status not in ("active", "pending", "suspended"):
+            raise ServerStoreError(400, "invalid_status", "Status must be active, pending, or suspended")
+        try:
+            pw_hash = hash_password(password)
+        except ValueError as exc:
+            raise ServerStoreError(400, "weak_password", str(exc)) from exc
+
+        uid = str(uuid.uuid4())
+        now = _iso(_now_dt())
+        with self._lock:
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO users (user_id, username, password_hash, role, full_name, email, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (uid, uname, pw_hash, role, clean_name, clean_email, eff_status, now, now),
+                )
+                self._conn.commit()
+            except sqlite3.IntegrityError:
+                raise ServerStoreError(409, "username_exists", f"Username '{uname}' already exists") from None
+        self.audit(
+            "user",
+            uid,
+            "user_register",
+            "ok",
+            resource_type="user",
+            resource_id=uid,
+            details={"username": uname, "role": role, "status": eff_status},
+        )
+        return {
+            "user_id": uid,
+            "username": uname,
+            "role": role,
+            "full_name": clean_name,
+            "email": clean_email,
+            "status": eff_status,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def login(self, username: str, password: str, *, ttl_seconds: int = 3600) -> Dict[str, object]:
+        _reject_nul(username, "username")
+        uname = (username or "").strip().lower()
+        if not SAFE_ASCII_USERNAME_RE.match(uname):
+            self.audit("anonymous", _strip_ctrl(uname, 48) or "unknown", "login", "denied")
+            raise ServerStoreError(401, "invalid_credentials", "Invalid username or password")
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+        if row is None:
+            # Equalize timing for non-existent usernames (mitigates username enumeration side-channel).
+            dummy_verify_password(password or "")
+            self.audit("anonymous", uname or "unknown", "login", "denied")
+            raise ServerStoreError(401, "invalid_credentials", "Invalid username or password")
+        if not verify_password(password or "", row["password_hash"]):
+            self.audit("anonymous", uname or "unknown", "login", "denied")
+            raise ServerStoreError(401, "invalid_credentials", "Invalid username or password")
+        acct_status = (row["status"] if "status" in set(row.keys()) else "active") or "active"
+        if acct_status == "pending":
+            self.audit("user", row["user_id"], "login", "denied", details={"reason": "pending_approval"})
+            raise ServerStoreError(403, "account_pending_approval", "Your account is pending administrator approval.")
+        if acct_status == "suspended":
+            self.audit("user", row["user_id"], "login", "denied", details={"reason": "suspended"})
+            raise ServerStoreError(403, "account_suspended", "Your account has been suspended. Contact an administrator.")
+
+        token = generate_token(32)
+        now_dt = _now_dt()
+        exp_dt = now_dt + timedelta(seconds=ttl_seconds)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, revoked) VALUES (?, ?, ?, ?, 0)",
+                (hash_token(token), row["user_id"], _iso(now_dt), _iso(exp_dt)),
+            )
+            self._conn.commit()
+        self.audit("user", row["user_id"], "login", "ok", resource_type="session")
+        return {
+            "token": token,
+            "expires_at": _iso(exp_dt),
+            "user": self._user_public_dict(row),
+        }
+
+    def authenticate_session(self, token: str) -> Dict[str, object]:
+        if not token:
+            raise ServerStoreError(401, "missing_token", "Authorization Bearer token required")
+        th = hash_token(token)
+        now_dt = _now_dt()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT s.token_hash, s.expires_at, s.revoked,
+                       u.user_id, u.username, u.role, u.full_name, u.email, u.status, u.created_at, u.updated_at
+                FROM sessions s JOIN users u ON u.user_id = s.user_id
+                WHERE s.token_hash = ?
+                """,
+                (th,),
+            ).fetchone()
+        if row is None or row["revoked"]:
+            raise ServerStoreError(401, "invalid_session", "Session token is invalid or revoked")
+        exp = _parse_iso(row["expires_at"])
+        if exp is None or exp <= now_dt:
+            raise ServerStoreError(401, "session_expired", "Session token has expired")
+        acct_status = (row["status"] or "active")
+        if acct_status == "suspended":
+            raise ServerStoreError(403, "account_suspended", "Account has been suspended")
+        if acct_status == "pending":
+            raise ServerStoreError(403, "account_pending_approval", "Account is pending approval")
+        return self._user_public_dict(row)
+
+    def update_account_profile(self, user: Dict[str, object], *, full_name: Optional[str] = None, email: Optional[str] = None) -> Dict[str, object]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "user_not_found", "Account not found")
+            new_name = row["full_name"] if full_name is None else _strip_ctrl(full_name, 100)
+            new_email = row["email"] if email is None else _strip_ctrl(email, 254).lower()
+            if new_email and not SAFE_EMAIL_RE.match(new_email):
+                raise ServerStoreError(400, "invalid_email", "Invalid email address format")
+            now = _iso(_now_dt())
+            self._conn.execute(
+                "UPDATE users SET full_name = ?, email = ?, updated_at = ? WHERE user_id = ?",
+                (new_name, new_email, now, user["user_id"]),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone()
+        self.audit("user", user["user_id"], "account_update", "ok", resource_type="user", resource_id=user["user_id"])
+        return self._user_public_dict(updated)
+
+    def change_password(self, user: Dict[str, object], current_password: str, new_password: str, *, keep_token: str = "") -> None:
+        with self._lock:
+            row = self._conn.execute("SELECT user_id, password_hash FROM users WHERE user_id = ?", (user["user_id"],)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "user_not_found", "Account not found")
+            if not verify_password(current_password or "", row["password_hash"]):
+                self.audit("user", user["user_id"], "password_change", "denied", resource_type="user", resource_id=user["user_id"])
+                raise ServerStoreError(401, "invalid_credentials", "Current password is incorrect")
+            try:
+                new_hash = hash_password(new_password)
+            except ValueError as exc:
+                raise ServerStoreError(400, "weak_password", str(exc)) from exc
+            now = _iso(_now_dt())
+            self._conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?",
+                (new_hash, now, user["user_id"]),
+            )
+            if keep_token:
+                self._conn.execute(
+                    "UPDATE sessions SET revoked = 1 WHERE user_id = ? AND token_hash != ?",
+                    (user["user_id"], hash_token(keep_token)),
+                )
+            else:
+                self._conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (user["user_id"],))
+            self._conn.commit()
+        self.audit("user", user["user_id"], "password_change", "ok", resource_type="user", resource_id=user["user_id"])
+
+    def set_user_role_cli(self, username: str, role: str) -> Dict[str, object]:
+        uname = (username or "").strip().lower()
+        if role not in ("user", "admin"):
+            raise ServerStoreError(400, "invalid_role", "Role must be 'user' or 'admin'")
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "user_not_found", f"User '{uname}' not found")
+            if row["role"] == "admin" and role != "admin":
+                cnt = self._conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active'").fetchone()[0]
+                if cnt <= 1:
+                    raise ServerStoreError(409, "last_admin_protected", "Cannot demote the last active administrator")
+            now = _iso(_now_dt())
+            self._conn.execute("UPDATE users SET role = ?, updated_at = ? WHERE user_id = ?", (role, now, row["user_id"]))
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (row["user_id"],)).fetchone()
+        self.audit("admin", "cli", "user_role_change", "ok", resource_type="user", resource_id=row["user_id"], details={"username": uname, "new_role": role})
+        return self._user_public_dict(updated)
+
+    def logout(self, token: str) -> None:
+        th = hash_token(token)
+        with self._lock:
+            self._conn.execute("UPDATE sessions SET revoked = 1 WHERE token_hash = ?", (th,))
+            self._conn.commit()
+
+    def cleanup_expired_sessions(self) -> int:
+        now_s = _iso(_now_dt())
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM sessions WHERE revoked = 1 OR expires_at <= ?", (now_s,)
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    # ---- Hosts (Milestone 7) ----
+    def register_host(
+        self,
+        user_id: str,
+        hostname: str,
+        *,
+        host_id: Optional[str] = None,
+        os_info: str = "",
+        toolchain_info: str = "",
+    ) -> Dict[str, object]:
+        if not hostname or not hostname.strip():
+            raise ServerStoreError(400, "invalid_hostname", "hostname is required")
+        _reject_nul(hostname, "hostname")
+        _reject_nul(os_info, "os_info")
+        _reject_nul(toolchain_info, "toolchain_info")
+        hid = (host_id or str(uuid.uuid4())).strip()
+        if not SAFE_ID_RE.match(hid):
+            raise ServerStoreError(400, "invalid_host_id", "Invalid host_id format")
+        now = _iso(_now_dt())
+        with self._lock:
+            existing = self._conn.execute("SELECT user_id FROM hosts WHERE host_id = ?", (hid,)).fetchone()
+            if existing is not None and existing["user_id"] != user_id:
+                raise ServerStoreError(403, "host_owned_by_other", "Host ID belongs to another user")
+            self._conn.execute(
+                """
+                INSERT INTO hosts (host_id, user_id, hostname, os_info, toolchain_info, created_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(host_id) DO UPDATE SET
+                    hostname = excluded.hostname,
+                    os_info = excluded.os_info,
+                    toolchain_info = excluded.toolchain_info,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (hid, user_id, hostname.strip()[:120], os_info[:200], toolchain_info[:300], now, now),
+            )
+            self._conn.commit()
+        self.audit("user", user_id, "host_register", "ok", resource_type="host", resource_id=hid)
+        return {
+            "host_id": hid,
+            "user_id": user_id,
+            "hostname": hostname.strip()[:120],
+            "os_info": os_info[:200],
+            "toolchain_info": toolchain_info[:300],
+            "last_seen_at": now,
+            "build_location": "host_pc_only",
+        }
+
+    # ---- Gateways & Boards (Milestone 6) ----
+    def provision_gateway(self, gateway_id: str, name: str, *, token: Optional[str] = None) -> Tuple[Dict[str, object], str]:
+        raw_token = token or generate_token(32)
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO gateways (gateway_id, token_hash, name, status, updated_at)
+                VALUES (?, ?, ?, 'offline', ?)
+                ON CONFLICT(gateway_id) DO UPDATE SET
+                    token_hash = excluded.token_hash,
+                    name = excluded.name,
+                    updated_at = excluded.updated_at
+                """,
+                (gateway_id, hash_token(raw_token), name, now),
+            )
+            self._conn.commit()
+        return {"gateway_id": gateway_id, "name": name, "status": "offline"}, raw_token
+
+    def authenticate_gateway(self, token: str) -> Dict[str, object]:
+        if not token:
+            raise ServerStoreError(401, "missing_gateway_token", "Gateway Bearer token required")
+        th = hash_token(token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT gateway_id, name, status FROM gateways WHERE token_hash = ?", (th,)
+            ).fetchone()
+        if row is None:
+            raise ServerStoreError(401, "invalid_gateway_token", "Invalid gateway credentials")
+        return dict(row)
+
+    def mark_gateway_online(self, gateway_id: str, capabilities: Optional[Dict[str, object]] = None) -> None:
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE gateways
+                SET status = 'online', capabilities_json = COALESCE(?, capabilities_json),
+                    connected_at = ?, last_heartbeat_at = ?, updated_at = ?
+                WHERE gateway_id = ?
+                """,
+                (json.dumps(capabilities) if capabilities else None, now, now, now, gateway_id),
+            )
+            self._conn.commit()
+
+    def record_gateway_heartbeat(self, gateway_id: str) -> None:
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                "UPDATE gateways SET status = 'online', last_heartbeat_at = ?, updated_at = ? WHERE gateway_id = ?",
+                (now, now, gateway_id),
+            )
+            self._conn.commit()
+
+    def mark_gateway_offline(self, gateway_id: str) -> None:
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                "UPDATE gateways SET status = 'offline', updated_at = ? WHERE gateway_id = ?",
+                (now, gateway_id),
+            )
+            self._conn.execute(
+                "UPDATE boards SET operational_status = 'offline', updated_at = ? WHERE gateway_id = ?",
+                (now, gateway_id),
+            )
+            self._conn.commit()
+
+    def _gateway_heartbeat_health(
+        self,
+        status: Optional[str],
+        last_heartbeat_at: Optional[str],
+        *,
+        now_dt: Optional[datetime] = None,
+        max_age_seconds: Optional[float] = None,
+    ) -> Tuple[bool, Optional[float], Optional[str]]:
+        """Evaluate whether a gateway is online with a fresh heartbeat."""
+        now = now_dt or _now_dt()
+        ttl = float(self.gateway_stale_seconds if max_age_seconds is None else max_age_seconds)
+        hb_age: Optional[float] = None
+        if last_heartbeat_at:
+            try:
+                hb_dt = datetime.fromisoformat(last_heartbeat_at)
+                if hb_dt.tzinfo is None:
+                    hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+                hb_age = round(max(0.0, (now - hb_dt).total_seconds()), 2)
+            except ValueError:
+                hb_age = None
+        if status != "online":
+            if hb_age is not None and hb_age > ttl:
+                return False, hb_age, f"Gateway agent offline — heartbeat stale ({int(hb_age)}s > {int(ttl)}s)"
+            return False, hb_age, "Gateway agent disconnected"
+        if hb_age is None:
+            return False, None, "Gateway heartbeat missing"
+        if hb_age > ttl:
+            return False, hb_age, f"Gateway heartbeat stale ({int(hb_age)}s > {int(ttl)}s)"
+        return True, hb_age, None
+
+    def expire_stale_gateways(self, max_age_seconds: Optional[float] = None) -> List[str]:
+        """Mark online gateways with stale/missing heartbeats (and their boards) offline."""
+        now_dt = _now_dt()
+        now_s = _iso(now_dt)
+        stale_ids: List[str] = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT gateway_id, status, last_heartbeat_at FROM gateways WHERE status = 'online'"
+            ).fetchall()
+            for row in rows:
+                healthy, _, _ = self._gateway_heartbeat_health(
+                    row["status"],
+                    row["last_heartbeat_at"],
+                    now_dt=now_dt,
+                    max_age_seconds=max_age_seconds,
+                )
+                if not healthy:
+                    gid = row["gateway_id"]
+                    self._conn.execute(
+                        "UPDATE gateways SET status = 'offline', updated_at = ? WHERE gateway_id = ?",
+                        (now_s, gid),
+                    )
+                    self._conn.execute(
+                        "UPDATE boards SET operational_status = 'offline', updated_at = ? WHERE gateway_id = ?",
+                        (now_s, gid),
+                    )
+                    stale_ids.append(gid)
+            if stale_ids:
+                self._conn.commit()
+        for gid in stale_ids:
+            self.audit("system", "expiry-sweep", "gateway_heartbeat_stale", "ok", resource_type="gateway", resource_id=gid)
+        return stale_ids
+
+    def upsert_board_status(self, gateway_id: str, payload: Dict[str, object]) -> None:
+        board_id = str(payload.get("board_id") or "").strip()
+        fpga_part = str(payload.get("fpga_part") or "").strip()
+        if not board_id or not fpga_part or not SAFE_ID_RE.match(board_id):
+            return
+        op_st = str(payload.get("operational_status") or "offline").strip().lower()
+        if op_st not in ALLOWED_BOARD_OPS:
+            op_st = "offline"
+        prog_st = str(payload.get("programming_state") or "idle").strip().lower()
+        if prog_st not in ALLOWED_BOARD_PROG:
+            prog_st = "idle"
+        now = _iso(_now_dt())
+        err = payload.get("error_state")
+        usb_id = payload.get("usb_identity") if isinstance(payload.get("usb_identity"), dict) else None
+        detected_model = str(payload.get("detected_fpga_model") or "").strip().lower() or None
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT b.gateway_id, g.status AS gw_status FROM boards b LEFT JOIN gateways g ON g.gateway_id = b.gateway_id WHERE b.board_id = ?",
+                (board_id,),
+            ).fetchone()
+            if existing is not None and existing["gateway_id"] != gateway_id and existing["gw_status"] == "online":
+                self.audit(
+                    "gateway",
+                    gateway_id,
+                    "board_hijack_blocked",
+                    "denied",
+                    resource_type="board",
+                    resource_id=board_id,
+                    details={"owning_gateway": existing["gateway_id"]},
+                )
+                return
+            self._conn.execute(
+                """
+                INSERT INTO boards (
+                    board_id, gateway_id, display_name, fpga_part,
+                    usb_detected, jtag_detected, hardware_detected,
+                    detected_fpga_model, operational_status, programming_state,
+                    error_json, usb_identity_json, last_scan_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(board_id) DO UPDATE SET
+                    gateway_id = excluded.gateway_id,
+                    display_name = excluded.display_name,
+                    fpga_part = excluded.fpga_part,
+                    usb_detected = excluded.usb_detected,
+                    jtag_detected = excluded.jtag_detected,
+                    hardware_detected = excluded.hardware_detected,
+                    detected_fpga_model = excluded.detected_fpga_model,
+                    operational_status = excluded.operational_status,
+                    programming_state = excluded.programming_state,
+                    error_json = excluded.error_json,
+                    usb_identity_json = COALESCE(excluded.usb_identity_json, boards.usb_identity_json),
+                    last_scan_at = excluded.last_scan_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    board_id,
+                    gateway_id,
+                    _strip_ctrl(str(payload.get("display_name") or board_id), 100),
+                    _strip_ctrl(fpga_part, 64),
+                    1 if payload.get("usb_detected") else 0,
+                    1 if payload.get("jtag_detected") else 0,
+                    1 if payload.get("hardware_detected") else 0,
+                    detected_model[:64] if detected_model else None,
+                    op_st,
+                    prog_st,
+                    json.dumps(err) if err else None,
+                    json.dumps(usb_id) if usb_id else None,
+                    payload.get("last_scan_at"),
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def list_gateways(self, *, connected_ids: Optional[set] = None) -> List[Dict[str, object]]:
+        """List registered gateways with safe health metadata (never returns token hashes)."""
+        self.expire_stale_gateways()
+        now_dt = _now_dt()
+        conn_set = connected_ids or set()
+        with self._lock:
+            gw_rows = self._conn.execute(
+                """
+                SELECT gateway_id, name, status, capabilities_json,
+                       last_heartbeat_at, connected_at, updated_at
+                FROM gateways
+                ORDER BY gateway_id ASC
+                """
+            ).fetchall()
+            board_rows = self._conn.execute(
+                "SELECT gateway_id, board_id FROM boards ORDER BY board_id ASC"
+            ).fetchall()
+        boards_by_gw: Dict[str, List[str]] = {}
+        for br in board_rows:
+            boards_by_gw.setdefault(br["gateway_id"], []).append(br["board_id"])
+        out: List[Dict[str, object]] = []
+        for gr in gw_rows:
+            healthy, hb_age, _ = self._gateway_heartbeat_health(
+                gr["status"], gr["last_heartbeat_at"], now_dt=now_dt
+            )
+            caps = json.loads(gr["capabilities_json"]) if gr["capabilities_json"] else {}
+            b_ids = boards_by_gw.get(gr["gateway_id"], [])
+            out.append({
+                "gateway_id": gr["gateway_id"],
+                "name": gr["name"],
+                "status": gr["status"],
+                "healthy": healthy,
+                "stale_seconds": self.gateway_stale_seconds,
+                "connected": gr["gateway_id"] in conn_set,
+                "capabilities": caps,
+                "last_heartbeat_at": gr["last_heartbeat_at"],
+                "heartbeat_age_seconds": hb_age,
+                "connected_at": gr["connected_at"],
+                "updated_at": gr["updated_at"],
+                "board_count": len(b_ids),
+                "board_ids": b_ids,
+            })
+        return out
+
+    def revoke_gateway(self, gateway_id: str) -> None:
+        """Immediately revoke a gateway token (sets unmatchable token_hash & marks offline)."""
+        now = _iso(_now_dt())
+        with self._lock:
+            row = self._conn.execute("SELECT gateway_id FROM gateways WHERE gateway_id = ?", (gateway_id,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "gateway_not_found", f"Gateway '{gateway_id}' not found")
+            revoked_marker = f"revoked${uuid.uuid4().hex}"
+            self._conn.execute(
+                "UPDATE gateways SET token_hash = ?, status = 'offline', updated_at = ? WHERE gateway_id = ?",
+                (revoked_marker, now, gateway_id),
+            )
+            self._conn.execute(
+                "UPDATE boards SET operational_status = 'offline', updated_at = ? WHERE gateway_id = ?",
+                (now, gateway_id),
+            )
+            self._conn.commit()
+        self.audit("admin", "cli", "gateway_revoke", "ok", resource_type="gateway", resource_id=gateway_id)
+
+    def _safe_unlink_in_dir(self, base_dir: Path, raw_path: str) -> bool:
+        """Unlink a regular .bit file strictly contained inside ``base_dir``."""
+        root_res = base_dir.resolve()
+        p = Path(raw_path)
+        try:
+            if p.is_symlink():
+                return False
+            resolved = p.resolve(strict=False)
+            resolved.relative_to(root_res)
+        except (OSError, ValueError):
+            return False
+        if not resolved.exists():
+            return False
+        if not resolved.is_file() or resolved.suffix.lower() != ".bit":
+            return False
+        try:
+            resolved.unlink()
+            return True
+        except OSError:
+            return False
+
+    def _safe_unlink_bitstream(self, raw_path: str) -> bool:
+        """Unlink a regular .bit file strictly contained inside ``self.bitstreams_dir`` (never projects/)."""
+        if not self._safe_unlink_in_dir(self.bitstreams_dir, raw_path):
+            return False
+        return True
+
+    def cleanup_expired_bitstreams(
+        self,
+        *,
+        retention_hours: float = 168.0,
+        max_bytes: int = 2 * 1024 ** 3,
+        temp_max_age_seconds: float = 3600.0,
+    ) -> Dict[str, int]:
+        """Prune orphan .uploading.bit temps and terminal .bit artifacts (never active jobs/DB rows)."""
+        now_dt = _now_dt()
+        now_s = _iso(now_dt)
+        stats = {"temp_purged": 0, "ttl_purged": 0, "quota_purged": 0}
+        root_res = self.bitstreams_dir.resolve()
+
+        # 1. Orphaned upload temp files (*.uploading.bit) in job staging & project artifact dirs.
+        if temp_max_age_seconds > 0:
+            for d in (self.bitstreams_dir, self.project_artifacts_dir):
+                if not d.is_dir():
+                    continue
+                d_res = d.resolve()
+                for entry in list(d.glob("*.uploading.bit")):
+                    try:
+                        if entry.is_symlink() or not entry.is_file():
+                            continue
+                        entry.resolve().relative_to(d_res)
+                        age = now_dt.timestamp() - entry.stat().st_mtime
+                        if age >= temp_max_age_seconds:
+                            entry.unlink()
+                            stats["temp_purged"] += 1
+                    except (OSError, ValueError):
+                        continue
+
+        # 2. TTL purge for terminal jobs only
+        if retention_hours > 0:
+            cutoff_s = _iso(now_dt - timedelta(hours=retention_hours))
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT job_id, bitstream_path FROM remote_jobs
+                    WHERE status IN ('programmed', 'failed', 'cancelled')
+                      AND bitstream_purged_at IS NULL
+                      AND finished_at IS NOT NULL
+                      AND finished_at <= ?
+                    """,
+                    (cutoff_s,),
+                ).fetchall()
+            purged_ids: List[str] = []
+            for r in rows:
+                bpath = str(r["bitstream_path"] or "")
+                existed = Path(bpath).exists() if bpath else False
+                removed = self._safe_unlink_bitstream(bpath) if bpath else False
+                if removed or not existed:
+                    purged_ids.append(r["job_id"])
+                    if removed:
+                        stats["ttl_purged"] += 1
+            if purged_ids:
+                with self._lock:
+                    for jid in purged_ids:
+                        self._conn.execute(
+                            "UPDATE remote_jobs SET bitstream_purged_at = ? WHERE job_id = ? AND bitstream_purged_at IS NULL",
+                            (now_s, jid),
+                        )
+                    self._conn.commit()
+
+        # 3. Disk quota LRU purge (oldest terminal jobs first; active jobs untouched)
+        if max_bytes > 0:
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT job_id, bitstream_path, size_bytes FROM remote_jobs
+                    WHERE status IN ('programmed', 'failed', 'cancelled')
+                      AND bitstream_purged_at IS NULL
+                    ORDER BY COALESCE(finished_at, updated_at) ASC, rowid ASC
+                    """
+                ).fetchall()
+            total_term = 0
+            sized_rows: List[Tuple[str, str, int]] = []
+            for r in rows:
+                bpath = str(r["bitstream_path"] or "")
+                try:
+                    sz = Path(bpath).stat().st_size if (bpath and Path(bpath).is_file() and not Path(bpath).is_symlink()) else 0
+                except OSError:
+                    sz = 0
+                total_term += sz
+                sized_rows.append((r["job_id"], bpath, sz))
+            quota_ids: List[str] = []
+            for jid, bpath, sz in sized_rows:
+                if total_term <= max_bytes:
+                    break
+                if bpath and self._safe_unlink_bitstream(bpath):
+                    total_term = max(0, total_term - sz)
+                    quota_ids.append(jid)
+                    stats["quota_purged"] += 1
+                elif not bpath or not Path(bpath).exists():
+                    quota_ids.append(jid)
+            if quota_ids:
+                with self._lock:
+                    for jid in quota_ids:
+                        self._conn.execute(
+                            "UPDATE remote_jobs SET bitstream_purged_at = ? WHERE job_id = ? AND bitstream_purged_at IS NULL",
+                            (now_s, jid),
+                        )
+                    self._conn.commit()
+
+        if any(stats.values()):
+            self.audit("system", "retention-sweep", "bitstream_purged", "ok", resource_type="storage", details=stats)
+        return stats
+
+    def bitstream_storage_stats(self) -> Dict[str, int]:
+        """Return non-sensitive disk usage statistics for server bitstream storage."""
+        active_files = 0
+        terminal_files = 0
+        temp_files = 0
+        total_bytes = 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, bitstream_path, bitstream_purged_at FROM remote_jobs WHERE bitstream_purged_at IS NULL"
+            ).fetchall()
+        for r in rows:
+            p = Path(str(r["bitstream_path"] or ""))
+            if not p.is_file() or p.is_symlink():
+                continue
+            try:
+                total_bytes += p.stat().st_size
+            except OSError:
+                continue
+            if r["status"] in ("queued", "dispatched", "validating", "programming"):
+                active_files += 1
+            else:
+                terminal_files += 1
+        if self.bitstreams_dir.is_dir():
+            for tmp in self.bitstreams_dir.glob("*.uploading.bit"):
+                if tmp.is_file() and not tmp.is_symlink():
+                    temp_files += 1
+                    try:
+                        total_bytes += tmp.stat().st_size
+                    except OSError:
+                        pass
+        project_artifact_files = 0
+        project_artifact_bytes = 0
+        with self._lock:
+            a_rows = self._conn.execute(
+                "SELECT storage_relpath FROM project_artifacts WHERE status = 'stored'"
+            ).fetchall()
+        for ar in a_rows:
+            try:
+                ap = self.resolve_artifact_path(str(ar["storage_relpath"]))
+                if ap.is_file() and not ap.is_symlink():
+                    sz = ap.stat().st_size
+                    project_artifact_files += 1
+                    project_artifact_bytes += sz
+                    total_bytes += sz
+            except (OSError, ServerStoreError):
+                continue
+        if self.project_artifacts_dir.is_dir():
+            for tmp in self.project_artifacts_dir.glob("*.uploading.bit"):
+                if tmp.is_file() and not tmp.is_symlink():
+                    temp_files += 1
+                    try:
+                        total_bytes += tmp.stat().st_size
+                    except OSError:
+                        pass
+        return {
+            "active_files": active_files,
+            "terminal_files": terminal_files,
+            "temp_files": temp_files,
+            "project_artifact_files": project_artifact_files,
+            "project_artifact_bytes": project_artifact_bytes,
+            "total_bytes": total_bytes,
+        }
+
+    # ---- Reservations (Milestone 8) ----
+    def expire_reservations(self) -> List[str]:
+        now_s = _iso(_now_dt())
+        expired_board_ids: List[str] = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT reservation_id, board_id, user_id FROM reservations WHERE status = 'active' AND expires_at <= ?",
+                (now_s,),
+            ).fetchall()
+            for r in rows:
+                self._conn.execute(
+                    "UPDATE reservations SET status = 'expired', released_at = ? WHERE reservation_id = ?",
+                    (now_s, r["reservation_id"]),
+                )
+                expired_board_ids.append(r["board_id"])
+            if rows:
+                self._conn.commit()
+        for r in rows:
+            self.audit("system", "expiry-sweep", "reservation_expired", "ok", resource_type="board", resource_id=r["board_id"])
+        return [r["reservation_id"] for r in rows]
+
+    def _board_view(self, row: sqlite3.Row) -> Dict[str, object]:
+        res_row = self._conn.execute(
+            """
+            SELECT r.reservation_id, r.user_id, u.username, r.created_at, r.expires_at
+            FROM reservations r JOIN users u ON u.user_id = r.user_id
+            WHERE r.board_id = ? AND r.status = 'active'
+            """,
+            (row["board_id"],),
+        ).fetchone()
+        gw_row = self._conn.execute(
+            "SELECT status, last_heartbeat_at FROM gateways WHERE gateway_id = ?",
+            (row["gateway_id"],),
+        ).fetchone()
+        gw_status_raw = gw_row["status"] if gw_row else "offline"
+        gw_hb_raw = gw_row["last_heartbeat_at"] if gw_row else None
+        gw_healthy, gw_hb_age, gw_reason = self._gateway_heartbeat_health(gw_status_raw, gw_hb_raw)
+
+        profile = SUPPORTED_BOARDS.get(str(row["board_id"]).lower())
+        err = json.loads(row["error_json"]) if row["error_json"] else None
+        if profile is None:
+            # Support multi-board instance IDs (e.g. pynq_z2_slot1) by matching fpga_part.
+            part_l = str(row["fpga_part"] or "").lower()
+            profile = next((p for p in SUPPORTED_BOARDS.values() if p.enabled and p.fpga_part.lower() == part_l), None)
+
+        expected_jtag = profile.jtag_model.lower() if profile is not None else None
+        row_keys = set(row.keys())
+        raw_det_model = (
+            str(row["detected_fpga_model"] or "").strip().lower() or None
+            if "detected_fpga_model" in row_keys
+            else None
+        )
+        usb_ok = bool(row["usb_detected"])
+        jtag_ok = bool(row["jtag_detected"])
+        hw_ok = bool(row["hardware_detected"])
+        has_scan = bool(row["last_scan_at"])
+        jtag_identity_verified = bool(
+            jtag_ok and (raw_det_model == expected_jtag if expected_jtag else bool(raw_det_model))
+        )
+        live_detected = bool(gw_healthy and has_scan and usb_ok and jtag_ok and hw_ok and jtag_identity_verified)
+        op_status = str(row["operational_status"] or "offline") if gw_healthy else "offline"
+
+        maint_mode = bool(row["maintenance_mode"]) if "maintenance_mode" in row_keys else False
+        maint_note = (row["maintenance_note"] if "maintenance_note" in row_keys else None) or None
+
+        if maint_mode:
+            avail = "maintenance"
+            scan_state = "maintenance"
+            display_status = "MAINTENANCE"
+            status_reason = maint_note or "Board is under administrator maintenance"
+        elif not gw_healthy:
+            avail = "offline"
+            scan_state = "gateway_offline"
+            display_status = "NOT AVAILABLE"
+            status_reason = gw_reason or "Gateway agent disconnected"
+        elif not has_scan:
+            avail = "unknown"
+            scan_state = "not_scanned"
+            display_status = "UNKNOWN"
+            status_reason = "No hardware scan completed yet"
+        elif isinstance(err, dict) and err.get("code") == "ambiguous_usb_device":
+            avail = "unavailable"
+            scan_state = "not_detected"
+            display_status = "NOT AVAILABLE"
+            status_reason = str(err.get("message") or "Ambiguous USB device detected")
+        elif not usb_ok:
+            avail = "offline"
+            scan_state = "not_detected"
+            display_status = "NOT AVAILABLE"
+            status_reason = "USB-JTAG device not detected (powered off or unplugged)"
+        elif not jtag_ok:
+            avail = "offline"
+            scan_state = "not_detected"
+            display_status = "NOT AVAILABLE"
+            status_reason = "USB interface detected, but JTAG target missing (powered off or JP4 not set to JTAG)"
+        elif not jtag_identity_verified:
+            avail = "unavailable"
+            scan_state = "identity_mismatch"
+            display_status = "NOT AVAILABLE"
+            status_reason = (
+                f"JTAG FPGA model mismatch (expected '{expected_jtag or 'unknown'}', "
+                f"detected '{raw_det_model or 'none'}')"
+            )
+        elif not hw_ok or op_status == "offline":
+            avail = "offline"
+            scan_state = "not_detected"
+            display_status = "NOT AVAILABLE"
+            status_reason = "Board hardware is offline"
+        elif err is not None or op_status == "fault":
+            avail = "unavailable"
+            scan_state = "detected"
+            display_status = "FAULT"
+            status_reason = str((err.get("message") if isinstance(err, dict) else None) or "Board reported a fault")
+        elif row["programming_state"] == "programming":
+            avail = "busy"
+            scan_state = "detected"
+            display_status = "PROGRAMMING"
+            status_reason = "Programming job in progress"
+        elif res_row is not None:
+            avail = "reserved"
+            scan_state = "detected"
+            display_status = "RESERVED"
+            status_reason = f"Reserved by {res_row['username']}"
+        elif op_status == "operational":
+            avail = "available"
+            scan_state = "detected"
+            display_status = "AVAILABLE"
+            status_reason = "Gateway healthy, USB-JTAG detected, identity verified"
+        else:
+            avail = "unknown"
+            scan_state = "not_scanned"
+            display_status = "UNKNOWN"
+            status_reason = f"Unexpected operational status '{op_status}'"
+
+        return {
+            "board_id": row["board_id"],
+            "gateway_id": row["gateway_id"],
+            "gateway_status": "online" if gw_healthy else "offline",
+            "gateway_healthy": gw_healthy,
+            "gateway_heartbeat_age_seconds": gw_hb_age,
+            "gateway_last_heartbeat_at": gw_hb_raw,
+            "display_name": row["display_name"],
+            "fpga_part": row["fpga_part"],
+            "configured": True,
+            "detected": live_detected,
+            "usb_detected": usb_ok,
+            "jtag_detected": jtag_ok,
+            "hardware_detected": hw_ok,
+            "detected_fpga_model": raw_det_model,
+            "expected_jtag_model": expected_jtag,
+            "jtag_identity_verified": jtag_identity_verified,
+            "scan_state": scan_state,
+            "maintenance_mode": maint_mode,
+            "maintenance_note": maint_note,
+            "operational_status": op_status,
+            "programming_state": row["programming_state"],
+            "error_state": err,
+            "usb_identity": json.loads(row["usb_identity_json"]) if row["usb_identity_json"] else None,
+            "access_modes": list(profile.access_modes) if profile else ["jtag_sram"],
+            "reservation_state": "reserved" if res_row else "unreserved",
+            "reservation": (
+                {
+                    "reservation_id": res_row["reservation_id"],
+                    "user_id": res_row["user_id"],
+                    "username": res_row["username"],
+                    "created_at": res_row["created_at"],
+                    "expires_at": res_row["expires_at"],
+                }
+                if res_row
+                else None
+            ),
+            "availability": avail,
+            "display_status": display_status,
+            "status_reason": status_reason,
+            "last_scan_at": row["last_scan_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def sanitize_board_for_viewer(view: Dict[str, object], viewer: Dict[str, object]) -> Dict[str, object]:
+        """Strip internal gateway/USB diagnostics when returning board data to standard users."""
+        if viewer.get("role") == "admin":
+            return view
+        res = view.get("reservation")
+        safe_res = None
+        if isinstance(res, dict):
+            is_mine = res.get("user_id") == viewer.get("user_id")
+            safe_res = {
+                "is_mine": is_mine,
+                "user_id": viewer.get("user_id") if is_mine else None,
+                "username": res.get("username") if is_mine else "Reserved",
+                "created_at": res.get("created_at") if is_mine else None,
+                "expires_at": res.get("expires_at"),
+            }
+        # Map internal reasons to clean user-facing explanations without exposing gateway/USB topology.
+        av = view.get("availability")
+        if av == "maintenance":
+            user_reason = view.get("maintenance_note") or "Temporarily unavailable for maintenance."
+        elif av == "available":
+            user_reason = "Ready to reserve."
+        elif av == "reserved":
+            user_reason = "Reserved by you." if (safe_res and safe_res["is_mine"]) else "Currently reserved by another user."
+        elif av == "busy":
+            user_reason = "Programming job in progress."
+        elif av == "unknown":
+            user_reason = "Hardware readiness is not yet verified."
+        else:
+            user_reason = "Board is currently offline or unavailable."
+        return {
+            "board_id": view["board_id"],
+            "display_name": view["display_name"],
+            "fpga_part": view["fpga_part"],
+            "gateway_status": view["gateway_status"],
+            "configured": view["configured"],
+            "detected": view["detected"],
+            "maintenance_mode": view["maintenance_mode"],
+            "maintenance_note": view["maintenance_note"],
+            "operational_status": view["operational_status"],
+            "programming_state": view["programming_state"],
+            "access_modes": view["access_modes"],
+            "reservation_state": view["reservation_state"],
+            "reservation": safe_res,
+            "availability": av,
+            "display_status": view["display_status"],
+            "status_reason": user_reason,
+            "updated_at": view["updated_at"],
+        }
+
+    def set_board_maintenance(self, admin_user: Dict[str, object], board_id: str, *, enabled: bool, note: str = "") -> Dict[str, object]:
+        clean_note = _strip_ctrl(note or "", 200) if enabled else None
+        now = _iso(_now_dt())
+        with self._lock:
+            row = self._conn.execute("SELECT board_id FROM boards WHERE board_id = ?", (board_id,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+            self._conn.execute(
+                "UPDATE boards SET maintenance_mode = ?, maintenance_note = ?, updated_at = ? WHERE board_id = ?",
+                (1 if enabled else 0, clean_note, now, board_id),
+            )
+            self._conn.commit()
+        self.audit(
+            "admin",
+            admin_user["user_id"],
+            "board_maintenance",
+            "ok",
+            resource_type="board",
+            resource_id=board_id,
+            details={"enabled": bool(enabled), "note": clean_note or ""},
+        )
+        return self.get_board(board_id)
+
+    def list_boards(self) -> List[Dict[str, object]]:
+        self.expire_stale_gateways()
+        self.expire_reservations()
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM boards ORDER BY board_id ASC").fetchall()
+            return [self._board_view(r) for r in rows]
+
+    def get_board(self, board_id: str) -> Dict[str, object]:
+        self.expire_stale_gateways()
+        self.expire_reservations()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (board_id,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+            return self._board_view(row)
+
+    def reserve_board(self, board_id: str, user: Dict[str, object], *, ttl_seconds: int = 1800) -> Dict[str, object]:
+        settings = self.get_platform_settings()
+        if bool(settings["maintenance_mode"]) and user.get("role") != "admin":
+            raise ServerStoreError(503, "platform_maintenance", "The platform is currently in maintenance mode. Reservations are paused.")
+        min_ttl = int(settings["min_reservation_ttl_seconds"])
+        max_ttl = int(settings["max_reservation_ttl_seconds"])
+        max_conc = int(settings["max_concurrent_reservations_per_user"])
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < min_ttl or ttl_seconds > max_ttl:
+            raise ServerStoreError(400, "invalid_ttl", f"ttl_seconds must be between {min_ttl} and {max_ttl}")
+        self.expire_stale_gateways()
+        self.expire_reservations()
+        now_dt = _now_dt()
+        exp_dt = now_dt + timedelta(seconds=ttl_seconds)
+        rid = str(uuid.uuid4())
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (board_id,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+            view = self._board_view(row)
+            if view["availability"] == "maintenance":
+                raise ServerStoreError(409, "board_maintenance", f"Board '{board_id}' is under maintenance: {view['status_reason']}")
+            if view["availability"] == "reserved":
+                owner = view["reservation"]["username"]
+                raise ServerStoreError(409, "already_reserved", f"Board '{board_id}' is reserved by '{owner}'")
+            if view["availability"] == "offline":
+                raise ServerStoreError(409, "board_offline", f"Board '{board_id}' is offline: {view['status_reason']}")
+            if view["availability"] == "unknown":
+                raise ServerStoreError(409, "board_unknown", f"Board '{board_id}' status is unknown: {view['status_reason']}")
+            if view["availability"] != "available":
+                raise ServerStoreError(409, "board_unavailable", f"Board '{board_id}' is {view['availability']}: {view['status_reason']}")
+            if user.get("role") != "admin":
+                active_cnt = self._conn.execute(
+                    "SELECT COUNT(*) FROM reservations WHERE user_id = ? AND status = 'active'",
+                    (user["user_id"],),
+                ).fetchone()[0]
+                if active_cnt >= max_conc:
+                    raise ServerStoreError(
+                        409,
+                        "reservation_limit_reached",
+                        f"Maximum concurrent reservations reached ({max_conc}). Release an existing reservation first.",
+                    )
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO reservations (reservation_id, board_id, user_id, status, created_at, expires_at)
+                    VALUES (?, ?, ?, 'active', ?, ?)
+                    """,
+                    (rid, board_id, user["user_id"], _iso(now_dt), _iso(exp_dt)),
+                )
+                self._conn.commit()
+            except sqlite3.IntegrityError:
+                raise ServerStoreError(409, "already_reserved", f"Board '{board_id}' was just reserved") from None
+        self.audit("user", user["user_id"], "board_reserve", "ok", resource_type="board", resource_id=board_id, details={"reservation_id": rid})
+        return self.get_board(board_id)
+
+    def release_board(self, board_id: str, user: Dict[str, object]) -> Dict[str, object]:
+        self.expire_reservations()
+        now_s = _iso(_now_dt())
+        with self._lock:
+            board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (board_id,)).fetchone()
+            if board is None:
+                raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+            res = self._conn.execute(
+                "SELECT * FROM reservations WHERE board_id = ? AND status = 'active'", (board_id,)
+            ).fetchone()
+            if res is None:
+                return self._board_view(board)
+            if user["role"] != "admin" and res["user_id"] != user["user_id"]:
+                self.audit("user", user["user_id"], "board_release", "denied", resource_type="board", resource_id=board_id)
+                raise ServerStoreError(403, "not_reservation_owner", "Cannot release another user's reservation")
+            in_flight = self._conn.execute(
+                "SELECT job_id FROM remote_jobs WHERE board_id = ? AND status IN ('queued','dispatched','validating','programming')",
+                (board_id,),
+            ).fetchone()
+            if in_flight is not None:
+                raise ServerStoreError(409, "board_busy", f"Cannot release board while job '{in_flight['job_id']}' is active")
+            self._conn.execute(
+                "UPDATE reservations SET status = 'released', released_at = ? WHERE reservation_id = ?",
+                (now_s, res["reservation_id"]),
+            )
+            self._conn.commit()
+        self.audit("user", user["user_id"], "board_release", "ok", resource_type="board", resource_id=board_id)
+        return self.get_board(board_id)
+
+    # ---- Remote Jobs (Milestones 6-8) ----
+    def create_remote_job(
+        self,
+        *,
+        job_id: str,
+        user: Dict[str, object],
+        board_id: str,
+        filename: str,
+        bitstream_path: str,
+        size_bytes: int,
+        sha256: str,
+        fpga_part: str,
+        host_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        artifact_id: Optional[str] = None,
+    ) -> Dict[str, object]:
+        self.expire_stale_gateways()
+        self.expire_reservations()
+        now = _iso(_now_dt())
+        with self._lock:
+            board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (board_id,)).fetchone()
+            if board is None:
+                raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+            if board["fpga_part"].lower() != fpga_part.lower():
+                raise ServerStoreError(400, "fpga_part_mismatch", f"Bitstream part '{fpga_part}' incompatible with '{board['fpga_part']}'")
+            res = self._conn.execute(
+                "SELECT * FROM reservations WHERE board_id = ? AND status = 'active'", (board_id,)
+            ).fetchone()
+            if res is None:
+                raise ServerStoreError(403, "reservation_required", f"Reserve board '{board_id}' before submitting jobs")
+            if res["user_id"] != user["user_id"]:
+                self.audit("user", user["user_id"], "job_submit", "denied", resource_type="board", resource_id=board_id)
+                raise ServerStoreError(403, "not_reservation_owner", f"Board '{board_id}' is reserved by another user")
+            view = self._board_view(board)
+            if bool(self.get_platform_settings()["maintenance_mode"]) and user.get("role") != "admin":
+                raise ServerStoreError(503, "platform_maintenance", "The platform is in maintenance mode. Job submissions are paused.")
+            if view["availability"] == "maintenance":
+                raise ServerStoreError(409, "board_maintenance", f"Board '{board_id}' is under maintenance.")
+            if not view["gateway_healthy"] or not view["detected"] or view["availability"] not in ("reserved", "busy"):
+                err_code = "board_offline" if view["availability"] == "offline" else "board_unavailable"
+                raise ServerStoreError(
+                    409,
+                    err_code,
+                    f"Board '{board_id}' cannot accept programming jobs: {view['status_reason']}",
+                )
+            self._conn.execute(
+                """
+                INSERT INTO remote_jobs (
+                    job_id, user_id, host_id, gateway_id, board_id, reservation_id,
+                    project_id, artifact_id,
+                    filename, bitstream_path, size_bytes, sha256, fpga_part,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (
+                    job_id,
+                    user["user_id"],
+                    host_id,
+                    board["gateway_id"],
+                    board_id,
+                    res["reservation_id"],
+                    project_id,
+                    artifact_id,
+                    filename,
+                    bitstream_path,
+                    size_bytes,
+                    sha256,
+                    fpga_part,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        self.record_job_event(job_id, "user", "queued", f"Queued for board '{board_id}' ({filename})")
+        self.audit("user", user["user_id"], "job_submit", "ok", resource_type="job", resource_id=job_id, details={"board_id": board_id, "sha256": sha256})
+        return self.get_remote_job(job_id, viewer=user)
+
+    def record_job_event(self, job_id: str, actor_type: str, event: str, message: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO job_events (job_id, timestamp, actor_type, event, message)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (job_id, _iso(_now_dt()), _strip_ctrl(actor_type, 32), _strip_ctrl(event, 48), _strip_ctrl(message, 400)),
+            )
+            self._conn.commit()
+
+    def cancel_remote_job(
+        self,
+        job_id: str,
+        user: Dict[str, object],
+        *,
+        reason: str = "user_cancelled",
+    ) -> Dict[str, object]:
+        job = self.get_remote_job(job_id, viewer=user)
+        if job["status"] not in ("queued", "dispatched"):
+            raise ServerStoreError(
+                409,
+                "job_not_cancellable",
+                f"Cannot cancel job in status '{job['status']}'; only queued/dispatched jobs may be cancelled",
+            )
+        clean_reason = _strip_ctrl(reason or "user_cancelled", 120)
+        now = _iso(_now_dt())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE remote_jobs
+                SET status = 'cancelled',
+                    error_code = 'cancelled',
+                    error_message = ?,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE job_id = ? AND status IN ('queued', 'dispatched')
+                """,
+                (clean_reason, now, now, job_id),
+            )
+            self._conn.commit()
+            if cur.rowcount != 1:
+                raise ServerStoreError(409, "job_not_cancellable", "Job state changed before cancellation completed")
+        self.record_job_event(job_id, "user", "cancelled", f"Cancelled: {clean_reason}")
+        self.audit("user", user["user_id"], "job_cancel", "ok", resource_type="job", resource_id=job_id, details={"reason": clean_reason})
+        return self.get_remote_job(job_id, viewer=user)
+
+    def get_remote_job_logs(self, job_id: str, *, viewer: Dict[str, object]) -> Dict[str, object]:
+        job = self.get_remote_job(job_id, viewer=viewer)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT timestamp, actor_type, event, message FROM job_events WHERE job_id = ? ORDER BY id ASC",
+                (job_id,),
+            ).fetchall()
+        res = job.get("result") if isinstance(job.get("result"), dict) else {}
+        prog = res.get("programming") if isinstance(res.get("programming"), dict) else {}
+        err = res.get("error") if isinstance(res.get("error"), dict) else None
+        return {
+            "job_id": job["job_id"],
+            "board_id": job["board_id"],
+            "status": job["status"],
+            "hardware_test_status": job["hardware_test_status"],
+            "return_code": job["return_code"],
+            "duration_ms": res.get("duration_ms"),
+            "verification_scope": res.get("verification_scope"),
+            "stdout": prog.get("stdout", ""),
+            "stderr": prog.get("stderr", ""),
+            "timed_out": bool(prog.get("timed_out", False)),
+            "error": err or ({"code": job["error_code"], "message": job["error_message"]} if job["error_code"] else None),
+            "events": [dict(r) for r in rows],
+        }
+
+    def record_hardware_confirmation(
+        self,
+        job_id: str,
+        user: Dict[str, object],
+        *,
+        hw_status: str,
+        note: str = "",
+    ) -> Dict[str, object]:
+        job = self.get_remote_job(job_id, viewer=user)
+        if job["status"] != "programmed":
+            raise ServerStoreError(
+                409,
+                "job_not_programmed",
+                f"Hardware confirmation requires job status 'programmed' (current: '{job['status']}')",
+            )
+        clean_status = (hw_status or "").strip()
+        if clean_status not in ("passed_user_visual_confirmation", "hardware_test_failed"):
+            raise ServerStoreError(
+                400,
+                "invalid_hardware_status",
+                "status must be 'passed_user_visual_confirmation' or 'hardware_test_failed'",
+            )
+        clean_note = _strip_ctrl(note or "", 200)
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                "UPDATE remote_jobs SET hardware_test_status = ?, updated_at = ? WHERE job_id = ?",
+                (clean_status, now, job_id),
+            )
+            self._conn.commit()
+        msg = f"Operator marked hardware status '{clean_status}'" + (f": {clean_note}" if clean_note else "")
+        self.record_job_event(job_id, "user", "hardware_confirm", msg)
+        self.audit(
+            "user",
+            user["user_id"],
+            "job_hardware_confirm",
+            "ok",
+            resource_type="job",
+            resource_id=job_id,
+            details={"hardware_test_status": clean_status, "note": clean_note},
+        )
+        return self.get_remote_job(job_id, viewer=user)
+
+    def _job_dict(self, row: sqlite3.Row, *, include_path: bool = False) -> Dict[str, object]:
+        d = {
+            "job_id": row["job_id"],
+            "user_id": row["user_id"],
+            "host_id": row["host_id"],
+            "gateway_id": row["gateway_id"],
+            "board_id": row["board_id"],
+            "reservation_id": row["reservation_id"],
+            "filename": row["filename"],
+            "size_bytes": row["size_bytes"],
+            "sha256": row["sha256"],
+            "fpga_part": row["fpga_part"],
+            "status": row["status"],
+            "hardware_test_status": row["hardware_test_status"],
+            "return_code": row["return_code"],
+            "error_code": row["error_code"],
+            "error_message": row["error_message"],
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "finished_at": row["finished_at"],
+            "bitstream_purged_at": row["bitstream_purged_at"] if "bitstream_purged_at" in row.keys() else None,
+            "project_id": row["project_id"] if "project_id" in row.keys() else None,
+            "artifact_id": row["artifact_id"] if "artifact_id" in row.keys() else None,
+        }
+        if include_path:
+            d["bitstream_path"] = row["bitstream_path"]
+        return d
+
+    def get_remote_job(self, job_id: str, *, viewer: Dict[str, object]) -> Dict[str, object]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM remote_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise ServerStoreError(404, "job_not_found", f"Job '{job_id}' not found")
+        if viewer["role"] != "admin" and row["user_id"] != viewer["user_id"]:
+            raise ServerStoreError(403, "forbidden", "You do not have access to this job")
+        return self._job_dict(row)
+
+    def get_job_for_gateway(self, job_id: str, gateway_id: str) -> Dict[str, object]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM remote_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None or row["gateway_id"] != gateway_id:
+            raise ServerStoreError(404, "job_not_found", f"Assigned job '{job_id}' not found for gateway")
+        return self._job_dict(row, include_path=True)
+
+    def list_remote_jobs(self, viewer: Dict[str, object], *, limit: int = 50) -> List[Dict[str, object]]:
+        lim = max(1, min(int(limit), 200))
+        with self._lock:
+            if viewer["role"] == "admin":
+                rows = self._conn.execute("SELECT * FROM remote_jobs ORDER BY rowid DESC LIMIT ?", (lim,)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_jobs WHERE user_id = ? ORDER BY rowid DESC LIMIT ?",
+                    (viewer["user_id"], lim),
+                ).fetchall()
+        return [self._job_dict(r) for r in rows]
+
+    def update_job_from_gateway(
+        self,
+        gateway_id: str,
+        job_id: str,
+        *,
+        status: str,
+        note: str = "",
+        hardware_test_status: Optional[str] = None,
+        return_code: Optional[int] = None,
+        error_code: Optional[str] = None,
+        error_message: Optional[str] = None,
+        result: Optional[Dict[str, object]] = None,
+    ) -> None:
+        if status not in ALLOWED_GATEWAY_JOB_STATUSES:
+            return
+        if hardware_test_status is not None and hardware_test_status not in ALLOWED_HW_TEST_STATUSES:
+            hardware_test_status = None
+        if return_code is not None and (isinstance(return_code, bool) or not isinstance(return_code, int)):
+            return_code = None
+        now = _iso(_now_dt())
+        terminal = status in ("programmed", "failed", "cancelled")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT gateway_id, board_id, status FROM remote_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None or row["gateway_id"] != gateway_id:
+                return
+            # Terminal states are immutable from gateway updates (blocks spoofed overrides of cancelled/programmed jobs).
+            if row["status"] in ("cancelled", "programmed", "failed"):
+                return
+            self._conn.execute(
+                """
+                UPDATE remote_jobs
+                SET status = ?,
+                    hardware_test_status = COALESCE(?, hardware_test_status),
+                    return_code = COALESCE(?, return_code),
+                    error_code = COALESCE(?, error_code),
+                    error_message = COALESCE(?, error_message),
+                    result_json = COALESCE(?, result_json),
+                    finished_at = CASE WHEN ? THEN ? ELSE finished_at END,
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    status,
+                    hardware_test_status,
+                    return_code,
+                    error_code,
+                    error_message,
+                    json.dumps(result) if result else None,
+                    1 if terminal else 0,
+                    now,
+                    now,
+                    job_id,
+                ),
+            )
+            prog_state = "programming" if status == "programming" else ("idle" if terminal else None)
+            if prog_state is not None:
+                self._conn.execute(
+                    "UPDATE boards SET programming_state = ?, updated_at = ? WHERE board_id = ?",
+                    (prog_state, now, row["board_id"]),
+                )
+            self._conn.commit()
+        ev_msg = _strip_ctrl(note, 300) if note else (
+            f"Completed with status '{status}'" + (f" ({error_code})" if error_code else "") if terminal else f"Transitioned to {status}"
+        )
+        self.record_job_event(job_id, "gateway", status, ev_msg)
+        if terminal:
+            self.audit("gateway", gateway_id, "job_complete", status, resource_type="job", resource_id=job_id)
+
+    # ---- Projects Metadata (Milestone 12 - no synthesis on server) ----
+    def create_project(
+        self,
+        user: Dict[str, object],
+        *,
+        name: str,
+        board_id: str,
+        description: str = "",
+        last_bitstream_name: Optional[str] = None,
+        last_bitstream_sha256: Optional[str] = None,
+        last_bitstream_size: Optional[int] = None,
+    ) -> Dict[str, object]:
+        _reject_nul(name, "project_name")
+        _reject_nul(description, "description")
+        clean_name = CTRL_CHARS_RE.sub("", name or "").strip()
+        if len(clean_name) < 2 or len(clean_name) > 80:
+            raise ServerStoreError(400, "invalid_project_name", "Project name must be 2-80 characters")
+        bid = (board_id or "").strip().lower()
+        profile = SUPPORTED_BOARDS.get(bid)
+        if profile is None or not profile.enabled:
+            raise ServerStoreError(400, "unsupported_board", f"Board '{board_id}' is not in the supported allowlist")
+        pid = str(uuid.uuid4())
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO projects (
+                    project_id, user_id, name, board_id, fpga_part, description,
+                    last_bitstream_name, last_bitstream_sha256, last_bitstream_size,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid,
+                    user["user_id"],
+                    clean_name,
+                    profile.board_id,
+                    profile.fpga_part,
+                    (description or "").strip()[:400],
+                    last_bitstream_name,
+                    last_bitstream_sha256,
+                    last_bitstream_size,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        self.audit("user", user["user_id"], "project_create", "ok", resource_type="project", resource_id=pid, details={"name": clean_name, "board_id": profile.board_id})
+        return self.get_project(pid, viewer=user)
+
+    def get_project(self, project_id: str, *, viewer: Dict[str, object]) -> Dict[str, object]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT p.*,
+                       (SELECT COUNT(*) FROM project_artifacts a WHERE a.project_id = p.project_id AND a.status = 'stored') AS artifact_count
+                FROM projects p
+                WHERE p.project_id = ?
+                """,
+                (project_id,),
+            ).fetchone()
+        if row is None:
+            raise ServerStoreError(404, "project_not_found", f"Project '{project_id}' not found")
+        if viewer["role"] != "admin" and row["user_id"] != viewer["user_id"]:
+            raise ServerStoreError(403, "forbidden", "You do not have access to this project")
+        return dict(row)
+
+    def list_projects(self, viewer: Dict[str, object]) -> List[Dict[str, object]]:
+        with self._lock:
+            if viewer["role"] == "admin":
+                rows = self._conn.execute(
+                    """
+                    SELECT p.*,
+                           (SELECT COUNT(*) FROM project_artifacts a WHERE a.project_id = p.project_id AND a.status = 'stored') AS artifact_count
+                    FROM projects p
+                    ORDER BY p.updated_at DESC
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT p.*,
+                           (SELECT COUNT(*) FROM project_artifacts a WHERE a.project_id = p.project_id AND a.status = 'stored') AS artifact_count
+                    FROM projects p
+                    WHERE p.user_id = ?
+                    ORDER BY p.updated_at DESC
+                    """,
+                    (viewer["user_id"],),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_project(
+        self,
+        project_id: str,
+        viewer: Dict[str, object],
+        *,
+        name: Optional[str] = None,
+        board_id: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> Dict[str, object]:
+        proj = self.get_project(project_id, viewer=viewer)
+        new_name = proj["name"]
+        if name is not None:
+            _reject_nul(name, "project_name")
+            new_name = CTRL_CHARS_RE.sub("", name).strip()
+            if len(new_name) < 2 or len(new_name) > 80:
+                raise ServerStoreError(400, "invalid_project_name", "Project name must be 2-80 characters")
+        new_board_id = proj["board_id"]
+        new_fpga_part = proj["fpga_part"]
+        if board_id is not None:
+            bid = board_id.strip().lower()
+            profile = SUPPORTED_BOARDS.get(bid)
+            if profile is None or not profile.enabled:
+                raise ServerStoreError(400, "unsupported_board", f"Board '{board_id}' is not in the supported allowlist")
+            new_board_id = profile.board_id
+            new_fpga_part = profile.fpga_part
+        new_desc = proj["description"]
+        if description is not None:
+            _reject_nul(description, "description")
+            new_desc = description.strip()[:400]
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE projects
+                SET name = ?, board_id = ?, fpga_part = ?, description = ?, updated_at = ?
+                WHERE project_id = ?
+                """,
+                (new_name, new_board_id, new_fpga_part, new_desc, now, proj["project_id"]),
+            )
+            self._conn.commit()
+        self.audit("user", viewer["user_id"], "project_update", "ok", resource_type="project", resource_id=proj["project_id"], details={"name": new_name, "board_id": new_board_id})
+        return self.get_project(proj["project_id"], viewer=viewer)
+
+    def delete_project(self, project_id: str, viewer: Dict[str, object]) -> None:
+        proj = self.get_project(project_id, viewer=viewer)
+        with self._lock:
+            art_rows = self._conn.execute(
+                "SELECT storage_relpath FROM project_artifacts WHERE project_id = ?",
+                (proj["project_id"],),
+            ).fetchall()
+            self._conn.execute("DELETE FROM projects WHERE project_id = ?", (proj["project_id"],))
+            self._conn.commit()
+        for ar in art_rows:
+            try:
+                self._safe_unlink_in_dir(self.project_artifacts_dir, str(self.project_artifacts_dir / str(ar["storage_relpath"])))
+            except Exception:
+                pass
+        self.audit("user", viewer["user_id"], "project_delete", "ok", resource_type="project", resource_id=project_id)
+
+    # ---- Persistent Project Bitstream Artifacts ----
+    def resolve_artifact_path(self, storage_relpath: str) -> Path:
+        """Resolve a stored artifact relative path strictly inside ``project_artifacts_dir``."""
+        rel = (storage_relpath or "").strip()
+        if not rel or "/" in rel or "\\" in rel or ".." in rel or "\x00" in rel:
+            raise ServerStoreError(400, "invalid_artifact_path", "Invalid artifact storage reference")
+        root_res = self.project_artifacts_dir.resolve()
+        candidate = (root_res / rel)
+        if candidate.is_symlink():
+            raise ServerStoreError(400, "invalid_artifact_path", "Symlink artifacts are disallowed")
+        resolved = candidate.resolve(strict=False)
+        try:
+            resolved.relative_to(root_res)
+        except ValueError:
+            raise ServerStoreError(400, "invalid_artifact_path", "Artifact path escapes storage directory") from None
+        if resolved.suffix.lower() != ".bit":
+            raise ServerStoreError(400, "invalid_artifact_path", "Artifact reference must point to a .bit file")
+        return resolved
+
+    @staticmethod
+    def _artifact_dict(row: sqlite3.Row) -> Dict[str, object]:
+        """Serialize a project artifact WITHOUT exposing any server filesystem path."""
+        return {
+            "artifact_id": row["artifact_id"],
+            "project_id": row["project_id"],
+            "filename": row["filename"],
+            "file_type": row["file_type"],
+            "size_bytes": int(row["size_bytes"]),
+            "sha256": row["sha256"],
+            "target_part": row["target_part"],
+            "status": row["status"],
+            "error_message": row["error_message"],
+            "created_at": row["created_at"],
+        }
+
+    def create_project_artifact(
+        self,
+        project_id: str,
+        viewer: Dict[str, object],
+        *,
+        artifact_id: str,
+        filename: str,
+        storage_relpath: str,
+        size_bytes: int,
+        sha256: str,
+        target_part: Optional[str] = None,
+    ) -> Dict[str, object]:
+        proj = self.get_project(project_id, viewer=viewer)
+        clean_name = CTRL_CHARS_RE.sub("", filename or "").strip()
+        if not clean_name or not clean_name.lower().endswith(".bit"):
+            raise ServerStoreError(400, "invalid_extension", "Artifact filename must end with .bit")
+        self.resolve_artifact_path(storage_relpath)
+        now = _iso(_now_dt())
+        with self._lock:
+            q_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_sz FROM project_artifacts WHERE project_id = ? AND status = 'stored'",
+                (proj["project_id"],),
+            ).fetchone()
+            if int(q_row["cnt"]) >= MAX_ARTIFACTS_PER_PROJECT:
+                raise ServerStoreError(413, "project_artifact_limit", f"Project already contains the maximum of {MAX_ARTIFACTS_PER_PROJECT} saved bitstream files")
+            if int(q_row["total_sz"]) + int(size_bytes) > MAX_BYTES_PER_PROJECT:
+                raise ServerStoreError(413, "project_storage_quota", f"Project storage quota ({MAX_BYTES_PER_PROJECT // (1024 * 1024)} MiB) exceeded")
+            self._conn.execute(
+                """
+                INSERT INTO project_artifacts (
+                    artifact_id, project_id, user_id, filename, file_type,
+                    storage_relpath, size_bytes, sha256, target_part, status,
+                    error_message, created_at
+                ) VALUES (?, ?, ?, ?, 'bitstream', ?, ?, ?, ?, 'stored', NULL, ?)
+                """,
+                (
+                    artifact_id,
+                    proj["project_id"],
+                    proj["user_id"],
+                    clean_name[:180],
+                    storage_relpath,
+                    int(size_bytes),
+                    sha256.lower(),
+                    target_part,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                """
+                UPDATE projects
+                SET last_bitstream_name = ?,
+                    last_bitstream_sha256 = ?,
+                    last_bitstream_size = ?,
+                    updated_at = ?
+                WHERE project_id = ?
+                """,
+                (clean_name[:180], sha256.lower(), int(size_bytes), now, proj["project_id"]),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM project_artifacts WHERE artifact_id = ?",
+                (artifact_id,),
+            ).fetchone()
+        self.audit(
+            "user",
+            viewer["user_id"],
+            "project_artifact_upload",
+            "ok",
+            resource_type="artifact",
+            resource_id=artifact_id,
+            details={"project_id": proj["project_id"], "filename": clean_name[:180], "size_bytes": int(size_bytes), "sha256": sha256.lower()},
+        )
+        return self._artifact_dict(row)
+
+    def list_project_artifacts(
+        self,
+        project_id: str,
+        *,
+        viewer: Dict[str, object],
+        only_stored: bool = True,
+    ) -> List[Dict[str, object]]:
+        proj = self.get_project(project_id, viewer=viewer)
+        with self._lock:
+            if only_stored:
+                rows = self._conn.execute(
+                    "SELECT * FROM project_artifacts WHERE project_id = ? AND status = 'stored' ORDER BY rowid DESC",
+                    (proj["project_id"],),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM project_artifacts WHERE project_id = ? ORDER BY rowid DESC",
+                    (proj["project_id"],),
+                ).fetchall()
+        return [self._artifact_dict(r) for r in rows]
+
+    def get_project_artifact(self, project_id: str, artifact_id: str, *, viewer: Dict[str, object]) -> Dict[str, object]:
+        art, _ = self.get_project_artifact_internal(project_id, artifact_id, viewer=viewer)
+        return art
+
+    def get_project_artifact_internal(
+        self,
+        project_id: str,
+        artifact_id: str,
+        *,
+        viewer: Dict[str, object],
+    ) -> Tuple[Dict[str, object], Path]:
+        proj = self.get_project(project_id, viewer=viewer)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM project_artifacts WHERE artifact_id = ?",
+                (artifact_id,),
+            ).fetchone()
+        if row is None:
+            raise ServerStoreError(404, "artifact_not_found", f"Artifact '{artifact_id}' not found")
+        if viewer["role"] != "admin" and row["user_id"] != viewer["user_id"]:
+            self.audit("user", viewer["user_id"], "artifact_access", "denied", resource_type="artifact", resource_id=artifact_id)
+            raise ServerStoreError(403, "forbidden", "You do not have access to this bitstream artifact")
+        if row["project_id"] != proj["project_id"]:
+            raise ServerStoreError(400, "artifact_project_mismatch", "Selected bitstream does not belong to the chosen project")
+        if row["status"] != "stored":
+            raise ServerStoreError(409, "artifact_unavailable", f"Artifact status is '{row['status']}'")
+        path = self.resolve_artifact_path(str(row["storage_relpath"]))
+        if not path.is_file() or path.is_symlink():
+            raise ServerStoreError(410, "artifact_missing", "Stored bitstream file is missing from server storage")
+        return self._artifact_dict(row), path
+
+    def delete_project_artifact(self, project_id: str, artifact_id: str, viewer: Dict[str, object]) -> None:
+        proj = self.get_project(project_id, viewer=viewer)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM project_artifacts WHERE artifact_id = ?",
+                (artifact_id,),
+            ).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "artifact_not_found", f"Artifact '{artifact_id}' not found")
+            if viewer["role"] != "admin" and row["user_id"] != viewer["user_id"]:
+                self.audit("user", viewer["user_id"], "artifact_delete", "denied", resource_type="artifact", resource_id=artifact_id)
+                raise ServerStoreError(403, "forbidden", "You do not have access to this bitstream artifact")
+            if row["project_id"] != proj["project_id"]:
+                raise ServerStoreError(400, "artifact_project_mismatch", "Artifact does not belong to this project")
+            rel = str(row["storage_relpath"])
+            self._conn.execute("DELETE FROM project_artifacts WHERE artifact_id = ?", (artifact_id,))
+            # Keep project's last_bitstream metadata aligned with newest remaining stored artifact.
+            latest = self._conn.execute(
+                "SELECT filename, sha256, size_bytes FROM project_artifacts WHERE project_id = ? AND status = 'stored' ORDER BY rowid DESC LIMIT 1",
+                (proj["project_id"],),
+            ).fetchone()
+            now = _iso(_now_dt())
+            if latest is not None:
+                self._conn.execute(
+                    "UPDATE projects SET last_bitstream_name = ?, last_bitstream_sha256 = ?, last_bitstream_size = ?, updated_at = ? WHERE project_id = ?",
+                    (latest["filename"], latest["sha256"], int(latest["size_bytes"]), now, proj["project_id"]),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE projects SET last_bitstream_name = NULL, last_bitstream_sha256 = NULL, last_bitstream_size = NULL, updated_at = ? WHERE project_id = ?",
+                    (now, proj["project_id"]),
+                )
+            self._conn.commit()
+        self._safe_unlink_in_dir(self.project_artifacts_dir, str(self.project_artifacts_dir / rel))
+        self.audit(
+            "user",
+            viewer["user_id"],
+            "project_artifact_delete",
+            "ok",
+            resource_type="artifact",
+            resource_id=artifact_id,
+            details={"project_id": proj["project_id"], "filename": row["filename"]},
+        )
+
+    def update_project_last_bitstream(
+        self,
+        project_id: str,
+        viewer: Dict[str, object],
+        *,
+        filename: str,
+        sha256: str,
+        size_bytes: int,
+        job_id: Optional[str] = None,
+    ) -> Dict[str, object]:
+        proj = self.get_project(project_id, viewer=viewer)
+        now = _iso(_now_dt())
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE projects
+                SET last_bitstream_name = ?,
+                    last_bitstream_sha256 = ?,
+                    last_bitstream_size = ?,
+                    updated_at = ?
+                WHERE project_id = ?
+                """,
+                (filename, sha256, int(size_bytes), now, proj["project_id"]),
+            )
+            self._conn.commit()
+        details: Dict[str, object] = {"filename": filename, "sha256": sha256, "size_bytes": int(size_bytes)}
+        if job_id:
+            details["job_id"] = job_id
+        self.audit(
+            "user",
+            viewer["user_id"],
+            "project_bitstream_linked",
+            "ok",
+            resource_type="project",
+            resource_id=proj["project_id"],
+            details=details,
+        )
+        return self.get_project(proj["project_id"], viewer=viewer)
+
+    # ---- Admin Portal Management, Analytics & Exports ----
+    def admin_list_users(self, *, search: str = "", status: str = "", role: str = "") -> List[Dict[str, object]]:
+        clauses = ["1=1"]
+        params: List[object] = []
+        if status in ("active", "pending", "suspended"):
+            clauses.append("u.status = ?")
+            params.append(status)
+        if role in ("user", "admin"):
+            clauses.append("u.role = ?")
+            params.append(role)
+        q = (search or "").strip().lower()
+        if q:
+            like = f"%{q}%"
+            clauses.append("(LOWER(u.username) LIKE ? OR LOWER(COALESCE(u.full_name,'')) LIKE ? OR LOWER(COALESCE(u.email,'')) LIKE ?)")
+            params.extend([like, like, like])
+        sql = f"""
+            SELECT u.user_id, u.username, u.role, u.full_name, u.email, u.status, u.created_at, u.updated_at,
+                   (SELECT COUNT(*) FROM projects p WHERE p.user_id = u.user_id) AS project_count,
+                   (SELECT COUNT(*) FROM reservations r WHERE r.user_id = u.user_id AND r.status = 'active') AS active_reservations,
+                   (SELECT COUNT(*) FROM remote_jobs j WHERE j.user_id = u.user_id) AS job_count
+            FROM users u
+            WHERE {' AND '.join(clauses)}
+            ORDER BY u.created_at DESC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                **self._user_public_dict(r),
+                "project_count": int(r["project_count"]),
+                "active_reservations": int(r["active_reservations"]),
+                "job_count": int(r["job_count"]),
+            }
+            for r in rows
+        ]
+
+    def admin_get_user_detail(self, user_id: str) -> Dict[str, object]:
+        with self._lock:
+            u = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if u is None:
+                raise ServerStoreError(404, "user_not_found", f"User '{user_id}' not found")
+            res_rows = self._conn.execute(
+                "SELECT reservation_id, board_id, status, created_at, expires_at, released_at FROM reservations WHERE user_id = ? ORDER BY created_at DESC LIMIT 30",
+                (user_id,),
+            ).fetchall()
+            job_rows = self._conn.execute(
+                "SELECT job_id, board_id, filename, status, hardware_test_status, return_code, created_at, finished_at FROM remote_jobs WHERE user_id = ? ORDER BY rowid DESC LIMIT 30",
+                (user_id,),
+            ).fetchall()
+            proj_cnt = self._conn.execute("SELECT COUNT(*) FROM projects WHERE user_id = ?", (user_id,)).fetchone()[0]
+        return {
+            "user": self._user_public_dict(u),
+            "project_count": int(proj_cnt),
+            "reservations": [dict(r) for r in res_rows],
+            "jobs": [dict(r) for r in job_rows],
+        }
+
+    def admin_set_user_status(self, admin_user: Dict[str, object], target_user_id: str, new_status: str) -> Dict[str, object]:
+        if new_status not in ("active", "pending", "suspended"):
+            raise ServerStoreError(400, "invalid_status", "Status must be active, pending, or suspended")
+        now = _iso(_now_dt())
+        with self._lock:
+            target = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (target_user_id,)).fetchone()
+            if target is None:
+                raise ServerStoreError(404, "user_not_found", f"User '{target_user_id}' not found")
+            if new_status != "active" and target["user_id"] == admin_user["user_id"]:
+                raise ServerStoreError(409, "self_lockout_blocked", "Administrators cannot suspend or deactivate their own account.")
+            if new_status != "active" and target["role"] == "admin" and (target["status"] or "active") == "active":
+                active_admins = self._conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active'").fetchone()[0]
+                if active_admins <= 1:
+                    raise ServerStoreError(409, "last_admin_protected", "Cannot suspend the last active administrator.")
+            self._conn.execute(
+                "UPDATE users SET status = ?, updated_at = ? WHERE user_id = ?",
+                (new_status, now, target_user_id),
+            )
+            if new_status != "active":
+                self._conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (target_user_id,))
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (target_user_id,)).fetchone()
+        self.audit(
+            "admin",
+            admin_user["user_id"],
+            f"user_status_{new_status}",
+            "ok",
+            resource_type="user",
+            resource_id=target_user_id,
+            details={"username": target["username"], "previous_status": target["status"], "new_status": new_status},
+        )
+        return self._user_public_dict(updated)
+
+    def admin_set_user_role(self, admin_user: Dict[str, object], target_user_id: str, new_role: str) -> Dict[str, object]:
+        if new_role not in ("user", "admin"):
+            raise ServerStoreError(400, "invalid_role", "Role must be 'user' or 'admin'")
+        now = _iso(_now_dt())
+        with self._lock:
+            target = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (target_user_id,)).fetchone()
+            if target is None:
+                raise ServerStoreError(404, "user_not_found", f"User '{target_user_id}' not found")
+            if target["user_id"] == admin_user["user_id"]:
+                raise ServerStoreError(409, "self_lockout_blocked", "Administrators cannot modify their own role.")
+            if target["role"] == "admin" and new_role != "admin" and (target["status"] or "active") == "active":
+                active_admins = self._conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active'").fetchone()[0]
+                if active_admins <= 1:
+                    raise ServerStoreError(409, "last_admin_protected", "Cannot demote the last active administrator.")
+            self._conn.execute(
+                "UPDATE users SET role = ?, updated_at = ? WHERE user_id = ?",
+                (new_role, now, target_user_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (target_user_id,)).fetchone()
+        self.audit(
+            "admin",
+            admin_user["user_id"],
+            "user_role_change",
+            "ok",
+            resource_type="user",
+            resource_id=target_user_id,
+            details={"username": target["username"], "previous_role": target["role"], "new_role": new_role},
+        )
+        return self._user_public_dict(updated)
+
+    def admin_list_reservations(
+        self,
+        *,
+        status: str = "",
+        board_id: str = "",
+        user_query: str = "",
+        limit: int = 100,
+    ) -> List[Dict[str, object]]:
+        self.expire_reservations()
+        lim = max(1, min(int(limit), 300))
+        clauses = ["1=1"]
+        params: List[object] = []
+        if status in ("active", "released", "expired", "cancelled"):
+            clauses.append("r.status = ?")
+            params.append(status)
+        if board_id:
+            clauses.append("r.board_id = ?")
+            params.append(board_id)
+        uq = (user_query or "").strip().lower()
+        if uq:
+            clauses.append("LOWER(u.username) LIKE ?")
+            params.append(f"%{uq}%")
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT r.reservation_id, r.board_id, r.user_id, u.username, r.status,
+                       r.created_at, r.expires_at, r.released_at,
+                       (SELECT COUNT(*) FROM remote_jobs j WHERE j.reservation_id = r.reservation_id) AS job_count
+                FROM reservations r JOIN users u ON u.user_id = r.user_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY r.created_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def admin_cancel_reservation(self, admin_user: Dict[str, object], reservation_id: str) -> Dict[str, object]:
+        now = _iso(_now_dt())
+        with self._lock:
+            res = self._conn.execute("SELECT * FROM reservations WHERE reservation_id = ?", (reservation_id,)).fetchone()
+            if res is None:
+                raise ServerStoreError(404, "reservation_not_found", f"Reservation '{reservation_id}' not found")
+            if res["status"] != "active":
+                raise ServerStoreError(409, "reservation_not_active", f"Reservation is already '{res['status']}'")
+            in_flight = self._conn.execute(
+                "SELECT job_id FROM remote_jobs WHERE reservation_id = ? AND status IN ('queued','dispatched','validating','programming')",
+                (reservation_id,),
+            ).fetchone()
+            if in_flight is not None:
+                raise ServerStoreError(409, "board_busy", f"Cannot cancel reservation while job '{in_flight['job_id']}' is active")
+            self._conn.execute(
+                "UPDATE reservations SET status = 'cancelled', released_at = ? WHERE reservation_id = ?",
+                (now, reservation_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute(
+                """
+                SELECT r.reservation_id, r.board_id, r.user_id, u.username, r.status, r.created_at, r.expires_at, r.released_at
+                FROM reservations r JOIN users u ON u.user_id = r.user_id
+                WHERE r.reservation_id = ?
+                """,
+                (reservation_id,),
+            ).fetchone()
+        self.audit(
+            "admin",
+            admin_user["user_id"],
+            "admin_reservation_cancel",
+            "ok",
+            resource_type="reservation",
+            resource_id=reservation_id,
+            details={"board_id": res["board_id"], "owner_user_id": res["user_id"]},
+        )
+        return dict(updated)
+
+    def admin_list_jobs(
+        self,
+        *,
+        user_query: str = "",
+        board_id: str = "",
+        status: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        failed_only: bool = False,
+        limit: int = 100,
+    ) -> List[Dict[str, object]]:
+        lim = max(1, min(int(limit), 300))
+        clauses = ["1=1"]
+        params: List[object] = []
+        if failed_only:
+            clauses.append("j.status = 'failed'")
+        elif status in ("queued", "dispatched", "validating", "programming", "programmed", "failed", "cancelled"):
+            clauses.append("j.status = ?")
+            params.append(status)
+        if board_id:
+            clauses.append("j.board_id = ?")
+            params.append(board_id)
+        uq = (user_query or "").strip().lower()
+        if uq:
+            clauses.append("LOWER(u.username) LIKE ?")
+            params.append(f"%{uq}%")
+        if date_from:
+            clauses.append("j.created_at >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("j.created_at <= ?")
+            params.append(date_to + "T23:59:59+00:00" if len(date_to) == 10 else date_to)
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT j.*, u.username
+                FROM remote_jobs j JOIN users u ON u.user_id = j.user_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY j.rowid DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = self._job_dict(r)
+            d["username"] = r["username"]
+            out.append(d)
+        return out
+
+    def admin_list_projects_and_files(self) -> Dict[str, object]:
+        with self._lock:
+            proj_rows = self._conn.execute(
+                """
+                SELECT p.*, u.username,
+                       (SELECT COUNT(*) FROM project_artifacts a WHERE a.project_id = p.project_id AND a.status = 'stored') AS artifact_count
+                FROM projects p JOIN users u ON u.user_id = p.user_id
+                ORDER BY p.updated_at DESC
+                """
+            ).fetchall()
+            art_rows = self._conn.execute(
+                """
+                SELECT j.job_id, j.filename, j.board_id, j.size_bytes, j.sha256,
+                       j.status, j.created_at, j.bitstream_purged_at, u.username
+                FROM remote_jobs j JOIN users u ON u.user_id = j.user_id
+                ORDER BY j.rowid DESC LIMIT 200
+                """
+            ).fetchall()
+            lib_rows = self._conn.execute(
+                """
+                SELECT a.artifact_id, a.project_id, a.filename, a.file_type,
+                       a.size_bytes, a.sha256, a.target_part, a.status,
+                       a.created_at, p.name AS project_name, u.username
+                FROM project_artifacts a
+                JOIN projects p ON p.project_id = a.project_id
+                JOIN users u ON u.user_id = a.user_id
+                ORDER BY a.rowid DESC LIMIT 200
+                """
+            ).fetchall()
+        return {
+            "projects": [dict(r) for r in proj_rows],
+            "artifacts": [dict(r) for r in art_rows],
+            "project_artifacts": [dict(r) for r in lib_rows],
+            "storage": self.bitstream_storage_stats(),
+        }
+
+    def _job_duration_ms(self, row: sqlite3.Row) -> Optional[float]:
+        raw = row["result_json"]
+        if raw:
+            try:
+                ms = json.loads(raw).get("duration_ms")
+                if isinstance(ms, (int, float)) and ms >= 0:
+                    return float(ms)
+            except (json.JSONDecodeError, AttributeError):
+                pass
+        if row["created_at"] and row["finished_at"]:
+            try:
+                t0 = datetime.fromisoformat(row["created_at"])
+                t1 = datetime.fromisoformat(row["finished_at"])
+                diff = (t1 - t0).total_seconds() * 1000.0
+                if diff >= 0:
+                    return diff
+            except ValueError:
+                pass
+        return None
+
+    def admin_analytics(self, *, connected_ids: Optional[set] = None) -> Dict[str, object]:
+        self.expire_stale_gateways()
+        self.expire_reservations()
+        now_dt = _now_dt()
+        days_14 = [(now_dt - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(13, -1, -1)]
+        reg_by_day: Dict[str, int] = {d: 0 for d in days_14}
+        jobs_ok_by_day: Dict[str, int] = {d: 0 for d in days_14}
+        jobs_fail_by_day: Dict[str, int] = {d: 0 for d in days_14}
+        cut_1d = (now_dt - timedelta(days=1)).isoformat()
+        cut_7d = (now_dt - timedelta(days=7)).isoformat()
+        cut_30d = (now_dt - timedelta(days=30)).isoformat()
+
+        with self._lock:
+            u_rows = self._conn.execute("SELECT status, created_at FROM users").fetchall()
+            r_rows = self._conn.execute("SELECT board_id, status, created_at, expires_at, released_at FROM reservations").fetchall()
+            j_rows = self._conn.execute("SELECT job_id, board_id, filename, status, created_at, finished_at, result_json, error_message, user_id FROM remote_jobs ORDER BY rowid DESC").fetchall()
+            audit_rows = self._conn.execute("SELECT id, timestamp, actor_type, actor_id, action, resource_type, resource_id, outcome FROM audit_log ORDER BY id DESC LIMIT 12").fetchall()
+
+        boards = self.list_boards()
+        gateways = self.list_gateways(connected_ids=connected_ids)
+        storage = self.bitstream_storage_stats()
+
+        user_counts = {"total": len(u_rows), "active": 0, "pending": 0, "suspended": 0}
+        for ur in u_rows:
+            st = (ur["status"] or "active")
+            if st in user_counts:
+                user_counts[st] += 1
+            day = str(ur["created_at"] or "")[:10]
+            if day in reg_by_day:
+                reg_by_day[day] += 1
+
+        board_counts = {"total": len(boards), "available": 0, "reserved": 0, "programming": 0, "maintenance": 0, "offline": 0}
+        for b in boards:
+            av = b["availability"]
+            if av == "available":
+                board_counts["available"] += 1
+            elif av == "reserved":
+                board_counts["reserved"] += 1
+            elif av == "busy":
+                board_counts["programming"] += 1
+            elif av == "maintenance":
+                board_counts["maintenance"] += 1
+            else:
+                board_counts["offline"] += 1
+
+        res_durations: List[float] = []
+        res_counts = {"total": len(r_rows), "active": 0, "released": 0, "expired": 0, "cancelled": 0}
+        for rr in r_rows:
+            st = rr["status"]
+            if st in res_counts:
+                res_counts[st] += 1
+            end_s = rr["released_at"] or (rr["expires_at"] if st == "expired" else None)
+            if rr["created_at"] and end_s:
+                try:
+                    dur_s = (datetime.fromisoformat(end_s) - datetime.fromisoformat(rr["created_at"])).total_seconds()
+                    if dur_s >= 0:
+                        res_durations.append(dur_s)
+                except ValueError:
+                    pass
+
+        job_counts = {"total": len(j_rows), "succeeded": 0, "failed": 0, "cancelled": 0, "active": 0, "daily": 0, "weekly": 0, "monthly": 0}
+        job_durs_ms: List[float] = []
+        jobs_per_board: Dict[str, int] = {}
+        failed_recent: List[Dict[str, object]] = []
+        for jr in j_rows:
+            st = jr["status"]
+            if st == "programmed":
+                job_counts["succeeded"] += 1
+            elif st == "failed":
+                job_counts["failed"] += 1
+                if len(failed_recent) < 8:
+                    failed_recent.append({"job_id": jr["job_id"], "board_id": jr["board_id"], "filename": jr["filename"], "error_message": jr["error_message"], "created_at": jr["created_at"]})
+            elif st == "cancelled":
+                job_counts["cancelled"] += 1
+            else:
+                job_counts["active"] += 1
+            c_at = str(jr["created_at"] or "")
+            if c_at >= cut_1d:
+                job_counts["daily"] += 1
+            if c_at >= cut_7d:
+                job_counts["weekly"] += 1
+            if c_at >= cut_30d:
+                job_counts["monthly"] += 1
+            day = c_at[:10]
+            if day in jobs_ok_by_day:
+                if st == "programmed":
+                    jobs_ok_by_day[day] += 1
+                elif st == "failed":
+                    jobs_fail_by_day[day] += 1
+            dur = self._job_duration_ms(jr)
+            if dur is not None:
+                job_durs_ms.append(dur)
+            jobs_per_board[jr["board_id"]] = jobs_per_board.get(jr["board_id"], 0) + 1
+
+        avg_prog_ms = round(sum(job_durs_ms) / len(job_durs_ms), 1) if job_durs_ms else None
+        avg_res_s = round(sum(res_durations) / len(res_durations), 1) if res_durations else None
+        board_util = sorted(
+            [{"board_id": bid, "job_count": cnt} for bid, cnt in jobs_per_board.items()],
+            key=lambda x: (-x["job_count"], x["board_id"]),
+        )
+        return {
+            "users": user_counts,
+            "boards": board_counts,
+            "reservations": res_counts,
+            "jobs": job_counts,
+            "avg_programming_duration_ms": avg_prog_ms,
+            "avg_reservation_duration_seconds": avg_res_s,
+            "storage": storage,
+            "trends": {
+                "days": days_14,
+                "registrations": [reg_by_day[d] for d in days_14],
+                "jobs_succeeded": [jobs_ok_by_day[d] for d in days_14],
+                "jobs_failed": [jobs_fail_by_day[d] for d in days_14],
+            },
+            "board_utilization": board_util,
+            "recent_failed_jobs": failed_recent,
+            "recent_activity": [dict(a) for a in audit_rows],
+            "gateways": gateways,
+        }
+
+    def admin_export_csv(self, kind: str) -> str:
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        if kind == "users":
+            writer.writerow(["user_id", "username", "full_name", "email", "role", "status", "created_at", "project_count", "job_count"])
+            for u in self.admin_list_users():
+                writer.writerow([_csv_safe(u[k]) for k in ("user_id", "username", "full_name", "email", "role", "status", "created_at", "project_count", "job_count")])
+        elif kind == "jobs":
+            writer.writerow(["job_id", "username", "board_id", "filename", "size_bytes", "sha256", "status", "hardware_test_status", "return_code", "created_at", "finished_at"])
+            for j in self.admin_list_jobs(limit=300):
+                writer.writerow([_csv_safe(j[k]) for k in ("job_id", "username", "board_id", "filename", "size_bytes", "sha256", "status", "hardware_test_status", "return_code", "created_at", "finished_at")])
+        elif kind == "reservations":
+            writer.writerow(["reservation_id", "username", "board_id", "status", "created_at", "expires_at", "released_at", "job_count"])
+            for r in self.admin_list_reservations(limit=300):
+                writer.writerow([_csv_safe(r[k]) for k in ("reservation_id", "username", "board_id", "status", "created_at", "expires_at", "released_at", "job_count")])
+        elif kind == "audit":
+            writer.writerow(["id", "timestamp", "actor_type", "actor_id", "action", "resource_type", "resource_id", "outcome"])
+            for a in self.list_audit_logs(limit=500):
+                writer.writerow([_csv_safe(a[k]) for k in ("id", "timestamp", "actor_type", "actor_id", "action", "resource_type", "resource_id", "outcome")])
+        else:
+            raise ServerStoreError(400, "invalid_report_kind", "Report kind must be users, jobs, reservations, or audit")
+        return buf.getvalue()
+
