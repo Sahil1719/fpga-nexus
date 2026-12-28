@@ -1,18 +1,18 @@
 # FPGA Nexus
 
-FPGA Nexus is a multi-board remote FPGA laboratory management and programming platform. Users build bitstreams locally on their own computer, upload them through a web portal, reserve an available physical board, and program it through a Linux gateway agent — over FTDI USB-JTAG (`.bit`) or USB-CDC / MicroPython SPI (`.bin`).
+FPGA Nexus is a remote FPGA lab platform for managing and programming multiple FPGA boards from a browser. You build your bitstream on your own machine, upload it through the web portal, reserve a connected board, and flash it through an Ubuntu gateway agent over FTDI USB-JTAG (`.bit`) or USB-CDC with MicroPython SPI (`.bin`).
 
-The project eliminates the need to run FPGA synthesis on the lab gateway machine or maintain Linux, microSD cards, and SSH servers on target FPGA boards.
+We built it so we do not have to install synthesis tools on the lab PC or keep Linux, microSD cards, and SSH running on every target board.
 
-## Purpose and Problem Statement
+## Why we built this
 
-Academic and research labs often share a small pool of heterogeneous FPGA boards connected to a lab PC. Sharing them manually creates three recurring problems:
+When a lab shares a few FPGA boards on one PC, the same three headaches keep coming up:
 
-- Users overwrite each other's designs or contend for the same USB programmer.
-- Boards without a full Linux environment (or labs preferring bare-metal JTAG / microcontroller-assisted flashing) cannot rely on per-board SSH access.
-- Running vendor synthesis tools on a shared gateway PC mixes untrusted user builds with hardware control and risks toolchain conflicts.
+- People overwrite each other's designs or fight over the same USB cable.
+- Bare-metal boards without Linux cannot use SSH, so a per-board SSH setup falls apart as soon as you add boards like the Lattice ECP5-5G Versa or Vicharak Shrike-lite.
+- Putting vendor synthesis tools on the gateway PC mixes heavy user builds with the process controlling physical hardware.
 
-FPGA Nexus separates these responsibilities: synthesis stays on the user's host machine (or in isolated `~/opt/` toolchains), user and reservation management live in a central HTTPS server, and a lightweight outbound-only gateway agent handles board detection, queuing, validation, and programming on the lab machine.
+The fix is simple: synthesis stays on the user's PC (or in separate folders under `~/opt/`), logins and reservations live in a central HTTPS server, and an outbound-only gateway agent on the lab PC handles USB detection, per-board queues, validation, and flashing.
 
 ## Architecture Overview
 
@@ -41,9 +41,9 @@ flowchart LR
     end
 
     subgraph Boards["Physical FPGA Fleet"]
-        PYNQ["PYNQ-Z2 x2 (XC7Z020)\n0403:6010 Xilinx/TUL · USB-JTAG"]
-        ECP5["Lattice ECP5-5G Versa x4\n0403:6010 FTDI · ispClock J50"]
-        SHRIKE["Vicharak Shrike-lite v1.0\nRP2040 + SLG47910V · USB-CDC -> SPI0"]
+        PYNQ["PYNQ-Z2 x2 (XC7Z020)\n0403:6010 Xilinx/TUL, USB-JTAG"]
+        ECP5["Lattice ECP5-5G Versa x4\n0403:6010 FTDI, ispClock J50"]
+        SHRIKE["Vicharak Shrike-lite v1.0\nRP2040 + SLG47910V, USB-CDC to SPI0"]
     end
 
     TC --> BR
@@ -69,126 +69,126 @@ flowchart LR
     DT -->|"lsusb / udevadm / JTAG / REPL"| Boards
 ```
 
-Key architectural boundaries:
+How the pieces split up:
 
-- **Host machine:** Performs RTL synthesis, place-and-route, and `.bit` / `.bin` generation.
-- **Website and central server:** Serves the User and Admin portals (`web/`), enforces authentication and role-based access control, tracks live board availability, manages reservations, validates and stores `.bit`/`.bin` project bitstreams using board-specific rules, and dispatches jobs.
-- **Gateway machine:** Opens no inbound network ports. Connects outbound to the central server over `wss://` and fetches staged bitstreams over `https://`. Serializes programming per board and invokes board-specific adapters (`openFPGALoader` or `mpremote`) without a shell (`shell=False`).
-- **FPGA development boards:** Connect physically to the gateway PC over USB-JTAG (PYNQ-Z2, Lattice ECP5-5G Versa) or USB-CDC (Shrike-lite). No microSD card, PYNQ Linux image, dedicated board Ethernet, or SSH-to-board session is used.
+- **Host machine:** runs RTL synthesis, place and route, and `.bit` or `.bin` generation.
+- **Website and central server:** serves the User and Admin portals (`web/`), checks logins and RBAC permissions, tracks live board availability, handles reservations, validates uploaded files with board-specific checks, and sends jobs to the right gateway.
+- **Gateway machine:** opens zero inbound ports. It dials out to the server over `wss://`, downloads staged bitstreams over `https://`, runs one job at a time per board, and calls `openFPGALoader` or `mpremote` with `shell=False`.
+- **FPGA boards:** plug into the gateway over USB-JTAG (PYNQ-Z2, Lattice ECP5-5G Versa) or USB-CDC (Shrike-lite). No microSD card, PYNQ Linux image, board Ethernet, or SSH to the board is needed.
 
-Explore the updated visual docs directly in your browser:
+Extra diagrams and guides in `docs/` (open the HTML files in a browser):
 
-- [docs/architecture-block-diagram-multiboard.html](docs/architecture-block-diagram-multiboard.html) — Interactive 8-layer multi-board block diagram (37 blocks, 52 connections, 5 tabs)
-- [docs/bitstream-journey-animation.html](docs/bitstream-journey-animation.html) — Animated top-to-bottom bitstream travel walkthrough for all 3 board families
-- [docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md](docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md) / [PDF](docs/FPGA_Nexus_MultiBoard_Simple_Guide.pdf) — Plain-English guide, viva Q&A, and glossary
-- [docs/ARCHITECTURE_BLOCK_DIAGRAM.md](docs/ARCHITECTURE_BLOCK_DIAGRAM.md) / [architecture-block-diagram.html](docs/architecture-block-diagram.html) — Earlier PYNQ-only architecture snapshot (preserved)
+- [docs/architecture-block-diagram-multiboard.html](docs/architecture-block-diagram-multiboard.html): interactive 8-layer diagram (37 blocks, 52 links, 5 tabs)
+- [docs/bitstream-journey-animation.html](docs/bitstream-journey-animation.html): top-to-bottom animation of a bitstream traveling through all 3 board families
+- [docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md](docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md) / [PDF](docs/FPGA_Nexus_MultiBoard_Simple_Guide.pdf): plain-English walkthrough, viva Q&A, and glossary
+- [docs/ARCHITECTURE_BLOCK_DIAGRAM.md](docs/ARCHITECTURE_BLOCK_DIAGRAM.md) / [architecture-block-diagram.html](docs/architecture-block-diagram.html): earlier PYNQ-only diagram kept for reference
 
-## End-to-End Workflow
+## How a programming job runs
 
-1. **Build locally:** Generate a compatible `.bit` (Xilinx 7-series or Lattice ECP5) or `.bin` (Renesas ForgeFPGA `SLG47910V`) file on your own computer.
-2. **Sign in and inspect availability:** Authenticate in the web portal. A board appears as available only when its gateway is online, the physical USB interface and expected FPGA/REPL probe pass, and the board is neither reserved, busy, nor in maintenance.
-3. **Reserve a board:** Acquire an exclusive time-limited reservation for an available board.
-4. **Store bitstreams in a project:** Upload one or more `.bit` or `.bin` files into **My Projects**. The file picker adapts to the target board, and the server validates actual binary structure (not file extension alone) via `BITSTREAM_VALIDATORS`. Files receive unique `artifact_id`s inside `project_artifacts/` (capped at 100 files and 512 MiB per project).
-5. **Submit a programming job:** In **Upload & Program**, pick the reserved board, project, and stored bitstream, and hit **Program**. The live **Programming Log Output** and **Hardware Verification** panel appears immediately in the same tab and polls every 2 s while the server stages a copy in `data/server/bitstreams/` and dispatches over WebSocket.
-6. **Gateway validation and programming:** The gateway validates the download path, fetches the `.bit`/`.bin`, enqueues it in a per-board FIFO queue backed by `gateway.db`, acquires an in-process lock and cross-process `flock`, re-verifies SHA-256 and board identity, and runs the board's programming adapter with `shell=False` and timeout process-group kill (`120 s` JTAG / `60 s` Shrike).
-7. **Verify hardware and release:** Inspect live logs in **Upload & Program** (or **My Jobs**), confirm physical hardware behavior (LED blink, 14-seg countdown/chase, etc.), and release the reservation.
+1. Build a compatible `.bit` (Xilinx 7-series or Lattice ECP5) or `.bin` (Renesas ForgeFPGA `SLG47910V`) file on your own computer.
+2. Sign in to the web portal. A board shows up as available only when its gateway is online, the USB device and expected FPGA/REPL probe pass, and nobody has it reserved, busy, or in maintenance.
+3. Reserve the board.
+4. Upload one or more `.bit` or `.bin` files in **My Projects**. The picker filters extensions based on the target board, and the server inspects the actual binary contents via `BITSTREAM_VALIDATORS` instead of trusting the filename. Each file gets a unique `artifact_id` under `project_artifacts/` (capped at 100 files and 512 MiB per project).
+5. In **Upload & Program**, pick your reserved board, project, and saved bitstream, then click **Program**. The live **Programming Log Output** and **Hardware Verification** panel opens right there and polls every 2 s while the server copies the file to `data/server/bitstreams/` and dispatches the job over WebSocket.
+6. The gateway checks the download URL, pulls the file, adds it to a per-board FIFO queue in `gateway.db`, grabs both an in-process lock and a cross-process `flock`, re-checks SHA-256 and board identity, and runs the adapter for that board with `shell=False` and a timeout kill (`120 s` for JTAG, `60 s` for Shrike).
+7. Read the logs in **Upload & Program** (or **My Jobs**), check the LEDs or display on the real board, mark Pass/Fail, and release the reservation.
 
 ## Supported Hardware
 
-Board profiles live in the allowlist in [common/boards.py](common/boards.py):
+Enabled board profiles live in [common/boards.py](common/boards.py):
 
-| Board ID | Model | Device / Family | Interface & USB ID | Validator & File | Programmer Mode | Status |
+| Board ID | Model | Device / Family | Interface and USB ID | Validator and File | Programmer Mode | Status |
 |---|---|---|---|---|---|---|
-| `pynq_z2` | Digilent / TUL PYNQ-Z2 | `xc7z020clg400-1` (Zynq-7000) | FTDI USB-JTAG (`0403:6010`, `Xilinx / TUL`, shared serial `1234-tul`) | `xilinx_7series_bit` (`.bit`) | `openFPGALoader -b pynq_z2` (volatile SRAM, `120 s`) | **Verified (x2 boards)** — JP4=JTAG; LED0 ~1 Hz blink confirmed |
-| `lattice_ecp5_versa_01` | Lattice ECP5-5G Versa | `LFE5UM5G-45F` (ECP5) | FTDI USB-JTAG (`0403:6010`, `FTDI / Lattice_ECP5_5G_VERSA_Board`, unique serials `FT1V73S6`–`FT1V7448`) | `lattice_ecp5_bit` (`.bit`) | `openFPGALoader -c ft2232 --file-type bit --misc-device 0x00191043,8,ispclock --index-chain 0` (volatile SRAM, `120 s`) | **Verified (x4 boards)** — factory `J50` supported; blink & countdown/chase confirmed |
-| `vicharak_shrike_lite_01` | Vicharak Shrike-lite v1.0 | `RP2040` + `SLG47910V` (ForgeFPGA) | USB-CDC (`/dev/ttyACM*`, expected `2e8a:0005`, no JTAG) | `forgefpga_slg47910_bin` (exact `46,408 B` `.bin`) | `mpremote` -> `:nexus_active.bin` -> `shrike.flash()` over SPI0 (SRAM, `60 s`) | **Code ready / M17-F pending** — `6/6` mocked tests pass; awaiting physical USB enumeration |
-| `intel_de10_standard` | Terasic DE10-Standard | `5CSXFC6D6F31C6` (Cyclone V) | USB-Blaster II (`09fb:6810`) | `intel_sof_unimplemented` (`.sof`/`.rbf`) | `quartus_pgm` (planned) | **Disabled placeholder** (`enabled=False`) |
+| `pynq_z2` | Digilent / TUL PYNQ-Z2 | `xc7z020clg400-1` (Zynq-7000) | FTDI USB-JTAG (`0403:6010`, `Xilinx / TUL`, shared serial `1234-tul`) | `xilinx_7series_bit` (`.bit`) | `openFPGALoader -b pynq_z2` (SRAM, `120 s`) | Verified (2 boards, JP4=JTAG, LED0 ~1 Hz blink) |
+| `lattice_ecp5_versa_01` | Lattice ECP5-5G Versa | `LFE5UM5G-45F` (ECP5) | FTDI USB-JTAG (`0403:6010`, `FTDI / Lattice_ECP5_5G_VERSA_Board`, serials `FT1V73S6` to `FT1V7448`) | `lattice_ecp5_bit` (`.bit`) | `openFPGALoader -c ft2232 --file-type bit --misc-device 0x00191043,8,ispclock --index-chain 0` (SRAM, `120 s`) | Verified (4 boards, factory `J50`, blink and countdown/chase) |
+| `vicharak_shrike_lite_01` | Vicharak Shrike-lite v1.0 | `RP2040` + `SLG47910V` (ForgeFPGA) | USB-CDC (`/dev/ttyACM*`, expected `2e8a:0005`, no JTAG) | `forgefpga_slg47910_bin` (exact `46,408 B` `.bin`) | `mpremote` to `:nexus_active.bin` then `shrike.flash()` over SPI0 (SRAM, `60 s`) | Code ready, M17-F pending (6/6 mocked tests pass; waiting on physical USB) |
+| `intel_de10_standard` | Terasic DE10-Standard | `5CSXFC6D6F31C6` (Cyclone V) | USB-Blaster II (`09fb:6810`) | `intel_sof_unimplemented` (`.sof`/`.rbf`) | `quartus_pgm` (planned) | Disabled placeholder (`enabled=False`) |
 
-### Multi-Board Identity & Shared `0403:6010` Disambiguation
+### Keeping boards from getting mixed up (`0403:6010`)
 
-- **PYNQ-Z2 vs. Lattice ECP5-5G Versa:** Both share FTDI VID:PID `0403:6010`. `gateway/hardware/detector.py` separates them using `usb_vendor_match` / `usb_model_match` regexes (`Xilinx`/`TUL` vs. `FTDI`/`Lattice_ECP5_5G_VERSA_Board`).
-- **Identical PYNQ-Z2 boards:** Share factory serial `1234-tul`. `gateway/hardware/inventory.py` maps board instance IDs to stable sysfs `usb_path` values via optional `boards.json` (see [deploy/boards.json.example](deploy/boards.json.example)). Unpinned ambiguous devices fail closed.
-- **Factory-default Lattice `J50` jumpers:** Put an `ispClock 5406D` (`0x00191043`, `irlength 8`) alongside the `LFE5UM5G-45` (`0x81112043`, index 0) in the JTAG chain. The declarative `jtag_misc_devices` and `jtag_index_chain` fields handle all 4 boards without changing hardware jumpers.
+- **PYNQ-Z2 vs Lattice ECP5-5G Versa:** both use FTDI VID:PID `0403:6010`. `gateway/hardware/detector.py` checks `usb_vendor_match` and `usb_model_match` (`Xilinx`/`TUL` vs `FTDI`/`Lattice_ECP5_5G_VERSA_Board`) so they never cross-match.
+- **Multiple PYNQ-Z2 boards:** they share the same factory serial (`1234-tul`). `gateway/hardware/inventory.py` reads an optional `boards.json` mapping board IDs to sysfs `usb_path` values (see [deploy/boards.json.example](deploy/boards.json.example)). If a device is ambiguous, it fails closed instead of guessing.
+- **Factory `J50` jumpers on Lattice:** by default, `J50` puts an `ispClock 5406D` (`0x00191043`, `irlength 8`) in the JTAG chain next to the `LFE5UM5G-45` (`0x81112043`, index 0). `jtag_misc_devices` and `jtag_index_chain` in `common/boards.py` handle all 4 boards as-is without moving jumpers.
 
-## Technology Stack
+## Tech Stack
 
-- **Backend and gateway:** Python standard library (`http.server`, `ssl`, `sqlite3`, `subprocess`, `fcntl`, `hashlib`, `hmac`). Only [common/security.py](common/security.py) imports `cryptography` (optional distro package for `--dev-self-signed` certificate generation and expiry inspection).
-- **Storage:** SQLite in WAL mode (`central.db`, `gateway.db`) plus `0700` artifact directories (`project_artifacts/`, `bitstreams/`).
-- **Web frontend:** Vanilla HTML5, CSS3, and ES2022 JavaScript (`web/`), served same-origin with no Node.js/npm build step and no external CDNs (assets versioned `?v=20261226.4`).
-- **Hardware tooling & isolated toolchains:**
-  - System `/usr/bin/openFPGALoader` (`0.13.1-1`), `lsusb`, and `udevadm` on Ubuntu 24.04.5 LTS.
-  - Isolated `~/opt/openxc7/` (Xilinx builds — untouched).
-  - Isolated `~/opt/ecp5/` (OSS CAD Suite `2026-12-26`: Yosys `0.72+120`, `nextpnr-ecp5`, Project Trellis `ecppack` `1.4` — **keep `~/opt/ecp5/bin` off `PATH`**, because its bundled `lsusb` wrapper shadows `/usr/bin/lsusb` and breaks gateway detection).
-  - Isolated `~/opt/shrike/venv/` (`mpremote 1.29.0`) and staged official MicroPython UF2 under `~/opt/shrike/firmware/`.
-- **Reference HDL projects & bitstreams:** `projects/pynq_blink/`, `projects/pynq_smoke/`, `projects/ecp5_versa_blink/`, `projects/ecp5_versa_countdown/` (also copied to [docs/versa_countdown.bit](docs/versa_countdown.bit)), and `projects/shrike_lite_blink/`.
-- **Tests:** Python standard `unittest` (`tests/` — 24 modules, 146 tests).
+- **Backend and gateway:** Python standard library (`http.server`, `ssl`, `sqlite3`, `subprocess`, `fcntl`, `hashlib`, `hmac`). Only [common/security.py](common/security.py) uses `cryptography` (distro package for `--dev-self-signed` and cert expiry checks).
+- **Storage:** SQLite in WAL mode (`central.db`, `gateway.db`) and `0700` folders (`project_artifacts/`, `bitstreams/`).
+- **Frontend:** plain HTML, CSS, and JS (`web/`), served same-origin with no Node/npm build step and no external CDNs (assets versioned with `?v=20261226.4`).
+- **System tools and isolated toolchains (Ubuntu 24.04.5 LTS):**
+  - System `/usr/bin/openFPGALoader` (`0.13.1-1`), `lsusb`, and `udevadm`.
+  - `~/opt/openxc7/` for Xilinx builds (kept untouched).
+  - `~/opt/ecp5/` for OSS CAD Suite `2026-12-26` (Yosys `0.72+120`, `nextpnr-ecp5`, Project Trellis `ecppack` `1.4`). Do not add `~/opt/ecp5/bin` to `PATH`, because it ships an `lsusb` wrapper whose output breaks gateway USB parsing.
+  - `~/opt/shrike/venv/` with `mpremote 1.29.0` and the official MicroPython UF2 under `~/opt/shrike/firmware/`.
+- **Sample HDL and bitstreams:** `projects/pynq_blink/`, `projects/pynq_smoke/`, `projects/ecp5_versa_blink/`, `projects/ecp5_versa_countdown/` (also saved at [docs/versa_countdown.bit](docs/versa_countdown.bit)), and `projects/shrike_lite_blink/`.
+- **Tests:** Python `unittest` (`tests/`, 24 modules, 146 tests).
 
-## Repository Structure
+## Repository Layout
 
 ```text
 .
-├── common/                        # Shared security, multi-format validators, board allowlist, WS client
-├── deploy/                        # Uninstalled systemd templates, gateway.env.example, boards.json.example
-├── docs/                          # Reports, simple guide, PDFs, interactive HTML diagrams & animation
-│   ├── README.md                  # Documentation index (active vs historical/deprecated)
-│   ├── architecture-audio/        # Offline MP3 narration clips for earlier PYNQ-only diagram
-│   ├── milestone-reports/         # Historical milestone PDFs (M3-M15) and legacy master report
-│   ├── tools/                     # PyCairo/PangoCairo PDF generator scripts
-│   ├── ui-screenshots/            # Captured browser verification screenshots
-│   └── versa_countdown.bit        # Verified Lattice ECP5-5G Versa 10->0 countdown + chase bitstream
-├── FPGA_NEXUS_NEW_ARCHITECTURE/   # Architecture transition PDFs, Markdown sources, and Mermaid diagrams
+├── common/                        # Security helpers, bitstream validators, board registry, WS client
+├── deploy/                        # Uninstalled systemd units, gateway.env.example, boards.json.example
+├── docs/                          # Reports, simple guide, PDFs, HTML diagram, animation
+│   ├── README.md                  # Index of active vs older docs
+│   ├── architecture-audio/        # Offline MP3 clips for the earlier PYNQ-only diagram
+│   ├── milestone-reports/         # Older milestone PDFs (M3 to M15) and legacy master report
+│   ├── tools/                     # PyCairo/PangoCairo PDF generators
+│   ├── ui-screenshots/            # Browser screenshots
+│   └── versa_countdown.bit        # Verified Lattice ECP5-5G Versa 10-to-0 countdown + LED chase .bit
+├── FPGA_NEXUS_NEW_ARCHITECTURE/   # Earlier USB-JTAG transition PDFs, Markdown, and Mermaid files
 ├── gateway/                       # Gateway CLI, multi-bus detector, FIFO queue, 3 adapters, WSS client
-├── host/                          # Optional Python API and CLI client for uploading local bitstreams
-├── projects/                      # Reference PYNQ-Z2, Lattice ECP5-5G Versa & Shrike-lite artifacts
-├── scripts/                       # Desktop & CLI launcher (`fpga-nexus`) starting server + gateway
-├── server/                        # Central server CLI, TLS reload, HTTPS REST + WSS hub, SQLite WAL store
+├── host/                          # Optional Python API and CLI client
+├── projects/                      # PYNQ-Z2, Lattice ECP5-5G Versa, and Shrike-lite projects/bitstreams
+├── scripts/                       # Desktop and CLI launcher (fpga-nexus)
+├── server/                        # Server CLI, TLS reload, HTTPS REST + WSS hub, SQLite WAL store
 ├── tests/                         # 24 unittest modules (146 tests)
-└── web/                           # Separated User & Admin portals (Arctic White, instant upload logs)
+└── web/                           # User and Admin portals (Arctic White theme, live upload logs)
 ```
 
-Runtime directories (`data/`, `build/`, `toolchain/`) and secrets (`*.key`, `*.crt`, `*.pem`, `*.token`, `*.env`) are excluded via `.gitignore`.
+Runtime data (`data/`, `build/`, `toolchain/`) and secrets (`*.key`, `*.crt`, `*.pem`, `*.token`, `*.env`) are ignored in `.gitignore`.
 
-## Implementation Status
+## Current Status
 
 | Area | Status | Notes |
 |---|---|---|
-| Multi-board profile, validator & adapter architecture | Implemented and tested | `common/boards.py`, `BITSTREAM_VALIDATORS` (`.bit`/`.bin`), 3 programmer adapters |
-| Local validation, FIFO queue & locking | Implemented and tested | `shell=False`, dual lock (`threading.Lock` + `flock`), timeout process-group kill |
-| Outbound WSS/HTTPS gateway-server communication | Implemented and tested | Bearer auth, bounded queues, strict download path regex, `.bit`/`.bin` cleanup |
-| User auth, RBAC, reservations & project library | Implemented and tested | `scrypt`, SHA-256 session tokens, permanent `project_artifacts/` (`.bit`/`.bin`), audit log |
-| Separated User & Admin portals + instant live logs | Implemented and tested | 6 user views (live log + HW verify inside Upload & Program) and 9 admin views |
-| One-click launcher (`scripts/fpga-nexus`) | Implemented and verified | `start\|stop\|restart\|status\|open\|logs\|run\|gui\|help`, Desktop icon support |
-| PYNQ-Z2 (x2) + Lattice ECP5-5G Versa (x4) hardware | **Verified on hardware** | All 6 (`0403:6010`) detected simultaneously; blink & countdown/chase confirmed |
-| Vicharak Shrike-lite v1.0 (M17) | Code ready / USB pending | `mpremote` venv, UF2 & `.bin` validator ready (`6/6` mocked tests); M17-F pending |
-| Code-level security audit and hardening | Completed | Full suite `145/146` passing (see Testing note below) |
-| LAN HTTPS testing | Dev / prototype only | Tested with a local self-signed dev certificate |
-| Multi-machine production deployment (`systemd` + CA TLS) | Planned | Templates exist in `deploy/`; not installed; institutional CA/FQDN pending |
-| PYNQ Linux, microSD boot, board Ethernet, direct SSH | Deprecated | Retired from active architecture (ADR-016) |
+| Multi-board profiles, validators, and adapters | Working | `common/boards.py`, `BITSTREAM_VALIDATORS` (`.bit`/`.bin`), 3 programmer adapters |
+| Validation, FIFO queue, and locking | Working | `shell=False`, `threading.Lock` + `flock`, timeout process-group kill |
+| Outbound WSS/HTTPS gateway link | Working | Bearer auth, bounded queues, strict download URL regex, `.bit`/`.bin` cleanup |
+| Auth, RBAC, reservations, and project library | Working | `scrypt`, SHA-256 session tokens, permanent `project_artifacts/`, audit log |
+| User and Admin portals with live upload logs | Working | 6 user views (live log + HW verify inside Upload & Program), 9 admin views |
+| One-click launcher (`scripts/fpga-nexus`) | Working | `start`, `stop`, `restart`, `status`, `open`, `logs`, `run`, `gui`, `help` |
+| PYNQ-Z2 (x2) and Lattice ECP5-5G Versa (x4) | Verified on hardware | All 6 (`0403:6010`) detected together; blink and countdown/chase confirmed |
+| Vicharak Shrike-lite v1.0 (M17) | Code ready, USB pending | `mpremote` venv, UF2, and `.bin` validator done (6/6 mocked tests); M17-F pending |
+| Security audit fixes | Done | Full suite 145/146 passing (details under Testing) |
+| LAN HTTPS | Dev only | Tested with a local self-signed dev cert |
+| Production deploy (`systemd` + CA TLS) | Pending | Templates sit in `deploy/`, not installed yet; IT CA cert pending |
+| PYNQ Linux, microSD boot, board Ethernet, SSH | Retired | Dropped from the active architecture (ADR-016) |
 
-See [docs/M16_LATTICE_ECP5_VERSA_REPORT.md](docs/M16_LATTICE_ECP5_VERSA_REPORT.md) and [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for details.
+See [docs/M16_LATTICE_ECP5_VERSA_REPORT.md](docs/M16_LATTICE_ECP5_VERSA_REPORT.md) and [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for the milestone history.
 
-## Setup and Installation
+## Setup
 
-Tested environment: **Ubuntu 24.04.5 LTS** with `/usr/bin/python3`.
+Tested on **Ubuntu 24.04.5 LTS** using `/usr/bin/python3`.
 
-1. Install system tools on the gateway machine:
+1. Install required system packages on the gateway PC:
 
    ```bash
    sudo apt update
    sudo apt install -y python3 python3-cryptography openfpgaloader usbutils
    ```
 
-   Keep using `/usr/bin/python3` for FPGA Nexus (do not use an HDL venv Python), and do not add `~/opt/ecp5/bin` to your default `PATH` (its `lsusb` wrapper shadows `/usr/bin/lsusb`).
+   Always run FPGA Nexus with `/usr/bin/python3`, not an HDL toolchain venv, and keep `~/opt/ecp5/bin` off your default `PATH` so it does not shadow `/usr/bin/lsusb`.
 
-2. Allow non-root USB access on the gateway machine:
+2. Add your user to `plugdev` and `dialout`, then log out and back in:
 
    ```bash
    sudo usermod -aG plugdev dialout "$USER"
    ```
 
-   Re-login after updating groups (`plugdev` grants USB-JTAG access via `99-openfpgaloader.rules`; `dialout` grants `/dev/ttyACM*` access for USB-CDC boards like Shrike-lite).
+   `plugdev` covers USB-JTAG boards (`99-openfpgaloader.rules`); `dialout` covers `/dev/ttyACM*` USB-CDC boards like the Shrike-lite.
 
-3. Verify detection with your boards connected:
+3. Check that your boards show up:
 
    ```bash
    /usr/bin/python3 -m gateway.agent list-usb
@@ -197,9 +197,9 @@ Tested environment: **Ubuntu 24.04.5 LTS** with `/usr/bin/python3`.
 
 ## Running Locally
 
-### Quick Start (Launcher Script)
+### Using the launcher script
 
-[scripts/fpga-nexus](scripts/fpga-nexus) starts, stops, monitors, and opens both the central server and the local gateway agent together:
+[scripts/fpga-nexus](scripts/fpga-nexus) starts and manages both the central server and the local gateway agent together:
 
 ```bash
 ./scripts/fpga-nexus start
@@ -209,15 +209,15 @@ Tested environment: **Ubuntu 24.04.5 LTS** with `/usr/bin/python3`.
 ./scripts/fpga-nexus stop
 ```
 
-### Manual Setup (Server + Local Gateway)
+### Manual commands
 
-1. Create an administrator account (choose your own strong password):
+1. Create an admin account:
 
    ```bash
    /usr/bin/python3 -m server.main --data-dir data/server --create-admin <username> '<password>'
    ```
 
-2. Provision a gateway token file (written atomically with mode `0600`; never printed):
+2. Provision a gateway token file (created with mode `0600`, never printed):
 
    ```bash
    /usr/bin/python3 -m server.main --data-dir data/server \
@@ -225,7 +225,7 @@ Tested environment: **Ubuntu 24.04.5 LTS** with `/usr/bin/python3`.
      --token-out data/gateway.token
    ```
 
-3. Start the central server with a co-located gateway agent:
+3. Start the server with a local gateway subprocess:
 
    ```bash
    /usr/bin/python3 -m server.main \
@@ -239,7 +239,7 @@ Tested environment: **Ubuntu 24.04.5 LTS** with `/usr/bin/python3`.
      --gateway-data-dir data
    ```
 
-4. To run the gateway agent separately on another machine (with proper TLS certificates):
+4. Running a gateway on a separate lab machine (with real TLS certs):
 
    ```bash
    /usr/bin/python3 -m gateway.agent run-agent \
@@ -250,7 +250,7 @@ Tested environment: **Ubuntu 24.04.5 LTS** with `/usr/bin/python3`.
      --strict-security
    ```
 
-5. Optional host CLI usage ([host/client.py](host/client.py)):
+5. Optional host CLI ([host/client.py](host/client.py)):
 
    ```bash
    /usr/bin/python3 -m host.client --server https://127.0.0.1:8443 --ca-cert data/server/tls/server.crt --token <session-token> boards
@@ -259,51 +259,51 @@ Tested environment: **Ubuntu 24.04.5 LTS** with `/usr/bin/python3`.
    /usr/bin/python3 -m host.client --server https://127.0.0.1:8443 --ca-cert data/server/tls/server.crt --token <session-token> release lattice_ecp5_versa_01
    ```
 
-## Testing and Verification
+## Testing
 
-Run the full automated suite using the system Python interpreter:
+Run the full test suite with system Python:
 
 ```bash
 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-Latest recorded run: **145 / 146 passing** across 24 test modules (`tests/test_m16_lattice_ecp5_versa.py` `10/10`, `tests/test_m17_vicharak_shrike_lite.py` `6/6`, `tests/test_new_arch_gateway_hardening.py` `9/9`). The single remaining error is a pre-existing OpenSSL 3.5+ / Python 3.14 issue in `tests/test_step_e3a_tls_validation.py` (`Missing Authority Key Identifier` on its synthetic intermediate test cert), unrelated to board integrations.
+Latest run: **145 / 146 passing** across 24 modules (`test_m16_lattice_ecp5_versa.py` 10/10, `test_m17_vicharak_shrike_lite.py` 6/6, `test_new_arch_gateway_hardening.py` 9/9). The one remaining error is an older OpenSSL 3.5+ / Python 3.14 issue in `tests/test_step_e3a_tls_validation.py` (`Missing Authority Key Identifier` on its synthetic intermediate test cert), unrelated to the board work.
 
-Physical hardware verification is tracked separately from mocked unit tests. Both **PYNQ-Z2 (x2)** and **Lattice ECP5-5G Versa (x4)** have been verified on real hardware; **Vicharak Shrike-lite (M17-F)** physical USB verification is still pending.
+Hardware checks are tracked separately from unit tests. Both **PYNQ-Z2 (x2)** and **Lattice ECP5-5G Versa (x4)** passed on physical boards; **Vicharak Shrike-lite (M17-F)** still needs its physical USB check.
 
-## Security Considerations
+## Security Notes
 
-Implemented controls include:
+What is already in place:
 
-- `scrypt` password hashing with bounded cost parameters and dummy verification on unknown usernames.
-- SHA-256-hashed 256-bit bearer tokens, server-enforced RBAC, and per-user ownership checks on projects, artifacts, reservations, and jobs.
-- Parameterized SQLite queries, `0600` database/token/key file permissions, `0700` artifact directories, and atomic temp-file writes.
-- Strict Content Security Policy (`default-src 'self'`), `X-Content-Type-Options: nosniff`, masked `Server` header, per-user upload rate limiting (`30/min`), bounded WebSocket/limiter queues, and symlink-safe bitstream downloads.
-- Non-shell `subprocess` execution (`shell=False`) with allowlisted board profiles, validated USB/serial selectors, cross-process `flock` locking, and board-specific binary bitstream validation.
-- Pre-bind TLS `SSLContext` validation, `SIGHUP` certificate reload with rollback, and refusal of non-loopback plain HTTP/WS unless dev flags are explicitly passed.
+- `scrypt` password hashing with bounded cost values and a dummy verify path for unknown usernames.
+- SHA-256-hashed 256-bit bearer tokens, server-side RBAC, and ownership checks on projects, artifacts, reservations, and jobs.
+- Parameterized SQLite queries, `0600` permissions on DB/token/key files, `0700` artifact folders, and atomic temp-file writes.
+- Strict CSP (`default-src 'self'`), `X-Content-Type-Options: nosniff`, masked `Server` header, `30/min` upload rate limit, bounded WebSocket/limiter queues, and symlink-safe bitstream downloads.
+- `shell=False` subprocess execution, allowlisted board profiles, regex-checked USB and serial selectors, cross-process `flock` locking, and binary header/content checks on uploads.
+- Pre-bind TLS `SSLContext` validation, `SIGHUP` cert reload with rollback, and rejection of non-loopback plain HTTP/WS unless dev flags are passed.
 
-Current deployment caveats:
+Current limits:
 
-- Verified as a **local/LAN prototype**, not a hardened public internet service.
-- Do not expose Python's `ThreadingHTTPServer` directly to the public internet; place a reverse proxy and firewall in front of port `8443` and provision CA-issued TLS certificates.
-- Session tokens in the browser are stored in `sessionStorage` rather than `HttpOnly` cookies (mitigated by strict CSP and zero `innerHTML`).
-- Offline static scanners (`bandit`, `semgrep`, `pip-audit`) were not installed on the development machine.
+- This is a local/LAN prototype right now, not a public internet deployment.
+- Do not expose Python's `ThreadingHTTPServer` straight to the internet; put a reverse proxy and firewall in front of port `8443` and use CA-issued TLS certs.
+- Browser tokens live in `sessionStorage` instead of `HttpOnly` cookies (backed by strict CSP and zero `innerHTML`).
+- Offline static scanners (`bandit`, `semgrep`, `pip-audit`) were not installed here.
 
-See [SECURITY.md](SECURITY.md), [docs/SECURITY_AUDIT_REPORT.md](docs/SECURITY_AUDIT_REPORT.md), and [docs/SECURITY_REMEDIATION_REPORT.md](docs/SECURITY_REMEDIATION_REPORT.md) for full details.
+More detail is in [SECURITY.md](SECURITY.md), [docs/SECURITY_AUDIT_REPORT.md](docs/SECURITY_AUDIT_REPORT.md), and [docs/SECURITY_REMEDIATION_REPORT.md](docs/SECURITY_REMEDIATION_REPORT.md).
 
-## Known Limitations and Roadmap
+## Open Items
 
-- **Vicharak Shrike-lite physical verification (M17-F):** Software, `.bin` validator, `mpremote` adapter, and UI are complete; waiting on physical USB enumeration, MicroPython UF2 flashing, and real LED confirmation.
-- **Volatile SRAM loading only:** Boards clear their bitstream on power-off; flash programming is disabled.
-- **Live DB browser job note:** End-to-end Lattice SRAM programming was verified via CLI and an isolated temp-DB HTTPS+WSS+gateway run so existing `central.db` user data stayed clean.
-- **Pre-existing TLS test note:** Add Authority Key Identifier to the synthetic intermediate cert generator in `tests/test_step_e3a_tls_validation.py` for OpenSSL 3.5+ / Python 3.14 compatibility.
-- **Production deployment pending:** `deploy/systemd/*.service` templates and institutional CA TLS certificates have not yet been installed.
-- **Host CLI parity & CI:** Add `host/client.py` subcommands for the project bitstream library/logs/cancellation/hardware confirmation, plus automated SQLite backups and CI workflows.
+- **Vicharak Shrike-lite hardware check (M17-F):** software, `.bin` validator, `mpremote` adapter, and UI are ready. Next step is getting the board to enumerate over USB, flashing MicroPython UF2, and checking the LED.
+- **SRAM only:** boards lose their configuration when powered off; flash programming stays disabled.
+- **Lattice browser job row:** Lattice SRAM flashing was verified via CLI and an isolated temp-DB HTTPS+WSS+gateway run so `central.db` stayed clean.
+- **TLS test cert fix:** add Authority Key Identifier to the synthetic intermediate cert in `tests/test_step_e3a_tls_validation.py` for OpenSSL 3.5+ / Python 3.14.
+- **Production setup:** `deploy/systemd/*.service` templates and institutional CA certs are not installed yet.
+- **Host CLI and CI:** add `host/client.py` subcommands for the project library, logs, cancel, and hardware confirmation, plus automated SQLite backups and CI.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for coding conventions, hardware verification expectations, and pull request requirements.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for code conventions, hardware verification rules, and PR expectations.
 
 ## License
 
-No license file has been added to this repository yet. All rights are reserved by the repository owner until an explicit license is chosen and added.
+No license file has been added yet. All rights are reserved by the repository owner until a license is chosen.
