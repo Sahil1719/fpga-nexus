@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -14,9 +15,12 @@ from typing import Dict, List, Optional
 FTDI_VID = "0403"
 FTDI_PID = "6010"
 SHARED_TUL_FACTORY_SERIAL = "1234-tul"
+DEFAULT_MPREMOTE_PATH = "/home/sahiln/opt/shrike/venv/bin/mpremote"
 
 BUSDEV_RE = re.compile(r"^\d{1,3}:\d{1,3}$")
 FTDI_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MISC_DEVICE_RE = re.compile(r"^0x[0-9a-fA-F]{1,8},\d{1,2},[A-Za-z0-9_-]{1,32}$")
+SERIAL_PORT_RE = re.compile(r"^/dev/tty(?:ACM|USB)\d+$")
 LSUSB_LINE_RE = re.compile(
     r"^Bus\s+(?P<bus>\d+)\s+Device\s+(?P<dev>\d+):\s+ID\s+(?P<vid>[0-9a-fA-F]{4}):(?P<pid>[0-9a-fA-F]{4})\s*(?P<desc>.*)$"
 )
@@ -38,6 +42,159 @@ def validate_ftdi_serial(ftdi_serial: Optional[str]) -> Optional[str]:
     if not FTDI_SERIAL_RE.match(val):
         raise ValueError(f"Invalid ftdi_serial '{ftdi_serial}'; disallowed characters")
     return val
+
+
+def validate_misc_devices(misc_devices: Optional[tuple | list]) -> List[str]:
+    if not misc_devices:
+        return []
+    out: List[str] = []
+    for raw in misc_devices:
+        val = str(raw).strip()
+        if not MISC_DEVICE_RE.match(val):
+            raise ValueError(f"Invalid misc_device spec '{raw}'; expected '0xIDCODE,IRLEN,name'")
+        out.append(val)
+    return out
+
+
+def validate_serial_port(port: Optional[str]) -> Optional[str]:
+    if port is None or not str(port).strip():
+        return None
+    val = str(port).strip()
+    if not SERIAL_PORT_RE.match(val):
+        raise ValueError(f"Invalid serial port '{port}'; expected /dev/ttyACMx or /dev/ttyUSBx")
+    return val
+
+
+def find_mpremote_executable(preferred: Optional[str] = None) -> Optional[str]:
+    for cand in (preferred, DEFAULT_MPREMOTE_PATH, shutil.which("mpremote")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def normalize_jtag_idcode(raw: Optional[str]) -> Optional[str]:
+    """Normalize hex JTAG IDCODE strings (e.g. '0x3727093' -> '0x03727093')."""
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    if s.startswith("0x"):
+        s = s[2:]
+    try:
+        return f"0x{int(s, 16):08x}"
+    except ValueError:
+        return None
+
+
+def device_matches_profile(usb_dev: Dict[str, object], profile) -> bool:
+    """Match a detected USB dict against ``profile`` without relying on VID:PID alone.
+
+    PYNQ-Z2 and Lattice ECP5-5G Versa share FTDI VID:PID 0403:6010. When udev
+    ``vendor_string`` / ``model_string`` are present, they must match the profile's
+    patterns so boards can never cross-match. Profiles with ``require_usb_strings=True``
+    reject unlabelled devices lacking USB identity strings.
+    """
+    if not isinstance(usb_dev, dict):
+        return False
+    prof_vid = str(getattr(profile, "usb_vid", "") or "").strip().lower()
+    prof_pid = str(getattr(profile, "usb_pid", "") or "").strip().lower()
+    if not prof_vid or not prof_pid:
+        return False
+    if str(usb_dev.get("vendor_id", "")).lower() != prof_vid:
+        return False
+    if str(usb_dev.get("product_id", "")).lower() != prof_pid:
+        return False
+
+    vendor_pat = getattr(profile, "usb_vendor_match", None)
+    model_pat = getattr(profile, "usb_model_match", None)
+    require_strings = bool(getattr(profile, "require_usb_strings", False))
+    vendor_str = str(usb_dev.get("vendor_string") or "").strip()
+    model_str = str(usb_dev.get("model_string") or "").strip()
+
+    if vendor_pat:
+        if vendor_str:
+            if not re.search(vendor_pat, vendor_str):
+                return False
+        elif require_strings:
+            return False
+    if model_pat:
+        if model_str:
+            if not re.search(model_pat, model_str):
+                return False
+        elif require_strings:
+            return False
+    return True
+
+
+def _parse_jtag_output(output: str) -> Dict[str, object]:
+    """Parse ``openFPGALoader --detect`` output across Xilinx, Lattice, Intel, etc.
+
+    Parses per ``index N:`` block so an ARM Cortex-A9 DAP IDCODE (e.g. Zynq
+    index 0 ``0x4ba00477``) is never confused with the FPGA fabric TAP IDCODE
+    (index 1 ``0x03727093``). Falls back to flat regexes for synthetic outputs.
+    """
+    blocks: List[Dict[str, object]] = []
+    cur: Optional[Dict[str, object]] = None
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        m_idx = re.match(r"^index\s+(\d+)\s*:", line, re.I)
+        if m_idx:
+            cur = {"index": int(m_idx.group(1))}
+            blocks.append(cur)
+            continue
+        if cur is None:
+            continue
+        m_id = re.match(r"^idcode\s+(0x[0-9a-fA-F]+)", line, re.I)
+        if m_id:
+            cur["idcode"] = normalize_jtag_idcode(m_id.group(1))
+            continue
+        m_mfr = re.match(r"^manufacturer\s+([A-Za-z0-9_.-]+)", line, re.I)
+        if m_mfr:
+            cur["manufacturer"] = m_mfr.group(1)
+            continue
+        m_fam = re.match(r"^family\s+([A-Za-z0-9_.-]+)", line, re.I)
+        if m_fam:
+            cur["family"] = m_fam.group(1)
+            continue
+        m_mod = re.match(r"^model\s+([A-Za-z0-9][A-Za-z0-9_.-]*)", line, re.I)
+        if m_mod:
+            cur["fpga_model"] = m_mod.group(1)
+            continue
+        m_ir = re.match(r"^irlength\s+(\d+)", line, re.I)
+        if m_ir:
+            cur["irlength"] = int(m_ir.group(1))
+            continue
+        m_type = re.match(r"^type\s+(.+)$", line, re.I)
+        if m_type:
+            cur["type"] = m_type.group(1).strip()
+
+    fpga_blocks = [b for b in blocks if b.get("fpga_model")]
+    if fpga_blocks:
+        chosen = fpga_blocks[0]
+        return {
+            "manufacturer": chosen.get("manufacturer"),
+            "family": chosen.get("family"),
+            "fpga_model": chosen.get("fpga_model"),
+            "idcode": chosen.get("idcode"),
+            "irlength": chosen.get("irlength"),
+            "jtag_chain": blocks,
+        }
+
+    # Flat fallback (handles terse/mocked outputs without 'index N:' headers).
+    model = re.search(r"\bmodel\s+([A-Za-z0-9][A-Za-z0-9_.-]*)", output, re.I)
+    family = re.search(r"\bfamily\s+([A-Za-z0-9_.-]+)", output, re.I)
+    manufacturer = re.search(r"\bmanufacturer\s+([A-Za-z0-9_.-]+)", output, re.I)
+    idcode = re.search(r"\bidcode\s+(0x[0-9a-fA-F]+)", output, re.I)
+    irlength = re.search(r"\birlength\s+(\d+)", output, re.I)
+    return {
+        "manufacturer": manufacturer.group(1) if manufacturer else None,
+        "family": family.group(1) if family else None,
+        "fpga_model": model.group(1) if model else None,
+        "idcode": normalize_jtag_idcode(idcode.group(1)) if idcode else None,
+        "irlength": int(irlength.group(1)) if irlength else None,
+        "jtag_chain": blocks,
+    }
 
 
 def run_command(command, timeout=20):
@@ -197,9 +354,11 @@ def detect_jtag(
     *,
     busdev_num: Optional[str] = None,
     ftdi_serial: Optional[str] = None,
+    misc_devices: Optional[tuple | list] = None,
 ) -> Dict[str, object]:
     sel_busdev = validate_busdev_num(busdev_num)
     sel_serial = validate_ftdi_serial(ftdi_serial)
+    valid_misc = validate_misc_devices(misc_devices)
 
     executable = shutil.which("openFPGALoader")
     if not executable:
@@ -209,6 +368,8 @@ def detect_jtag(
         }
 
     cmd = [executable, "--detect"]
+    for spec in valid_misc:
+        cmd.extend(["--misc-device", spec])
     if sel_busdev:
         cmd.extend(["--busdev-num", sel_busdev])
     elif sel_serial:
@@ -216,20 +377,17 @@ def detect_jtag(
 
     result = run_command(cmd)
     output = (result["stdout"] + "\n" + result["stderr"]).replace("\x00", "")
-
-    model = re.search(r"model\s+(xc[0-9a-z]+)", output, re.I)
-    family = re.search(r"family\s+([a-zA-Z0-9_-]+)", output, re.I)
-    manufacturer = re.search(
-        r"manufacturer\s+([a-zA-Z0-9_-]+)", output, re.I
-    )
-
-    detected = bool(model) and result["returncode"] == 0
+    parsed = _parse_jtag_output(output)
+    detected = bool(parsed["fpga_model"]) and result["returncode"] == 0
 
     return {
         "detected": detected,
-        "manufacturer": manufacturer.group(1) if manufacturer else None,
-        "family": family.group(1) if family else None,
-        "fpga_model": model.group(1) if model else None,
+        "manufacturer": parsed["manufacturer"],
+        "family": parsed["family"],
+        "fpga_model": parsed["fpga_model"],
+        "idcode": parsed["idcode"],
+        "irlength": parsed["irlength"],
+        "jtag_chain": parsed["jtag_chain"],
         "selector": {
             "busdev_num": sel_busdev,
             "ftdi_serial": sel_serial,
@@ -241,24 +399,225 @@ def detect_jtag(
     }
 
 
+def detect_usb_serial(
+    *,
+    usb_vid: Optional[str] = None,
+    usb_pid: Optional[str] = None,
+    busdev_num: Optional[str] = None,
+    ftdi_serial: Optional[str] = None,
+    usb_path: Optional[str] = None,
+) -> Dict[str, object]:
+    """Detect USB-CDC serial boards (e.g. RP2040 MicroPython on Vicharak Shrike-lite)."""
+    sel_vid = str(usb_vid).strip().lower() if usb_vid else None
+    sel_pid = str(usb_pid).strip().lower() if usb_pid else None
+    sel_busdev = validate_busdev_num(busdev_num)
+    sel_serial = validate_ftdi_serial(ftdi_serial)
+    sel_path = str(usb_path).strip() if usb_path else None
+
+    if not shutil.which("udevadm"):
+        return {"detected": False, "error": "udevadm is not installed", "devices": []}
+
+    devices: List[Dict[str, object]] = []
+    for node in sorted(glob.glob("/dev/ttyACM*")):
+        if not SERIAL_PORT_RE.match(node):
+            continue
+        res = run_command(["udevadm", "info", "-q", "property", "-n", node], timeout=5)
+        if res["returncode"] != 0:
+            continue
+        props: Dict[str, str] = {}
+        for line in res["stdout"].splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k] = v.strip()
+        vid = (props.get("ID_VENDOR_ID") or "").lower()
+        pid = (props.get("ID_MODEL_ID") or "").lower()
+        if not vid or not pid:
+            continue
+        if sel_vid and vid != sel_vid:
+            continue
+        if sel_pid and pid != sel_pid:
+            continue
+        bus = (props.get("BUSNUM") or "").zfill(3) if props.get("BUSNUM") else ""
+        dev = (props.get("DEVNUM") or "").zfill(3) if props.get("DEVNUM") else ""
+        bd = f"{bus}:{dev}" if (bus and dev) else None
+        raw_path = props.get("ID_PATH") or None
+        # Strip trailing USB interface suffix (e.g. ':1.0') so ID_PATH matches parent USB device topology.
+        if raw_path and re.search(r":\d+\.\d+$", raw_path):
+            raw_path = re.sub(r":\d+\.\d+$", "", raw_path)
+        ser = props.get("ID_SERIAL_SHORT") or None
+        if sel_busdev and bd != sel_busdev:
+            continue
+        if sel_serial and ser != sel_serial:
+            continue
+        if sel_path and raw_path != sel_path:
+            continue
+        devices.append({
+            "vendor_id": vid,
+            "product_id": pid,
+            "bus": bus or None,
+            "device": dev or None,
+            "busdev_num": bd,
+            "usb_path": raw_path,
+            "serial_port": node,
+            "ftdi_serial": ser,
+            "vendor_string": props.get("ID_VENDOR") or None,
+            "model_string": props.get("ID_MODEL") or None,
+            "shared_factory_serial": False,
+            "transport": "usb_cdc",
+            "description": f"{node} ({vid}:{pid} {props.get('ID_MODEL', '')})".strip(),
+        })
+
+    return {
+        "detected": bool(devices),
+        "devices": devices,
+        "selector": {
+            "busdev_num": sel_busdev,
+            "ftdi_serial": sel_serial,
+            "usb_path": sel_path,
+        }
+        if (sel_busdev or sel_serial or sel_path)
+        else None,
+    }
+
+
+def probe_shrike_micropython(
+    serial_port: str,
+    *,
+    expected_model: str = "SLG47910V",
+    executable: Optional[str] = None,
+    timeout: int = 6,
+) -> Dict[str, object]:
+    """Verify Shrike-lite MicroPython REPL responds and exposes the ``shrike`` loader module."""
+    port = validate_serial_port(serial_port)
+    exe = find_mpremote_executable(executable)
+    if not exe:
+        return {
+            "detected": False,
+            "manufacturer": None,
+            "family": None,
+            "fpga_model": None,
+            "idcode": None,
+            "serial_port": port,
+            "error": "mpremote not found (expected ~/opt/shrike/venv/bin/mpremote)",
+        }
+    res = run_command(
+        [exe, "connect", str(port), "exec", "import shrike; print('SHRIKE_OK')"],
+        timeout=timeout,
+    )
+    output = (res["stdout"] + "\n" + res["stderr"]).replace("\x00", "").strip()
+    ok = res["returncode"] == 0 and "SHRIKE_OK" in res["stdout"]
+    return {
+        "detected": ok,
+        "manufacturer": "renesas" if ok else None,
+        "family": "ForgeFPGA" if ok else None,
+        "fpga_model": expected_model if ok else None,
+        "idcode": None,
+        "irlength": None,
+        "jtag_chain": [],
+        "serial_port": port,
+        "raw_output": output,
+        "error": None if ok else (output or "Shrike MicroPython probe failed"),
+    }
+
+
 def scan_hardware(
     *,
     busdev_num: Optional[str] = None,
     ftdi_serial: Optional[str] = None,
     usb_path: Optional[str] = None,
+    profile=None,
 ) -> Dict[str, object]:
-    usb = detect_usb(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
-    jtag_busdev = busdev_num
-    # If caller pinned by physical usb_path, resolve its current BBB:DDD for openFPGALoader.
-    if usb_path and not jtag_busdev and usb.get("detected"):
-        devs = usb.get("devices") or []
-        if isinstance(devs, list) and len(devs) == 1 and isinstance(devs[0], dict):
-            jtag_busdev = devs[0].get("busdev_num")  # type: ignore[assignment]
+    if profile is not None and getattr(profile, "transport", "usb_jtag") == "usb_cdc":
+        usb = detect_usb_serial(
+            usb_vid=getattr(profile, "usb_vid", None),
+            usb_pid=getattr(profile, "usb_pid", None),
+            busdev_num=busdev_num,
+            ftdi_serial=ftdi_serial,
+            usb_path=usb_path,
+        )
+        devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
+        target_devs = [d for d in devs if device_matches_profile(d, profile)]
+        if len(target_devs) == 1 and target_devs[0].get("serial_port"):
+            jtag = probe_shrike_micropython(
+                str(target_devs[0]["serial_port"]),
+                expected_model=str(getattr(profile, "jtag_model", "SLG47910V")),
+                executable=getattr(profile, "programmer_executable", None),
+            )
+        elif len(target_devs) > 1:
+            jtag = {
+                "detected": False,
+                "manufacturer": None,
+                "family": None,
+                "fpga_model": None,
+                "idcode": None,
+                "raw_output": "",
+                "error": f"Ambiguous USB-CDC scan matched {len(target_devs)} devices for '{profile.board_id}'",
+            }
+        else:
+            jtag = {
+                "detected": False,
+                "manufacturer": None,
+                "family": None,
+                "fpga_model": None,
+                "idcode": None,
+                "raw_output": "",
+                "error": f"No USB-CDC device matching profile '{profile.board_id}' detected",
+            }
+        return {
+            "application": "FPGA Nexus Gateway Agent",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "gateway_status": "online",
+            "usb": usb,
+            "jtag": jtag,
+            "hardware_status": "ready" if usb["detected"] and len(target_devs) == 1 and jtag["detected"] else "not_ready",
+        }
 
-    jtag = detect_jtag(busdev_num=jtag_busdev, ftdi_serial=None if jtag_busdev else ftdi_serial)
+    usb = detect_usb(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
+    devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
+    target_devs = (
+        [d for d in devs if device_matches_profile(d, profile)]
+        if profile is not None
+        else devs
+    )
+    jtag_busdev = busdev_num
+    skip_jtag_reason: Optional[str] = None
+    # Never fall back to an unscoped openFPGALoader --detect when a selector missed,
+    # a profile has no matching USB device, or multiple devices match ambiguously.
+    if usb_path and not jtag_busdev:
+        if len(target_devs) == 1 and isinstance(target_devs[0], dict) and target_devs[0].get("busdev_num"):
+            jtag_busdev = str(target_devs[0]["busdev_num"])
+        elif len(target_devs) > 1:
+            skip_jtag_reason = f"Ambiguous USB selector '{usb_path}' matched {len(target_devs)} devices"
+        else:
+            skip_jtag_reason = f"USB device for usb_path '{usb_path}' not detected"
+    elif profile is not None and not jtag_busdev and not ftdi_serial:
+        if len(target_devs) == 1 and isinstance(target_devs[0], dict) and target_devs[0].get("busdev_num"):
+            jtag_busdev = str(target_devs[0]["busdev_num"])
+        elif len(target_devs) > 1:
+            skip_jtag_reason = f"Ambiguous USB scan matched {len(target_devs)} devices for '{profile.board_id}'"
+        else:
+            skip_jtag_reason = f"No USB device matching profile '{profile.board_id}' detected"
+    elif not jtag_busdev and not ftdi_serial and len(target_devs) > 1:
+        skip_jtag_reason = f"Ambiguous USB scan matched {len(target_devs)} devices without unique selector"
+
+    if skip_jtag_reason is not None:
+        jtag = {
+            "detected": False,
+            "manufacturer": None,
+            "family": None,
+            "fpga_model": None,
+            "selector": {"busdev_num": jtag_busdev, "ftdi_serial": ftdi_serial} if (jtag_busdev or ftdi_serial) else None,
+            "raw_output": "",
+            "error": skip_jtag_reason,
+        }
+    else:
+        jtag = detect_jtag(
+            busdev_num=jtag_busdev,
+            ftdi_serial=None if jtag_busdev else ftdi_serial,
+            misc_devices=getattr(profile, "jtag_misc_devices", ()) if profile is not None else (),
+        )
 
     warnings: List[str] = []
-    devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
     if any(isinstance(d, dict) and d.get("shared_factory_serial") for d in devs):
         warnings.append(
             f"FTDI serial '{SHARED_TUL_FACTORY_SERIAL}' is a shared factory default; "

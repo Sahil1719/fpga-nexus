@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from common.bitstream import BitstreamValidationError, validate_bitstream_file
+from common.bitstream import BitstreamValidationError, validate_bitstream_for_board
 from common.boards import UnsupportedBoardError, get_board_profile
 from gateway.config import GatewayConfig
 from gateway.services.programmer import FPGAProgrammer, JobStatus, ProgrammingRequest
@@ -245,12 +245,14 @@ class GatewayJobManager:
         err_code: Optional[str] = None
         err_msg: Optional[str] = None
 
+        resolved_bid: Optional[str] = None
         try:
-            profile = get_board_profile(board_id)
+            resolved_bid, profile, _inst_usb_path, _inst_serial = self.programmer._resolve_board(board_id)
             if validate_immediately:
-                bit_meta = validate_bitstream_file(
+                bit_meta = validate_bitstream_for_board(
                     bitstream_path,
                     self.programmer.allowed_dirs,
+                    board_profile=profile,
                     expected_fpga_part=profile.fpga_part,
                     expected_sha256=expected_sha256,
                     max_bytes=self.programmer.max_bitstream_bytes,
@@ -261,7 +263,7 @@ class GatewayJobManager:
             err_code, err_msg = exc.code, exc.message
 
         status = JobStatus.FAILED.value if err_code else JobStatus.QUEUED.value
-        canonical_board = profile.board_id if profile else str(board_id)
+        canonical_board = resolved_bid if resolved_bid is not None else str(board_id)
         canonical_path = bit_meta.path if bit_meta else str(bitstream_path)
 
         if err_code and not record_rejected:

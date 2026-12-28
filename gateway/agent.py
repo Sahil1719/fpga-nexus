@@ -256,7 +256,11 @@ def run_agent_loop(
     board_mgr = BoardManager(config=cfg)
     job_mgr = GatewayJobManager(
         config=cfg,
-        programmer=FPGAProgrammer(config=cfg, board_inventory=board_mgr.inventory),
+        programmer=FPGAProgrammer(
+            config=cfg,
+            board_inventory=board_mgr.inventory,
+            board_resolver=board_mgr.get_instance,
+        ),
     )
     job_mgr.recover_interrupted_jobs()
     client = GatewayRemoteClient(

@@ -97,10 +97,11 @@ class TestMilestone9EndToEnd(unittest.TestCase):
                 deadline = time.monotonic() + 3.0
                 while time.monotonic() < deadline:
                     boards = host.list_boards()
-                    if boards and boards[0]["availability"] == "available":
+                    pynq_list = [b for b in boards if b["board_id"] == "pynq_z2"]
+                    if pynq_list and pynq_list[0]["availability"] == "available":
                         break
                     time.sleep(0.05)
-                self.assertEqual(boards[0]["board_id"], "pynq_z2")
+                self.assertIn("pynq_z2", {b["board_id"] for b in boards})
 
                 res_board = host.reserve_board("pynq_z2", ttl_seconds=600)
                 self.assertEqual(res_board["availability"], "reserved")

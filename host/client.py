@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
-from common.bitstream import validate_bitstream_file
+from common.bitstream import validate_bitstream_for_board
+from common.boards import SUPPORTED_BOARDS, get_board_profile
 from common.security import is_loopback_host
 
 
@@ -145,9 +146,16 @@ class NexusHostClient:
         host_id: Optional[str] = None,
     ) -> Dict[str, object]:
         bit_path = Path(bitstream_path).resolve()
-        meta = validate_bitstream_file(
+        profile = SUPPORTED_BOARDS.get(board_id.strip().lower())
+        if profile is None and expected_fpga_part:
+            part_l = expected_fpga_part.strip().lower()
+            profile = next((p for p in SUPPORTED_BOARDS.values() if p.enabled and p.fpga_part.lower() == part_l), None)
+        if profile is not None and not profile.enabled:
+            profile = get_board_profile(board_id)
+        meta = validate_bitstream_for_board(
             bit_path,
             allowed_dirs=(bit_path.parent,),
+            board_profile=profile,
             expected_fpga_part=expected_fpga_part,
         )
         payload = bit_path.read_bytes()

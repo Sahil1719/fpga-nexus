@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FPGA Nexus — Remote FPGA Laboratory</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261223.2">
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261226.4">
 </head>
 <body>
   <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
@@ -134,7 +134,7 @@
 
         <h2 class="hero-headline">Controlled access to physical FPGA hardware.</h2>
         <p class="hero-copy">
-          Compile Xilinx <code>.bit</code> files on your local workstation, reserve verified
+          Compile compatible FPGA bitstream files (<code>.bit</code> / <code>.bin</code>) on your local workstation, reserve verified
           lab boards, submit SHA-256 validated programming jobs, and review execution logs
           through dedicated User and Administrator portals.
         </p>
@@ -156,7 +156,7 @@
           </div>
           <div class="spec-item">
             <strong>Direct USB-JTAG Control</strong>
-            <span>Managed via <code>openFPGALoader</code> over FTDI FT2232H with per-board FIFO locking.</span>
+            <span>Managed via <code>openFPGALoader</code> over FTDI USB-JTAG with per-board FIFO locking.</span>
           </div>
           <div class="spec-item">
             <strong>Live Hardware Truth</strong>
@@ -425,13 +425,13 @@
             <div class="panel-head">
               <div>
                 <h3>Create New Project</h3>
-                <p>Organize host-synthesized FPGA designs and optionally attach one or more permanent <code>.bit</code> files.</p>
+                <p>Organize host-synthesized FPGA designs and optionally attach one or more permanent bitstream files (<code>.bit</code> / <code>.bin</code>).</p>
               </div>
             </div>
             <form id="u-project-form" class="form-grid-3">
               <label class="field">
                 <span>Project Name</span>
-                <input id="proj-name" type="text" minlength="2" maxlength="80" placeholder="e.g. PYNQ LED Blink v1" required>
+                <input id="proj-name" type="text" minlength="2" maxlength="80" placeholder="e.g. LED Blink v1" required>
               </label>
               <label class="field">
                 <span>Supported Board Model</span>
@@ -444,11 +444,11 @@
               <div class="field form-span-full">
                 <span>Initial Bitstream Files (Optional)</span>
                 <div id="proj-create-dropzone" class="dropzone dropzone-compact" tabindex="0">
-                  <input id="proj-create-files" type="file" accept=".bit" multiple>
+                  <input id="proj-create-files" type="file" accept=".bit,.bin" multiple>
                   <div class="dropzone-icon sm" aria-hidden="true">
                     <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
                   </div>
-                  <p><strong>Drop one or more <code>.bit</code> files here</strong> or click to browse</p>
+                  <p><strong>Drop one or more bitstream files (<code>.bit</code> / <code>.bin</code>) here</strong> or click to browse</p>
                   <p class="muted small">You can also create the project empty and upload bitstreams later</p>
                 </div>
                 <div id="proj-create-file-list" class="queued-file-list hidden"></div>
@@ -503,11 +503,11 @@
             <p id="proj-files-desc" class="muted small mb-12"></p>
 
             <div id="proj-add-dropzone" class="dropzone dropzone-compact mb-12" tabindex="0">
-              <input id="proj-add-files" type="file" accept=".bit" multiple>
+              <input id="proj-add-files" type="file" accept=".bit,.bin" multiple>
               <div class="dropzone-icon sm" aria-hidden="true">
                 <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
               </div>
-              <p><strong>Add more <code>.bit</code> files to this project</strong> or click to browse</p>
+              <p><strong>Add more bitstream files (<code>.bit</code> / <code>.bin</code>) to this project</strong> or click to browse</p>
               <p class="muted small">Existing files are never overwritten; duplicate filenames receive unique internal IDs</p>
             </div>
 
@@ -575,7 +575,7 @@
                   <select id="upload-project">
                     <option value="">Select a project…</option>
                   </select>
-                  <small id="upload-project-info" class="field-hint">Pick the project that stores your compiled .bit file.</small>
+                  <small id="upload-project-info" class="field-hint">Pick the project that stores your compiled bitstream file (.bit / .bin).</small>
                 </div>
 
                 <div class="step-block">
@@ -645,6 +645,41 @@
                 <li class="v-stage"><span>6. Result reporting</span><span id="stage-6" class="badge badge-muted">Pending</span></li>
               </ul>
               <p id="pipeline-note" class="muted small mt-12">Select a reserved board, project, and saved bitstream file to program.</p>
+            </div>
+          </div>
+
+          <div id="upload-live-job-panel" class="panel hidden" aria-live="polite">
+            <div class="panel-head">
+              <div>
+                <h3>Live Execution Logs &amp; Hardware Verification</h3>
+                <p id="upload-job-detail-sub" class="mono small">Waiting for programming job…</p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-upload-cancel-job" class="btn btn-danger btn-xs hidden" type="button">Cancel Job</button>
+                <span id="upload-job-status-badge" class="badge badge-muted">Pending</span>
+              </div>
+            </div>
+
+            <p id="upload-job-status-guide" class="status-guide"></p>
+
+            <div id="upload-hw-confirm-bar" class="banner warn hidden mb-12">
+              <div class="btn-row">
+                <strong>Hardware Verification:</strong>
+                <input id="upload-hw-confirm-note" class="search-input" type="text" maxlength="200" placeholder="Observation note (e.g. LED0 blinking ~1 Hz)">
+                <button id="btn-upload-hw-pass" class="btn btn-primary btn-xs" type="button">Confirm Passed</button>
+                <button id="btn-upload-hw-fail" class="btn btn-danger btn-xs" type="button">Report Failed</button>
+              </div>
+            </div>
+
+            <div class="log-frame">
+              <div class="log-frame-bar">
+                <span class="log-frame-title">Programming Log Output</span>
+                <div class="btn-row">
+                  <span id="upload-log-poll-badge" class="badge badge-muted">Idle</span>
+                  <button id="btn-copy-upload-job-logs" class="btn btn-ghost btn-xs" type="button">Copy Logs</button>
+                </div>
+              </div>
+              <pre id="upload-job-logs-view" class="json-view"></pre>
             </div>
           </div>
         </section>
@@ -1498,8 +1533,8 @@
     </div>
   </div>
 
-  <script src="/static/js/api.js?v=20261223.2"></script>
-  <script src="/static/js/admin.js?v=20261223.2"></script>
-  <script src="/static/js/app.js?v=20261223.2"></script>
+  <script src="/static/js/api.js?v=20261226.4"></script>
+  <script src="/static/js/admin.js?v=20261226.4"></script>
+  <script src="/static/js/app.js?v=20261226.4"></script>
 </body>
 </html>

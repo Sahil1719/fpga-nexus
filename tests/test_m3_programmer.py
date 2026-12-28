@@ -131,7 +131,7 @@ class TestMilestone3Programmer(unittest.TestCase):
         self.assertEqual(profile.fpga_part, "xc7z020clg400-1")
         self.assertEqual(profile.programmer, "openFPGALoader")
         self.assertEqual(profile.programmer_board_id, "pynq_z2")
-        self.assertEqual([b["board_id"] for b in list_supported_boards()], ["pynq_z2"])
+        self.assertEqual([b["board_id"] for b in list_supported_boards()], ["lattice_ecp5_versa_01", "pynq_z2", "vicharak_shrike_lite_01"])
 
     def test_validate_real_blink_bitstream_and_sha256(self) -> None:
         self.assertTrue(BLINK_BIT.is_file(), f"Missing real bitstream: {BLINK_BIT}")

@@ -43,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gateway-id", default="gw-local-01", help="Gateway ID for --with-local-gateway (default: gw-local-01)")
     parser.add_argument("--gateway-token-file", default="data/gateway.token", help="Token file path for --with-local-gateway (default: data/gateway.token)")
     parser.add_argument("--gateway-data-dir", default="data", help="Gateway data dir for --with-local-gateway (default: data)")
+    parser.add_argument("--gateway-boards-config", default=None, help="Optional boards.json path forwarded to --with-local-gateway")
     parser.add_argument("--gateway-ca-cert", default=None, help="CA cert for --with-local-gateway (defaults to --tls-cert)")
     parser.add_argument("--gateway-heartbeat-interval", type=float, default=5.0, help="Heartbeat interval seconds for --with-local-gateway (default: 5.0)")
     return parser
@@ -58,6 +59,7 @@ def _build_gateway_cmd(
     gw_data_dir: Path,
     ca_cert: Optional[Path],
     heartbeat_interval: float,
+    boards_config: Optional[Path] = None,
 ) -> list[str]:
     """Build subprocess argv for an opt-in co-located gateway agent."""
     ws_scheme = "wss" if scheme == "https" else "ws"
@@ -82,6 +84,8 @@ def _build_gateway_cmd(
     ]
     if ca_cert is not None:
         cmd.extend(["--ca-cert", str(ca_cert)])
+    if boards_config is not None:
+        cmd.extend(["--boards-config", str(boards_config)])
     return cmd
 
 
@@ -230,6 +234,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             gw_data_dir=Path(args.gateway_data_dir),
             ca_cert=gw_ca,
             heartbeat_interval=args.gateway_heartbeat_interval,
+            boards_config=Path(args.gateway_boards_config) if args.gateway_boards_config else None,
         )
         print(f"Starting co-located gateway agent '{args.gateway_id}'...")
         gw_proc = subprocess.Popen(gw_cmd)

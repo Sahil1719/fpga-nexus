@@ -37,14 +37,19 @@ from common.bitstream import (
     DEFAULT_MAX_BITSTREAM_BYTES,
     BitstreamMetadata,
     BitstreamValidationError,
-    validate_bitstream_file,
+    validate_bitstream_for_board,
 )
 from common.boards import BoardProfile, UnsupportedBoardError, get_board_profile
 from gateway.config import GatewayConfig
 from gateway.hardware.detector import (
+    device_matches_profile,
+    find_mpremote_executable,
+    normalize_jtag_idcode,
     scan_hardware,
     validate_busdev_num,
     validate_ftdi_serial,
+    validate_misc_devices,
+    validate_serial_port,
 )
 from gateway.hardware.inventory import (
     BoardInstance,
@@ -76,6 +81,8 @@ NON_FAULT_ERROR_CODES = frozenset({
     "missing_sync_word",
     "missing_target_part",
     "fpga_part_mismatch",
+    "invalid_bitstream_size",
+    "unsupported_bitstream_validator",
     "board_busy",
     "cancelled",
     "job_cancelled",
@@ -249,6 +256,63 @@ def _default_command_runner(command: Sequence[str], timeout: int) -> CommandResu
         )
 
 
+def build_programming_command(
+    executable: str,
+    profile: BoardProfile,
+    resolved_bitstream_path: str,
+    *,
+    busdev_num: Optional[str] = None,
+    ftdi_serial: Optional[str] = None,
+) -> List[str]:
+    """Build the fixed, approved SRAM programming command vector for ``profile``.
+
+    Board-specific adapters:
+      - Xilinx PYNQ-Z2 (``programmer_board_id='pynq_z2'``):
+        ``openFPGALoader -b pynq_z2 [--busdev-num ...|--ftdi-serial ...] <file>``
+      - Lattice ECP5-5G Versa (``programmer_cable='ft2232'``, no built-in alias):
+        ``openFPGALoader -c ft2232 [--ftdi-channel N] [--freq Hz] [--file-type bit]
+        [--busdev-num ...|--ftdi-serial ...] <file>``
+    Flash flags (``-f``) are never emitted.
+    """
+    if profile.programming_mode != "sram":
+        raise ValueError(
+            f"Unsupported programming_mode '{profile.programming_mode}' for '{profile.board_id}'; only 'sram' is approved"
+        )
+    sel_busdev = validate_busdev_num(busdev_num)
+    sel_serial = validate_ftdi_serial(ftdi_serial)
+
+    cmd = [executable]
+    if profile.programmer_board_id:
+        cmd.extend(["-b", profile.programmer_board_id])
+    elif profile.programmer_cable:
+        cmd.extend(["-c", profile.programmer_cable])
+        if profile.ftdi_channel is not None:
+            cmd.extend(["--ftdi-channel", str(int(profile.ftdi_channel))])
+        if profile.programmer_freq_hz is not None:
+            cmd.extend(["--freq", str(int(profile.programmer_freq_hz))])
+        if profile.programmer_file_type:
+            cmd.extend(["--file-type", profile.programmer_file_type])
+    else:
+        raise ValueError(
+            f"Board profile '{profile.board_id}' defines neither programmer_board_id nor programmer_cable"
+        )
+
+    for spec in validate_misc_devices(getattr(profile, "jtag_misc_devices", ())):
+        cmd.extend(["--misc-device", spec])
+    if profile.jtag_index_chain is not None:
+        idx = int(profile.jtag_index_chain)
+        if idx < 0 or idx > 31:
+            raise ValueError(f"Invalid jtag_index_chain {idx} for '{profile.board_id}'")
+        cmd.extend(["--index-chain", str(idx)])
+
+    if sel_busdev:
+        cmd.extend(["--busdev-num", sel_busdev])
+    elif sel_serial:
+        cmd.extend(["--ftdi-serial", sel_serial])
+    cmd.append(resolved_bitstream_path)
+    return cmd
+
+
 def build_openfpgaloader_command(
     executable: str,
     profile: BoardProfile,
@@ -257,20 +321,129 @@ def build_openfpgaloader_command(
     busdev_num: Optional[str] = None,
     ftdi_serial: Optional[str] = None,
 ) -> List[str]:
-    """Build the fixed, approved argument list for ``openFPGALoader``."""
-    sel_busdev = validate_busdev_num(busdev_num)
-    sel_serial = validate_ftdi_serial(ftdi_serial)
-    cmd = [
+    """Backward-compatible wrapper around :func:`build_programming_command`."""
+    return build_programming_command(
         executable,
-        "-b",
-        profile.programmer_board_id,
+        profile,
+        resolved_bitstream_path,
+        busdev_num=busdev_num,
+        ftdi_serial=ftdi_serial,
+    )
+
+
+def build_shrike_mpremote_commands(
+    executable: str,
+    serial_port: str,
+    resolved_bitstream_path: str,
+    *,
+    remote_filename: str = "nexus_active.bin",
+) -> List[List[str]]:
+    """Build the two fixed, shell-free ``mpremote`` commands for Shrike-lite flashing."""
+    port = validate_serial_port(serial_port)
+    if not port:
+        raise ValueError("Shrike-lite programming requires a verified /dev/ttyACMx serial port")
+    if not remote_filename.endswith(".bin") or "/" in remote_filename or "\\" in remote_filename:
+        raise ValueError(f"Unsafe remote bitstream filename '{remote_filename}'")
+    return [
+        [executable, "connect", port, "cp", resolved_bitstream_path, f":{remote_filename}"],
+        [
+            executable,
+            "connect",
+            port,
+            "exec",
+            f"import shrike; shrike.flash('{remote_filename}'); print('SHRIKE_FLASH_OK')",
+        ],
     ]
-    if sel_busdev:
-        cmd.extend(["--busdev-num", sel_busdev])
-    elif sel_serial:
-        cmd.extend(["--ftdi-serial", sel_serial])
-    cmd.append(resolved_bitstream_path)
-    return cmd
+
+
+class XilinxOpenFPGALoaderAdapter:
+    """Programming adapter for Xilinx 7-series boards via openFPGALoader."""
+
+    def execute(self, programmer: "FPGAProgrammer", executable: str, profile: BoardProfile, bit_path: str, *, prog_busdev: Optional[str], sel_serial: Optional[str], timeout: int) -> Tuple[CommandResult, Dict[str, object]]:
+        cmd = build_programming_command(
+            executable, profile, bit_path,
+            busdev_num=prog_busdev,
+            ftdi_serial=None if prog_busdev else sel_serial,
+        )
+        res = programmer._command_runner(cmd, timeout)
+        meta: Dict[str, object] = {
+            "tool": profile.programmer,
+            "adapter": "xilinx_openfpgaloader",
+            "executable": executable,
+            "board_arg": profile.programmer_board_id or None,
+            "cable_arg": None,
+            "busdev_num": prog_busdev,
+            "ftdi_serial": None if prog_busdev else sel_serial,
+        }
+        return res, meta
+
+
+class LatticeECP5OpenFPGALoaderAdapter:
+    """Programming adapter for Lattice ECP5 boards via openFPGALoader (ft2232)."""
+
+    def execute(self, programmer: "FPGAProgrammer", executable: str, profile: BoardProfile, bit_path: str, *, prog_busdev: Optional[str], sel_serial: Optional[str], timeout: int) -> Tuple[CommandResult, Dict[str, object]]:
+        cmd = build_programming_command(
+            executable, profile, bit_path,
+            busdev_num=prog_busdev,
+            ftdi_serial=None if prog_busdev else sel_serial,
+        )
+        res = programmer._command_runner(cmd, timeout)
+        meta: Dict[str, object] = {
+            "tool": profile.programmer,
+            "adapter": "lattice_ecp5_openfpgaloader",
+            "executable": executable,
+            "board_arg": None,
+            "cable_arg": profile.programmer_cable,
+            "busdev_num": prog_busdev,
+            "ftdi_serial": None if prog_busdev else sel_serial,
+        }
+        return res, meta
+
+
+class ShrikeMpremoteAdapter:
+    """Programming adapter for Vicharak Shrike-lite (RP2040 MicroPython -> SLG47910V SPI)."""
+
+    def execute(self, programmer: "FPGAProgrammer", executable: str, profile: BoardProfile, bit_path: str, *, serial_port: Optional[str], timeout: int) -> Tuple[CommandResult, Dict[str, object]]:
+        if not serial_port:
+            return (
+                CommandResult(returncode=-1, stdout="", stderr="No verified /dev/ttyACMx serial port for Shrike-lite"),
+                {"tool": profile.programmer, "adapter": "shrike_mpremote", "executable": executable, "serial_port": None},
+            )
+        cmds = build_shrike_mpremote_commands(executable, serial_port, bit_path)
+        t_start = time.monotonic()
+        step1 = programmer._command_runner(cmds[0], timeout)
+        if step1.timed_out or step1.returncode != 0:
+            return step1, {
+                "tool": profile.programmer,
+                "adapter": "shrike_mpremote",
+                "executable": executable,
+                "serial_port": serial_port,
+                "stage": "copy_bitstream",
+            }
+        elapsed = time.monotonic() - t_start
+        rem_timeout = max(1, int(timeout - elapsed))
+        step2 = programmer._command_runner(cmds[1], rem_timeout)
+        combined_out = "\n".join(p for p in (f"[cp] {step1.stdout.strip()}".strip(), f"[flash] {step2.stdout.strip()}".strip()) if p and p not in ("[cp]", "[flash]"))
+        combined_err = "\n".join(p for p in (step1.stderr.strip(), step2.stderr.strip()) if p)
+        rc = step2.returncode
+        if not step2.timed_out and rc == 0 and "SHRIKE_FLASH_OK" not in (step2.stdout or ""):
+            rc = -2
+            combined_err = (combined_err + "\n" if combined_err else "") + "shrike.flash() did not emit completion marker"
+        return (
+            CommandResult(returncode=rc, stdout=combined_out, stderr=combined_err, timed_out=step2.timed_out),
+            {
+                "tool": profile.programmer,
+                "adapter": "shrike_mpremote",
+                "executable": executable,
+                "serial_port": serial_port,
+                "stage": "flash_fpga",
+            },
+        )
+
+
+_XILINX_ADAPTER = XilinxOpenFPGALoaderAdapter()
+_ECP5_ADAPTER = LatticeECP5OpenFPGALoaderAdapter()
+_SHRIKE_ADAPTER = ShrikeMpremoteAdapter()
 
 
 class FPGAProgrammer:
@@ -289,6 +462,7 @@ class FPGAProgrammer:
         command_runner: Callable[[Sequence[str], int], CommandResult] = _default_command_runner,
         executable_finder: Callable[[str], Optional[str]] = shutil.which,
         board_inventory: Optional[Dict[str, BoardInstance]] = None,
+        board_resolver: Optional[Callable[[str], Optional[BoardInstance]]] = None,
     ) -> None:
         cfg = config or GatewayConfig()
         if board_inventory is not None:
@@ -297,6 +471,7 @@ class FPGAProgrammer:
             self.inventory = load_board_inventory(cfg.boards_config_path)
         else:
             self.inventory = default_board_inventory()
+        self._board_resolver = board_resolver
         self.allowed_dirs = tuple(allowed_dirs) if allowed_dirs is not None else cfg.allowed_bitstream_dirs
         self.max_bitstream_bytes = (
             max_bitstream_bytes if max_bitstream_bytes is not None else cfg.max_bitstream_bytes
@@ -346,7 +521,9 @@ class FPGAProgrammer:
 
     def _resolve_board(self, board_id: str) -> Tuple[str, BoardProfile, Optional[str], Optional[str]]:
         key = (board_id or "").strip().lower()
-        inst = self.inventory.get(key)
+        inst = self._board_resolver(key) if self._board_resolver is not None else None
+        if inst is None:
+            inst = self.inventory.get(key)
         if inst is not None:
             return inst.board_id, inst.profile, inst.usb_path, inst.ftdi_serial
         prof = get_board_profile(board_id)
@@ -376,9 +553,7 @@ class FPGAProgrammer:
         devices = usb.get("devices") if isinstance(usb.get("devices"), list) else []
         matching_usb = [
             d for d in devices
-            if isinstance(d, dict)
-            and str(d.get("vendor_id", "")).lower() == profile.usb_vid.lower()
-            and str(d.get("product_id", "")).lower() == profile.usb_pid.lower()
+            if device_matches_profile(d, profile)
             and (not usb_path or d.get("usb_path") == usb_path)
             and (not ftdi_serial or d.get("ftdi_serial") == ftdi_serial)
             and (not busdev_num or d.get("busdev_num") == busdev_num)
@@ -407,6 +582,15 @@ class FPGAProgrammer:
                 "jtag_model_mismatch",
                 f"Detected JTAG FPGA '{detected_model or 'unknown'}' does not match "
                 f"expected '{profile.jtag_model}' for board '{label}'",
+            )
+
+        exp_idcode = normalize_jtag_idcode(profile.jtag_idcode)
+        det_idcode = normalize_jtag_idcode(jtag.get("idcode")) if jtag.get("idcode") else None
+        if exp_idcode and det_idcode and det_idcode != exp_idcode:
+            return (
+                False,
+                "jtag_idcode_mismatch",
+                f"Detected JTAG IDCODE '{det_idcode}' does not match expected '{exp_idcode}' for board '{label}'",
             )
 
         return (True, None, None)
@@ -445,12 +629,13 @@ class FPGAProgrammer:
         }
 
     def validate_only(self, request: ProgrammingRequest) -> Dict[str, object]:
-        """Validate board profile, path safety, SHA-256, and Xilinx .bit header without programming."""
+        """Validate board profile, path safety, SHA-256, and board-family bitstream format."""
         started = datetime.now(timezone.utc).isoformat()
-        profile = get_board_profile(request.board_id)
-        meta = validate_bitstream_file(
+        resolved_bid, profile, _usb_path, _serial = self._resolve_board(request.board_id)
+        meta = validate_bitstream_for_board(
             request.bitstream_path,
             self.allowed_dirs,
+            board_profile=profile,
             expected_fpga_part=profile.fpga_part,
             expected_sha256=request.expected_sha256,
             max_bytes=self.max_bitstream_bytes,
@@ -459,7 +644,7 @@ class FPGAProgrammer:
             "application": APPLICATION_NAME,
             "timestamp": started,
             "valid": True,
-            "board_id": profile.board_id,
+            "board_id": resolved_bid,
             "fpga_part": profile.fpga_part,
             "bitstream": meta.to_dict(),
         }
@@ -511,7 +696,7 @@ class FPGAProgrammer:
         timeout = (
             request.timeout_seconds
             if request.timeout_seconds is not None
-            else self.default_timeout_seconds
+            else (profile.default_timeout_seconds or self.default_timeout_seconds)
         )
         if not isinstance(timeout, int) or timeout <= 0 or timeout > 600:
             return finalize(
@@ -520,11 +705,12 @@ class FPGAProgrammer:
                 f"timeout_seconds must be an integer between 1 and 600 (got {timeout!r})",
             )
 
-        # 3. Bitstream path, size, SHA-256, header, sync word, and target part validation.
+        # 3. Bitstream path, size, SHA-256, board-family header/IDCODE, and target part validation.
         try:
-            bit_meta = validate_bitstream_file(
+            bit_meta = validate_bitstream_for_board(
                 request.bitstream_path,
                 self.allowed_dirs,
+                board_profile=profile,
                 expected_fpga_part=profile.fpga_part,
                 expected_sha256=request.expected_sha256,
                 max_bytes=self.max_bitstream_bytes,
@@ -546,16 +732,23 @@ class FPGAProgrammer:
         try:
             with acquire_board_lock(resolved_bid, self.locks_dir):
                 # 5. Locate approved programmer executable.
-                executable = self._executable_finder(profile.programmer)
+                if profile.programmer_kind == "shrike_mpremote":
+                    executable = (
+                        self._executable_finder(profile.programmer)
+                        if self._executable_finder is not shutil.which
+                        else find_mpremote_executable(profile.programmer_executable)
+                    )
+                else:
+                    executable = self._executable_finder(profile.programmer)
                 if not executable:
                     return finalize(
                         JobStatus.FAILED,
                         "programmer_not_found",
-                        f"Approved programmer executable '{profile.programmer}' not found in PATH",
+                        f"Approved programmer executable '{profile.programmer}' not found",
                     )
 
-                # 6. Check live hardware detection (USB + JTAG + FPGA model match).
-                scan_result = self._invoke_scanner(sel_busdev, sel_serial, sel_usb_path)
+                # 6. Check live hardware detection (USB + JTAG or USB-CDC MicroPython probe).
+                scan_result = self._invoke_scanner(sel_busdev, sel_serial, sel_usb_path, profile=profile)
                 response["hardware_detection"] = scan_result
                 hw_ok, hw_code, hw_msg = self._check_hardware_compatibility(
                     profile,
@@ -568,34 +761,43 @@ class FPGAProgrammer:
                 if not hw_ok:
                     return finalize(JobStatus.FAILED, hw_code, hw_msg)
 
-                # Resolve physical usb_path to current BBB:DDD when pinning by port path.
+                # Resolve single verified USB device's live busdev_num / serial_port.
                 prog_busdev = sel_busdev
-                if sel_usb_path and not prog_busdev:
-                    usb_devs = (scan_result.get("usb") or {}).get("devices") if isinstance(scan_result.get("usb"), dict) else []
-                    if isinstance(usb_devs, list):
-                        matched = [
-                            d for d in usb_devs
-                            if isinstance(d, dict) and d.get("usb_path") == sel_usb_path and d.get("busdev_num")
-                        ]
-                        if len(matched) == 1:
+                prog_serial_port: Optional[str] = None
+                usb_devs = (scan_result.get("usb") or {}).get("devices") if isinstance(scan_result.get("usb"), dict) else []
+                if isinstance(usb_devs, list):
+                    matched = [
+                        d for d in usb_devs
+                        if device_matches_profile(d, profile)
+                        and (not sel_usb_path or d.get("usb_path") == sel_usb_path)
+                        and (not sel_serial or d.get("ftdi_serial") == sel_serial)
+                        and (not sel_busdev or d.get("busdev_num") == sel_busdev)
+                    ]
+                    if len(matched) == 1:
+                        if not prog_busdev and matched[0].get("busdev_num"):
                             prog_busdev = str(matched[0]["busdev_num"])
+                        if matched[0].get("serial_port"):
+                            prog_serial_port = str(matched[0]["serial_port"])
 
-                # 7. Invoke approved command vector with shell=False.
-                cmd = build_openfpgaloader_command(
-                    executable,
-                    profile,
-                    bit_meta.path,
-                    busdev_num=prog_busdev,
-                    ftdi_serial=None if prog_busdev else sel_serial,
-                )
+                # 7. Dispatch to board-family programming adapter (shell=False).
                 record_state(JobStatus.PROGRAMMING, f"Executing {profile.programmer} ({profile.programming_mode})")
-                proc_result = self._command_runner(cmd, timeout)
+                if profile.programmer_kind == "shrike_mpremote":
+                    proc_result, adapter_meta = _SHRIKE_ADAPTER.execute(
+                        self, executable, profile, bit_meta.path,
+                        serial_port=prog_serial_port, timeout=timeout,
+                    )
+                elif profile.family.lower() == "ecp5":
+                    proc_result, adapter_meta = _ECP5_ADAPTER.execute(
+                        self, executable, profile, bit_meta.path,
+                        prog_busdev=prog_busdev, sel_serial=sel_serial, timeout=timeout,
+                    )
+                else:
+                    proc_result, adapter_meta = _XILINX_ADAPTER.execute(
+                        self, executable, profile, bit_meta.path,
+                        prog_busdev=prog_busdev, sel_serial=sel_serial, timeout=timeout,
+                    )
                 response["programming"] = {
-                    "tool": profile.programmer,
-                    "executable": executable,
-                    "board_arg": profile.programmer_board_id,
-                    "busdev_num": prog_busdev,
-                    "ftdi_serial": None if prog_busdev else sel_serial,
+                    **adapter_meta,
                     "usb_path": sel_usb_path,
                     "return_code": proc_result.returncode,
                     "timed_out": proc_result.timed_out,
@@ -630,19 +832,22 @@ class FPGAProgrammer:
         busdev_num: Optional[str],
         ftdi_serial: Optional[str],
         usb_path: Optional[str],
+        profile: Optional[BoardProfile] = None,
     ) -> Dict[str, object]:
-        if not (busdev_num or ftdi_serial or usb_path):
+        if not (busdev_num or ftdi_serial or usb_path or profile is not None):
             return self._hardware_scanner()
         try:
             sig = inspect.signature(self._hardware_scanner)
             params = sig.parameters
             kwargs: Dict[str, object] = {}
-            if "busdev_num" in params:
+            if busdev_num and "busdev_num" in params:
                 kwargs["busdev_num"] = busdev_num
-            if "ftdi_serial" in params:
+            if ftdi_serial and "ftdi_serial" in params:
                 kwargs["ftdi_serial"] = ftdi_serial
-            if "usb_path" in params:
+            if usb_path and "usb_path" in params:
                 kwargs["usb_path"] = usb_path
+            if profile is not None and "profile" in params:
+                kwargs["profile"] = profile
             if kwargs:
                 return self._hardware_scanner(**kwargs)  # type: ignore[call-arg]
         except (TypeError, ValueError):

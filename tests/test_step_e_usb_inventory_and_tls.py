@@ -26,13 +26,16 @@ from common.security import (
     is_loopback_host,
 )
 from gateway.config import GatewayConfig
+from gateway.hardware import detector as gw_detector
 from gateway.hardware.inventory import load_board_inventory, validate_usb_path
 from gateway.services.board_manager import BoardManager
 from gateway.services.job_manager import GatewayJobManager
 from gateway.services.programmer import CommandResult, FPGAProgrammer, ProgrammingRequest
 from gateway.services.remote_client import GatewayRemoteClient
+from host.client import NexusHostClient
 from server.app import NexusServer
 from server.db import CentralStore
+from unittest.mock import patch
 
 
 def _make_fake_bit() -> bytes:
@@ -222,6 +225,221 @@ class TestStepEUSBInventoryAndTLS(unittest.TestCase):
             srv.server_close()
             t.join(timeout=3)
             store.close()
+
+    def test_scan_hardware_does_not_probe_jtag_unscoped_on_selector_miss(self) -> None:
+        jtag_calls = []
+        with patch.object(
+            gw_detector,
+            "detect_usb",
+            return_value={
+                "detected": False,
+                "devices": [],
+                "selector": {"usb_path": "pci-0000:00:14.0-usb-0:8"},
+            },
+        ), patch.object(
+            gw_detector,
+            "detect_jtag",
+            side_effect=lambda **kw: (jtag_calls.append(kw), {"detected": True, "fpga_model": "xc7z020"})[1],
+        ):
+            res = gw_detector.scan_hardware(usb_path="pci-0000:00:14.0-usb-0:8")
+        self.assertEqual(jtag_calls, [])
+        self.assertFalse(res["jtag"]["detected"])
+        self.assertEqual(res["hardware_status"], "not_ready")
+
+        # Ambiguous unpinned multi-device scan also skips unscoped JTAG probing.
+        with patch.object(
+            gw_detector,
+            "detect_usb",
+            return_value={
+                "detected": True,
+                "devices": [
+                    {"vendor_id": "0403", "product_id": "6010", "busdev_num": "001:010", "usb_path": "pci-0000:00:14.0-usb-0:8"},
+                    {"vendor_id": "0403", "product_id": "6010", "busdev_num": "001:011", "usb_path": "pci-0000:00:14.0-usb-0:10"},
+                ],
+                "selector": None,
+            },
+        ), patch.object(
+            gw_detector,
+            "detect_jtag",
+            side_effect=lambda **kw: (jtag_calls.append(kw), {"detected": True, "fpga_model": "xc7z020"})[1],
+        ):
+            res_amb = gw_detector.scan_hardware()
+        self.assertEqual(jtag_calls, [])
+        self.assertFalse(res_amb["jtag"]["detected"])
+
+    def test_auto_discover_two_shared_serial_boards_and_project_programming(self) -> None:
+        dev_a = {
+            "vendor_id": "0403", "product_id": "6010",
+            "bus": "001", "device": "010", "busdev_num": "001:010",
+            "usb_path": "pci-0000:00:14.0-usb-0:8",
+            "ftdi_serial": "1234-tul", "shared_factory_serial": True,
+        }
+        dev_b = {
+            "vendor_id": "0403", "product_id": "6010",
+            "bus": "001", "device": "011", "busdev_num": "001:011",
+            "usb_path": "pci-0000:00:14.0-usb-0:10",
+            "ftdi_serial": "1234-tul", "shared_factory_serial": True,
+        }
+        active = {"devs": [dev_a]}
+
+        def _dyn_scan(*, busdev_num=None, ftdi_serial=None, usb_path=None):
+            devs = [
+                d for d in active["devs"]
+                if (not usb_path or d["usb_path"] == usb_path)
+                and (not busdev_num or d["busdev_num"] == busdev_num)
+                and (not ftdi_serial or d["ftdi_serial"] == ftdi_serial)
+            ]
+            return {
+                "usb": {"detected": bool(devs), "devices": devs},
+                "jtag": {"detected": len(devs) == 1, "fpga_model": "xc7z020" if len(devs) == 1 else None},
+                "hardware_status": "ready" if len(devs) == 1 else "not_ready",
+            }
+
+        cfg = GatewayConfig.from_data_dir(self.root / "gw_auto", gateway_id="gw-auto")
+        cfg.ensure_dirs()
+        seen_cmds = []
+        bm = BoardManager(
+            config=cfg,
+            hardware_scanner=_dyn_scan,
+            usb_detector=lambda: {"detected": bool(active["devs"]), "devices": list(active["devs"])},
+        )
+        prog = FPGAProgrammer(
+            config=cfg,
+            hardware_scanner=_dyn_scan,
+            executable_finder=lambda _n: "/usr/bin/openFPGALoader",
+            command_runner=lambda cmd, _t: (seen_cmds.append(list(cmd)), CommandResult(0, "ok", ""))[1],
+            board_inventory=bm.inventory,
+            board_resolver=bm.get_instance,
+        )
+        jm = GatewayJobManager(config=cfg, programmer=prog)
+        try:
+            # 1. Start with one PYNQ board powered on (Lattice stays unattached).
+            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "pynq_z2", "vicharak_shrike_lite_01"])
+            st1 = bm.refresh_hardware("pynq_z2")
+            self.assertEqual(st1["availability"], "available")
+            self.assertEqual(st1["usb_identity"]["usb_path"], dev_a["usb_path"])
+
+            # Reserve board 1 before board 2 turns on.
+            bm.reserve_board("pynq_z2", "alice", ttl_seconds=300)
+
+            # 2. Turn on second identical PYNQ-Z2 (same 1234-tul serial, different USB port).
+            active["devs"] = [dev_a, dev_b]
+            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "pynq_z2", "pynq_z2_slot2", "vicharak_shrike_lite_01"])
+            s_a = bm.refresh_hardware("pynq_z2")
+            s_b = bm.refresh_hardware("pynq_z2_slot2")
+            self.assertEqual(s_a["availability"], "reserved")
+            self.assertEqual(s_a["usb_identity"]["usb_path"], dev_a["usb_path"])
+            self.assertEqual(s_b["availability"], "available")
+            self.assertEqual(s_b["usb_identity"]["usb_path"], dev_b["usb_path"])
+
+            # 3. JobManager must accept pynq_z2_slot2 and target dev_b's busdev_num.
+            bit_slot2 = cfg.jobs_dir / "slot2.bit"
+            bit_slot2.write_bytes(_make_fake_bit())
+            job = jm.submit_job(
+                "pynq_z2_slot2",
+                str(bit_slot2),
+                metadata={"usb_path": dev_b["usb_path"]},
+            )
+            self.assertEqual(job["board_id"], "pynq_z2_slot2")
+            self.assertEqual(job["status"], "queued")
+            done = jm.process_next("pynq_z2_slot2")
+            self.assertEqual(done["status"], "programmed")
+            self.assertIn("--busdev-num", seen_cmds[0])
+            self.assertIn("001:011", seen_cmds[0])
+
+            # 4. Turning board 1 off keeps board 2 available on its own slot.
+            active["devs"] = [dev_b]
+            bm.discover_usb_boards()
+            self.assertEqual(bm.refresh_hardware("pynq_z2")["availability"], "unavailable")
+            self.assertEqual(bm.refresh_hardware("pynq_z2_slot2")["availability"], "available")
+        finally:
+            jm.close()
+            bm.close()
+
+        # 5. Server allows programming a pynq_z2 project onto pynq_z2_slot2 (matching profile_id & fpga_part).
+        cert, key = self.root / "srv.crt", self.root / "srv.key"
+        generate_self_signed_tls_cert(cert, key, hostname="127.0.0.1")
+        store = CentralStore(self.root / "srv.db", self.root / "srv_bs")
+        store.provision_gateway("gw-multi", "Multi GW")
+        store.mark_gateway_online("gw-multi")
+        store.upsert_board_status(
+            "gw-multi",
+            {
+                "board_id": "pynq_z2_slot2",
+                "display_name": "Digilent / TUL PYNQ-Z2 #2",
+                "fpga_part": "xc7z020clg400-1",
+                "usb_detected": True,
+                "jtag_detected": True,
+                "hardware_detected": True,
+                "detected_fpga_model": "xc7z020",
+                "operational_status": "operational",
+                "programming_state": "idle",
+                "last_scan_at": datetime.now(timezone.utc).isoformat(),
+                "usb_identity": dev_b,
+            },
+        )
+        srv = NexusServer(("127.0.0.1", 0), store, tls_cert=cert, tls_key=key)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            cli = NexusHostClient(f"https://127.0.0.1:{srv.server_address[1]}", ca_cert=cert)
+            cli.register_user("alice", "AlicePass!123")
+            cli.login("alice", "AlicePass!123")
+            boards = cli.list_boards()
+            self.assertEqual(boards[0]["board_id"], "pynq_z2_slot2")
+            self.assertEqual(boards[0]["profile_id"], "pynq_z2")
+            self.assertEqual(boards[0]["availability"], "available")
+            cli.reserve_board("pynq_z2_slot2", ttl_seconds=300)
+            proj = cli._request_json(
+                "POST",
+                "/api/v1/projects",
+                body={"name": "Blink", "board_id": "pynq_z2"},
+            )["project"]
+            import hashlib
+            bit_bytes = _make_fake_bit()
+            sha = hashlib.sha256(bit_bytes).hexdigest()
+            ctx = ssl.create_default_context(cafile=str(cert))
+            req = urllib.request.Request(
+                f"https://127.0.0.1:{srv.server_address[1]}/api/v1/jobs",
+                data=bit_bytes,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {cli.token}",
+                    "X-Board-Id": "pynq_z2_slot2",
+                    "X-Project-Id": proj["project_id"],
+                    "X-Filename": "blink.bit",
+                    "X-Bitstream-SHA256": sha,
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
+                self.assertEqual(resp.status, 202)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["job"]["board_id"], "pynq_z2_slot2")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+            store.close()
+
+    def test_auto_discover_missing_or_duplicate_usb_path_still_fails_closed(self) -> None:
+        dup_devs = [
+            {"vendor_id": "0403", "product_id": "6010", "busdev_num": "001:010", "usb_path": "pci-0000:00:14.0-usb-0:8"},
+            {"vendor_id": "0403", "product_id": "6010", "busdev_num": "001:011", "usb_path": "pci-0000:00:14.0-usb-0:8"},
+        ]
+        cfg = GatewayConfig.from_data_dir(self.root / "gw_dup", gateway_id="gw-dup")
+        bm = BoardManager(
+            config=cfg,
+            hardware_scanner=lambda: {"usb": {"detected": True, "devices": dup_devs}, "jtag": {"detected": False}},
+            usb_detector=lambda: {"detected": True, "devices": dup_devs},
+        )
+        try:
+            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "pynq_z2", "vicharak_shrike_lite_01"])
+            st = bm.refresh_hardware("pynq_z2")
+            self.assertEqual(st["availability"], "unavailable")
+            self.assertEqual(st["error_state"]["code"], "ambiguous_usb_device")
+        finally:
+            bm.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,55 @@
+# Verified against Lattice ECP5-5G Versa User Guide (EB103),
+# prjtrellis examples/versa5g/versa.lpf, and litex-boards lattice_versa_ecp5.py
+LOCATE COMP "clk" SITE "P3";
+IOBUF PORT "clk" IO_TYPE=LVDS;
+FREQUENCY PORT "clk" 100 MHZ;
+
+LOCATE COMP "led[0]" SITE "E16"; # D25 (Yellow)
+LOCATE COMP "led[1]" SITE "D17"; # D24 (Yellow)
+LOCATE COMP "led[2]" SITE "D18"; # D22 (Green)
+LOCATE COMP "led[3]" SITE "E18"; # D21 (Green)
+LOCATE COMP "led[4]" SITE "F17"; # D26 (Red)
+LOCATE COMP "led[5]" SITE "F18"; # D27 (Red)
+LOCATE COMP "led[6]" SITE "E17"; # D28 (Red)
+LOCATE COMP "led[7]" SITE "F16"; # D29 (Red)
+
+IOBUF PORT "led[0]" IO_TYPE=LVCMOS25;
+IOBUF PORT "led[1]" IO_TYPE=LVCMOS25;
+IOBUF PORT "led[2]" IO_TYPE=LVCMOS25;
+IOBUF PORT "led[3]" IO_TYPE=LVCMOS25;
+IOBUF PORT "led[4]" IO_TYPE=LVCMOS25;
+IOBUF PORT "led[5]" IO_TYPE=LVCMOS25;
+IOBUF PORT "led[6]" IO_TYPE=LVCMOS25;
+IOBUF PORT "led[7]" IO_TYPE=LVCMOS25;
+
+LOCATE COMP "disp[0]"  SITE "M20"; # a
+LOCATE COMP "disp[1]"  SITE "L18"; # b
+LOCATE COMP "disp[2]"  SITE "M19"; # c
+LOCATE COMP "disp[3]"  SITE "L16"; # d
+LOCATE COMP "disp[4]"  SITE "L17"; # e
+LOCATE COMP "disp[5]"  SITE "M18"; # f
+LOCATE COMP "disp[6]"  SITE "N16"; # g
+LOCATE COMP "disp[7]"  SITE "M17"; # h
+LOCATE COMP "disp[8]"  SITE "N18"; # j
+LOCATE COMP "disp[9]"  SITE "P17"; # k
+LOCATE COMP "disp[10]" SITE "N17"; # l
+LOCATE COMP "disp[11]" SITE "P16"; # m
+LOCATE COMP "disp[12]" SITE "R16"; # n
+LOCATE COMP "disp[13]" SITE "R17"; # p
+LOCATE COMP "dp"       SITE "U1";  # decimal point
+
+IOBUF PORT "disp[0]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[1]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[2]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[3]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[4]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[5]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[6]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[7]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[8]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[9]"  IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[10]" IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[11]" IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[12]" IO_TYPE=LVCMOS25;
+IOBUF PORT "disp[13]" IO_TYPE=LVCMOS25;
+IOBUF PORT "dp"       IO_TYPE=LVCMOS25;

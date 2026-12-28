@@ -18,11 +18,34 @@ import os
 import struct
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 XILINX_BIT_HEADER_PREFIX = bytes.fromhex("00090ff00ff00ff00ff0000001")
 XILINX_SYNC_WORD = b"\xaa\x99\x55\x66"
-DEFAULT_MAX_BITSTREAM_BYTES = 64 * 1024 * 1024  # 64 MiB generous upper bound for 7-series
+ECP5_PREAMBLE = b"\xbd\xb3"
+ECP5_VERIFY_ID_CMD = b"\xe2\x00\x00\x00"
+ECP5_PROG_DONE_CMD = b"\x5e\x00\x00\x00"
+ECP5_RESET_CRC_CMD = b"\x3b\x00\x00\x00"
+ECP5_MIN_BITSTREAM_BYTES = 1024
+# Verified across 5 official vicharak-in/shrike SLG47910V ForgeFPGA .bin bitstreams.
+FORGEFPGA_SLG47910_SIZE_BYTES = 46408
+FORGEFPGA_SLG47910_ZERO_PREFIX_LEN = 1280
+FORGEFPGA_SLG47910_SYNC_MAGIC = b"\xaa\x22\xff\x11"
+FORGEFPGA_SLG47910_TAIL_OFFSET = 46349
+FORGEFPGA_SLG47910_TAIL_MAGIC = b"\x55\x00\xd5\x00\xff\x00\xff\x00\xaa\x00\x2a"
+# Verified IDCODEs from openFPGALoader --list-fpga for ECP5 / ECP5-5G devices.
+ECP5_IDCODE_TO_PART: Dict[int, str] = {
+    0x41111043: "LFE5U-25F",
+    0x41112043: "LFE5U-45F",
+    0x41113043: "LFE5U-85F",
+    0x01111043: "LFE5UM-25F",
+    0x01112043: "LFE5UM-45F",
+    0x01113043: "LFE5UM-85F",
+    0x81111043: "LFE5UM5G-25F",
+    0x81112043: "LFE5UM5G-45F",
+    0x81113043: "LFE5UM5G-85F",
+}
+DEFAULT_MAX_BITSTREAM_BYTES = 64 * 1024 * 1024  # 64 MiB generous upper bound
 DEFAULT_ALLOWED_EXTENSIONS = (".bit",)
 
 
@@ -49,6 +72,9 @@ class BitstreamMetadata:
     build_time: Optional[str]
     data_length_bytes: Optional[int]
     sync_word_offset: int
+    bitstream_format: str = "xilinx_7series_bit"
+    jtag_idcode: Optional[str] = None
+    compressed: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -393,3 +419,401 @@ def _parse_xilinx_bit_header_from_prefix(prefix: bytes, total_size: int) -> Dict
         "data_length_bytes": data_length,
         "sync_word_offset": payload_offset + sync_rel,
     }
+
+
+def _normalize_idcode_int(raw: Optional[str]) -> Optional[int]:
+    if not raw or not str(raw).strip():
+        return None
+    s = str(raw).strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    try:
+        return int(s, 16)
+    except ValueError:
+        return None
+
+
+def parse_ecp5_bit_header(prefix: bytes, tail: bytes, total_size: int) -> Dict[str, object]:
+    """Parse Lattice ECP5 ``ecppack`` / Diamond ``.bit`` preamble, IDCODE, and termination.
+
+    Verified against real ``ecppack 1.4-94-g8e1feb3`` outputs (both uncompressed and
+    ``--compress``) for ``LFE5UM5G-45F-8CABGA381``:
+      - Optional comment block: ``0xFF 0x00`` + NUL-separated ASCII metadata (e.g.
+        ``Part: LFE5UM5G-45F-8CABGA381\\x00``) + ``0xFF`` padding
+      - 2-byte preamble: ``0xBD 0xB3``
+      - Dummy bytes (typically ``0xFF 0xFF 0xFF 0xFF``) + ``0x3B 00 00 00`` (``LSC_RESET_CRC``)
+      - ``0xE2 00 00 00`` (``VERIFY_ID``) + 4-byte big-endian JTAG IDCODE (e.g. ``0x81112043``)
+      - Trailing ``0x5E 00 00 00`` (``LSC_PROG_DONE``) before final ``0xFF`` padding
+    """
+    if prefix.startswith(XILINX_BIT_HEADER_PREFIX):
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "File has a Xilinx .bit header and is not compatible with Lattice ECP5 boards",
+        )
+    if total_size < ECP5_MIN_BITSTREAM_BYTES:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            f"File is too short ({total_size} bytes) to be a valid Lattice ECP5 .bit bitstream",
+        )
+
+    part_comment: Optional[str] = None
+    comments: List[str] = []
+    if prefix.startswith(b"\xff\x00"):
+        end_hdr = prefix.find(b"\x00\xff", 2)
+        if end_hdr != -1:
+            raw_hdr = prefix[2:end_hdr]
+            for chunk in raw_hdr.split(b"\x00"):
+                txt = chunk.decode("ascii", errors="replace").strip()
+                if not txt:
+                    continue
+                comments.append(txt)
+                if txt.lower().startswith("part:"):
+                    part_comment = txt.split(":", 1)[1].strip() or None
+
+    preamble_offset = prefix.find(ECP5_PREAMBLE, 0, min(len(prefix), 4096))
+    if preamble_offset == -1:
+        raise BitstreamValidationError(
+            "missing_sync_word",
+            "Lattice ECP5 preamble (0xBDB3) not found in bitstream header",
+        )
+
+    cmd_window = prefix[preamble_offset + 2 : preamble_offset + 514]
+    verify_idx = cmd_window.find(ECP5_VERIFY_ID_CMD)
+    if verify_idx == -1 or verify_idx + 8 > len(cmd_window):
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "Lattice ECP5 VERIFY_ID (0xE2000000) command and IDCODE not found after preamble",
+        )
+    idcode_int = struct.unpack(">I", cmd_window[verify_idx + 4 : verify_idx + 8])[0]
+    idcode_hex = f"0x{idcode_int:08x}"
+    if idcode_int == 0 or idcode_int == 0xFFFFFFFF:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            f"Invalid Lattice ECP5 IDCODE '{idcode_hex}' in VERIFY_ID command",
+        )
+
+    # Confirm an expected ECP5 bitstream programming command appears right after VERIFY_ID
+    # (0x46 LSC_INIT_ADDRESS, 0x82 LSC_PROG_INCR_RTI, 0xB8 LSC_PROG_INCR_CMP, 0x02 COMP_DIC).
+    after_id = cmd_window[verify_idx + 8 : verify_idx + 128]
+    has_init = b"\x46\x00\x00\x00" in after_id
+    has_comp = b"\x02\x00\x00\x00" in after_id or b"\xb8" in after_id
+    has_incr = b"\x82" in after_id
+    if not (has_init or has_comp or has_incr):
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "Malformed Lattice ECP5 command stream after VERIFY_ID",
+        )
+
+    if ECP5_PROG_DONE_CMD not in tail:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "Lattice ECP5 bitstream is missing trailing LSC_PROG_DONE (0x5E000000) command (file may be truncated)",
+        )
+
+    inferred_part = ECP5_IDCODE_TO_PART.get(idcode_int)
+    target_part = part_comment or inferred_part
+    return {
+        "design_info": "; ".join(comments) if comments else None,
+        "target_part": target_part,
+        "idcode_int": idcode_int,
+        "idcode_hex": idcode_hex,
+        "inferred_part": inferred_part,
+        "part_comment": part_comment,
+        "compressed": bool(b"\x02\x00\x00\x00" in after_id),
+        "sync_word_offset": preamble_offset,
+    }
+
+
+def validate_ecp5_bitstream_file(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[Path],
+    *,
+    expected_fpga_part: Optional[str] = None,
+    expected_jtag_idcode: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_BITSTREAM_BYTES,
+    allowed_extensions: Iterable[str] = (".bit",),
+) -> BitstreamMetadata:
+    """Validate path, size, SHA-256, ECP5 preamble/IDCODE/DONE marker, and device compatibility."""
+    resolved = validate_safe_path(
+        raw_path,
+        allowed_dirs,
+        allowed_extensions=allowed_extensions,
+        must_exist=True,
+    )
+
+    try:
+        st = os.stat(resolved)
+    except OSError as exc:
+        raise BitstreamValidationError(
+            "stat_failed", f"Unable to inspect bitstream file '{resolved.name}': {exc}"
+        ) from exc
+
+    if st.st_size <= 0:
+        raise BitstreamValidationError(
+            "empty_bitstream", f"Bitstream file is empty: {resolved.name}"
+        )
+    if st.st_size > max_bytes:
+        raise BitstreamValidationError(
+            "file_too_large",
+            f"Bitstream size {st.st_size} bytes exceeds limit of {max_bytes} bytes",
+        )
+
+    sha256 = compute_sha256_file(resolved)
+    if expected_sha256 is not None:
+        exp = expected_sha256.strip().lower()
+        if len(exp) != 64 or any(c not in "0123456789abcdef" for c in exp):
+            raise BitstreamValidationError(
+                "invalid_expected_sha256", "expected_sha256 must be a 64-character hex digest"
+            )
+        if not hmac.compare_digest(sha256, exp):
+            raise BitstreamValidationError(
+                "sha256_mismatch",
+                f"SHA-256 mismatch: expected {exp}, computed {sha256}",
+            )
+
+    with resolved.open("rb") as fh:
+        prefix = fh.read(min(st.st_size, 4096))
+        if st.st_size > 128:
+            fh.seek(st.st_size - 128)
+            tail = fh.read(128)
+        else:
+            tail = prefix
+
+    hdr = parse_ecp5_bit_header(prefix, tail, total_size=st.st_size)
+
+    exp_id_int = _normalize_idcode_int(expected_jtag_idcode)
+    if exp_id_int is not None and hdr["idcode_int"] != exp_id_int:
+        det_part = hdr["inferred_part"] or hdr["idcode_hex"]
+        raise BitstreamValidationError(
+            "fpga_part_mismatch",
+            f"ECP5 bitstream IDCODE {hdr['idcode_hex']} ({det_part}) does not match "
+            f"expected board IDCODE 0x{exp_id_int:08x} ({expected_fpga_part or 'target'})",
+        )
+
+    if expected_fpga_part is not None:
+        exp_part_l = expected_fpga_part.strip().lower()
+        part_comment = hdr["part_comment"]
+        inferred_part = hdr["inferred_part"]
+        if part_comment:
+            pc_l = part_comment.lower()
+            if pc_l != exp_part_l and not pc_l.startswith(exp_part_l + "-"):
+                raise BitstreamValidationError(
+                    "fpga_part_mismatch",
+                    f"Bitstream header Part '{part_comment}' is incompatible with board part '{expected_fpga_part}'",
+                )
+        if exp_id_int is None:
+            if inferred_part and inferred_part.lower() != exp_part_l:
+                raise BitstreamValidationError(
+                    "fpga_part_mismatch",
+                    f"Bitstream IDCODE {hdr['idcode_hex']} targets '{inferred_part}', "
+                    f"incompatible with board part '{expected_fpga_part}'",
+                )
+            if not part_comment and not inferred_part:
+                raise BitstreamValidationError(
+                    "missing_target_part",
+                    f"ECP5 bitstream omits recognizable Part/IDCODE for '{expected_fpga_part}'",
+                )
+
+    return BitstreamMetadata(
+        path=str(resolved),
+        filename=resolved.name,
+        size_bytes=st.st_size,
+        sha256=sha256,
+        design_info=hdr["design_info"],
+        target_part=hdr["target_part"] or expected_fpga_part,
+        build_date=None,
+        build_time=None,
+        data_length_bytes=st.st_size,
+        sync_word_offset=int(hdr["sync_word_offset"]),
+        bitstream_format="lattice_ecp5_bit",
+        jtag_idcode=str(hdr["idcode_hex"]),
+        compressed=bool(hdr["compressed"]),
+    )
+
+
+def parse_forgefpga_bin_header(data: bytes) -> Dict[str, object]:
+    """Validate a Renesas ForgeFPGA SLG47910V ``.bin`` configuration image.
+
+    Verified byte-for-byte across 5 official ``vicharak-in/shrike`` SLG47910V
+    bitstreams (``led_blink.bin``, ``v1_4/led_blink.bin``, ``v1_4/blink_all.bin``,
+    ``breathing_led.bin``, ``counter_4bit.bin``):
+      - Fixed total length: ``46,408`` bytes
+      - Leading ``1,280`` bytes (``0x0000..0x04FF``): ``0x00`` padding
+      - Sync header at offset ``1,280``: ``0xAA 0x22 0xFF 0x11``
+      - Footer signature at offset ``46,349``: ``0x55 0x00 0xD5 0x00 0xFF 0x00 0xFF 0x00 0xAA 0x00 0x2A``
+      - Non-empty configuration payload between offsets ``1,320`` and ``46,349``
+    """
+    if data.startswith(XILINX_BIT_HEADER_PREFIX):
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "File has a Xilinx .bit header and is not compatible with Renesas ForgeFPGA (Shrike-lite)",
+        )
+    if ECP5_PREAMBLE in data[:4096] and ECP5_VERIFY_ID_CMD in data[:4096]:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "File appears to be a Lattice ECP5 bitstream and is not compatible with Renesas ForgeFPGA (Shrike-lite)",
+        )
+    if len(data) != FORGEFPGA_SLG47910_SIZE_BYTES:
+        raise BitstreamValidationError(
+            "invalid_bitstream_size",
+            f"ForgeFPGA SLG47910V bitstream must be exactly {FORGEFPGA_SLG47910_SIZE_BYTES} bytes (got {len(data)} bytes)",
+        )
+    if data[:FORGEFPGA_SLG47910_ZERO_PREFIX_LEN] != b"\x00" * FORGEFPGA_SLG47910_ZERO_PREFIX_LEN:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "ForgeFPGA SLG47910V bitstream is missing expected 1,280-byte zero preamble",
+        )
+    sync_end = FORGEFPGA_SLG47910_ZERO_PREFIX_LEN + len(FORGEFPGA_SLG47910_SYNC_MAGIC)
+    if data[FORGEFPGA_SLG47910_ZERO_PREFIX_LEN:sync_end] != FORGEFPGA_SLG47910_SYNC_MAGIC:
+        raise BitstreamValidationError(
+            "missing_sync_word",
+            "ForgeFPGA SLG47910V sync word (0xAA22FF11) not found at offset 1280",
+        )
+    tail_end = FORGEFPGA_SLG47910_TAIL_OFFSET + len(FORGEFPGA_SLG47910_TAIL_MAGIC)
+    if data[FORGEFPGA_SLG47910_TAIL_OFFSET:tail_end] != FORGEFPGA_SLG47910_TAIL_MAGIC:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "ForgeFPGA SLG47910V bitstream is missing expected termination signature (file may be corrupted or truncated)",
+        )
+    payload_region = data[1320:FORGEFPGA_SLG47910_TAIL_OFFSET]
+    if not any(payload_region):
+        raise BitstreamValidationError(
+            "empty_payload",
+            "ForgeFPGA SLG47910V bitstream configuration payload is all zeros",
+        )
+    return {
+        "target_part": "SLG47910V",
+        "data_length_bytes": len(data),
+        "sync_word_offset": FORGEFPGA_SLG47910_ZERO_PREFIX_LEN,
+    }
+
+
+def validate_forgefpga_bitstream_file(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[Path],
+    *,
+    expected_fpga_part: Optional[str] = "SLG47910V",
+    expected_sha256: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_BITSTREAM_BYTES,
+    allowed_extensions: Iterable[str] = (".bin",),
+) -> BitstreamMetadata:
+    """Validate path, extension, size, SHA-256, and SLG47910V ForgeFPGA .bin structure."""
+    resolved = validate_safe_path(
+        raw_path,
+        allowed_dirs,
+        allowed_extensions=allowed_extensions,
+        must_exist=True,
+    )
+    try:
+        st = os.stat(resolved)
+    except OSError as exc:
+        raise BitstreamValidationError(
+            "stat_failed", f"Unable to inspect bitstream file '{resolved.name}': {exc}"
+        ) from exc
+    if st.st_size <= 0:
+        raise BitstreamValidationError(
+            "empty_bitstream", f"Bitstream file is empty: {resolved.name}"
+        )
+    if st.st_size > max_bytes:
+        raise BitstreamValidationError(
+            "file_too_large",
+            f"Bitstream size {st.st_size} bytes exceeds limit of {max_bytes} bytes",
+        )
+    sha256 = compute_sha256_file(resolved)
+    if expected_sha256 is not None:
+        exp = expected_sha256.strip().lower()
+        if len(exp) != 64 or any(c not in "0123456789abcdef" for c in exp):
+            raise BitstreamValidationError(
+                "invalid_expected_sha256", "expected_sha256 must be a 64-character hex digest"
+            )
+        if not hmac.compare_digest(sha256, exp):
+            raise BitstreamValidationError(
+                "sha256_mismatch",
+                f"SHA-256 mismatch: expected {exp}, computed {sha256}",
+            )
+    if st.st_size != FORGEFPGA_SLG47910_SIZE_BYTES:
+        raise BitstreamValidationError(
+            "invalid_bitstream_size",
+            f"ForgeFPGA SLG47910V bitstream must be exactly {FORGEFPGA_SLG47910_SIZE_BYTES} bytes (got {st.st_size} bytes)",
+        )
+    data = resolved.read_bytes()
+    hdr = parse_forgefpga_bin_header(data)
+    if expected_fpga_part and expected_fpga_part.strip().lower() not in ("slg47910v", "slg47910"):
+        raise BitstreamValidationError(
+            "fpga_part_mismatch",
+            f"ForgeFPGA SLG47910V bitstream is incompatible with board part '{expected_fpga_part}'",
+        )
+    return BitstreamMetadata(
+        path=str(resolved),
+        filename=resolved.name,
+        size_bytes=st.st_size,
+        sha256=sha256,
+        design_info="Renesas ForgeFPGA SLG47910V (Shrike-lite)",
+        target_part=expected_fpga_part or "SLG47910V",
+        build_date=None,
+        build_time=None,
+        data_length_bytes=int(hdr["data_length_bytes"]),
+        sync_word_offset=int(hdr["sync_word_offset"]),
+        bitstream_format="forgefpga_slg47910_bin",
+        jtag_idcode=None,
+        compressed=None,
+    )
+
+
+BITSTREAM_VALIDATORS: Dict[str, Callable[..., BitstreamMetadata]] = {
+    "xilinx_7series_bit": validate_bitstream_file,
+    "lattice_ecp5_bit": validate_ecp5_bitstream_file,
+    "forgefpga_slg47910_bin": validate_forgefpga_bitstream_file,
+}
+
+
+def primary_bitstream_extension(board_profile=None) -> str:
+    exts = getattr(board_profile, "allowed_extensions", None) or DEFAULT_ALLOWED_EXTENSIONS
+    return str(exts[0]).lower()
+
+
+def validate_bitstream_for_board(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[Path],
+    *,
+    board_profile=None,
+    expected_fpga_part: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_BITSTREAM_BYTES,
+) -> BitstreamMetadata:
+    """Dispatch bitstream validation to the board-family validator for ``board_profile``."""
+    validator_key = getattr(board_profile, "bitstream_validator", "xilinx_7series_bit") if board_profile else "xilinx_7series_bit"
+    validator = BITSTREAM_VALIDATORS.get(validator_key)
+    if validator is None:
+        raise BitstreamValidationError(
+            "unsupported_bitstream_validator",
+            f"No bitstream validator implemented for format '{validator_key}'",
+        )
+    part = expected_fpga_part if expected_fpga_part is not None else (getattr(board_profile, "fpga_part", None) if board_profile else None)
+    if validator_key == "lattice_ecp5_bit":
+        return validate_ecp5_bitstream_file(
+            raw_path,
+            allowed_dirs,
+            expected_fpga_part=part,
+            expected_jtag_idcode=getattr(board_profile, "jtag_idcode", None),
+            expected_sha256=expected_sha256,
+            max_bytes=max_bytes,
+            allowed_extensions=getattr(board_profile, "allowed_extensions", (".bit",)),
+        )
+    if validator_key == "forgefpga_slg47910_bin":
+        return validate_forgefpga_bitstream_file(
+            raw_path,
+            allowed_dirs,
+            expected_fpga_part=part,
+            expected_sha256=expected_sha256,
+            max_bytes=max_bytes,
+            allowed_extensions=getattr(board_profile, "allowed_extensions", (".bin",)),
+        )
+    return validate_bitstream_file(
+        raw_path,
+        allowed_dirs,
+        expected_fpga_part=part,
+        expected_sha256=expected_sha256,
+        max_bytes=max_bytes,
+    )

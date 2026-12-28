@@ -77,6 +77,9 @@ def _parse_iso(val: Optional[str]) -> Optional[datetime]:
     return datetime.fromisoformat(val) if val else None
 
 
+ALLOWED_STORED_EXTENSIONS = (".bit", ".bin")
+
+
 class ServerStoreError(RuntimeError):
     """Domain error mapped to HTTP status codes by ``server/app.py``."""
 
@@ -1017,7 +1020,7 @@ class CentralStore:
         self.audit("admin", "cli", "gateway_revoke", "ok", resource_type="gateway", resource_id=gateway_id)
 
     def _safe_unlink_in_dir(self, base_dir: Path, raw_path: str) -> bool:
-        """Unlink a regular .bit file strictly contained inside ``base_dir``."""
+        """Unlink a regular .bit/.bin file strictly contained inside ``base_dir``."""
         root_res = base_dir.resolve()
         p = Path(raw_path)
         try:
@@ -1029,7 +1032,7 @@ class CentralStore:
             return False
         if not resolved.exists():
             return False
-        if not resolved.is_file() or resolved.suffix.lower() != ".bit":
+        if not resolved.is_file() or resolved.suffix.lower() not in ALLOWED_STORED_EXTENSIONS:
             return False
         try:
             resolved.unlink()
@@ -1056,13 +1059,14 @@ class CentralStore:
         stats = {"temp_purged": 0, "ttl_purged": 0, "quota_purged": 0}
         root_res = self.bitstreams_dir.resolve()
 
-        # 1. Orphaned upload temp files (*.uploading.bit) in job staging & project artifact dirs.
+        # 1. Orphaned upload temp files (*.uploading.bit / *.uploading.bin) in staging & artifact dirs.
         if temp_max_age_seconds > 0:
             for d in (self.bitstreams_dir, self.project_artifacts_dir):
                 if not d.is_dir():
                     continue
                 d_res = d.resolve()
-                for entry in list(d.glob("*.uploading.bit")):
+                entries = list(d.glob("*.uploading.bit")) + list(d.glob("*.uploading.bin"))
+                for entry in entries:
                     try:
                         if entry.is_symlink() or not entry.is_file():
                             continue
@@ -1173,7 +1177,7 @@ class CentralStore:
             else:
                 terminal_files += 1
         if self.bitstreams_dir.is_dir():
-            for tmp in self.bitstreams_dir.glob("*.uploading.bit"):
+            for tmp in list(self.bitstreams_dir.glob("*.uploading.bit")) + list(self.bitstreams_dir.glob("*.uploading.bin")):
                 if tmp.is_file() and not tmp.is_symlink():
                     temp_files += 1
                     try:
@@ -1197,7 +1201,7 @@ class CentralStore:
             except (OSError, ServerStoreError):
                 continue
         if self.project_artifacts_dir.is_dir():
-            for tmp in self.project_artifacts_dir.glob("*.uploading.bit"):
+            for tmp in list(self.project_artifacts_dir.glob("*.uploading.bit")) + list(self.project_artifacts_dir.glob("*.uploading.bin")):
                 if tmp.is_file() and not tmp.is_symlink():
                     temp_files += 1
                     try:
@@ -1252,6 +1256,8 @@ class CentralStore:
         gw_healthy, gw_hb_age, gw_reason = self._gateway_heartbeat_health(gw_status_raw, gw_hb_raw)
 
         profile = SUPPORTED_BOARDS.get(str(row["board_id"]).lower())
+        if profile is not None and not profile.enabled:
+            profile = None
         err = json.loads(row["error_json"]) if row["error_json"] else None
         if profile is None:
             # Support multi-board instance IDs (e.g. pynq_z2_slot1) by matching fpga_part.
@@ -1307,7 +1313,11 @@ class CentralStore:
             avail = "offline"
             scan_state = "not_detected"
             display_status = "NOT AVAILABLE"
-            status_reason = "USB interface detected, but JTAG target missing (powered off or JP4 not set to JTAG)"
+            if profile is not None and not profile.jtag_required:
+                status_reason = f"USB-CDC device detected, awaiting ready firmware ({profile.jtag_hint})"
+            else:
+                jtag_hint = profile.jtag_hint if profile is not None else "board powered off or JTAG interface missing"
+                status_reason = f"USB interface detected, but JTAG target missing ({jtag_hint})"
         elif not jtag_identity_verified:
             avail = "unavailable"
             scan_state = "identity_mismatch"
@@ -1349,13 +1359,24 @@ class CentralStore:
 
         return {
             "board_id": row["board_id"],
+            "profile_id": profile.board_id if profile is not None else row["board_id"],
             "gateway_id": row["gateway_id"],
             "gateway_status": "online" if gw_healthy else "offline",
             "gateway_healthy": gw_healthy,
             "gateway_heartbeat_age_seconds": gw_hb_age,
             "gateway_last_heartbeat_at": gw_hb_raw,
             "display_name": row["display_name"],
+            "vendor": (profile.vendor or profile.manufacturer) if profile is not None else "",
+            "fpga_vendor": (profile.fpga_vendor or profile.vendor or profile.manufacturer) if profile is not None else "",
+            "family": profile.family if profile is not None else "",
+            "mcu_part": profile.mcu_part if profile is not None else None,
+            "transport": profile.transport if profile is not None else "usb_jtag",
+            "jtag_required": profile.jtag_required if profile is not None else True,
             "fpga_part": row["fpga_part"],
+            "jtag_idcode": profile.jtag_idcode if profile is not None else None,
+            "programming_interface": profile.programming_interface if profile is not None else "FTDI USB-JTAG",
+            "allowed_extensions": list(profile.allowed_extensions) if profile is not None else [".bit"],
+            "toolchain_requirements": list(profile.toolchain_requirements) if profile is not None else [],
             "configured": True,
             "detected": live_detected,
             "usb_detected": usb_ok,
@@ -1423,8 +1444,18 @@ class CentralStore:
             user_reason = "Board is currently offline or unavailable."
         return {
             "board_id": view["board_id"],
+            "profile_id": view.get("profile_id") or view["board_id"],
             "display_name": view["display_name"],
+            "vendor": view.get("vendor") or "",
+            "fpga_vendor": view.get("fpga_vendor") or view.get("vendor") or "",
+            "family": view.get("family") or "",
+            "mcu_part": view.get("mcu_part"),
+            "transport": view.get("transport") or "usb_jtag",
+            "jtag_required": view.get("jtag_required", True),
             "fpga_part": view["fpga_part"],
+            "jtag_idcode": view.get("jtag_idcode"),
+            "programming_interface": view.get("programming_interface") or "FTDI USB-JTAG",
+            "allowed_extensions": view.get("allowed_extensions") or [".bit"],
             "gateway_status": view["gateway_status"],
             "configured": view["configured"],
             "detected": view["detected"],
@@ -1587,7 +1618,20 @@ class CentralStore:
             board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (board_id,)).fetchone()
             if board is None:
                 raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
-            if board["fpga_part"].lower() != fpga_part.lower():
+            board_part_l = str(board["fpga_part"]).lower()
+            job_part_l = fpga_part.lower()
+            b_prof = SUPPORTED_BOARDS.get(str(board_id).lower())
+            if b_prof is None or not b_prof.enabled:
+                b_prof = next(
+                    (p for p in SUPPORTED_BOARDS.values() if p.enabled and p.fpga_part.lower() == board_part_l),
+                    None,
+                )
+            ecp5_pkg_suffix = (
+                b_prof is not None
+                and b_prof.family.lower() == "ecp5"
+                and job_part_l.startswith(board_part_l + "-")
+            )
+            if job_part_l != board_part_l and not ecp5_pkg_suffix:
                 raise ServerStoreError(400, "fpga_part_mismatch", f"Bitstream part '{fpga_part}' incompatible with '{board['fpga_part']}'")
             res = self._conn.execute(
                 "SELECT * FROM reservations WHERE board_id = ? AND status = 'active'", (board_id,)
@@ -2048,8 +2092,8 @@ class CentralStore:
             resolved.relative_to(root_res)
         except ValueError:
             raise ServerStoreError(400, "invalid_artifact_path", "Artifact path escapes storage directory") from None
-        if resolved.suffix.lower() != ".bit":
-            raise ServerStoreError(400, "invalid_artifact_path", "Artifact reference must point to a .bit file")
+        if resolved.suffix.lower() not in ALLOWED_STORED_EXTENSIONS:
+            raise ServerStoreError(400, "invalid_artifact_path", "Artifact reference must point to a .bit or .bin file")
         return resolved
 
     @staticmethod
@@ -2082,8 +2126,8 @@ class CentralStore:
     ) -> Dict[str, object]:
         proj = self.get_project(project_id, viewer=viewer)
         clean_name = CTRL_CHARS_RE.sub("", filename or "").strip()
-        if not clean_name or not clean_name.lower().endswith(".bit"):
-            raise ServerStoreError(400, "invalid_extension", "Artifact filename must end with .bit")
+        if not clean_name or not any(clean_name.lower().endswith(ext) for ext in ALLOWED_STORED_EXTENSIONS):
+            raise ServerStoreError(400, "invalid_extension", "Artifact filename must end with .bit or .bin")
         self.resolve_artifact_path(storage_relpath)
         now = _iso(_now_dt())
         with self._lock:

@@ -173,27 +173,28 @@ class TestBoardAvailabilityDetection(unittest.TestCase):
             self.assertTrue(client.connected_event.wait(timeout=3.0))
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                b = self.alice.list_boards()
+                b = [x for x in self.alice.list_boards() if x["board_id"] == "pynq_z2"]
                 if b and b[0]["availability"] == "available":
                     break
                 time.sleep(0.05)
-            self.assertEqual(self.alice.list_boards()[0]["display_status"], "AVAILABLE")
+            pynq_now = next(x for x in self.alice.list_boards() if x["board_id"] == "pynq_z2")
+            self.assertEqual(pynq_now["display_status"], "AVAILABLE")
 
             # Physically unplug USB cable (or power off board completely) after connection.
             scan_state["fn"] = _scan_disconnected
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                b = self.alice.list_boards()[0]
+                b = next(x for x in self.alice.list_boards() if x["board_id"] == "pynq_z2")
                 if b["availability"] == "offline":
                     break
                 time.sleep(0.05)
-            after = self.alice.list_boards()[0]
+            after = next(x for x in self.alice.list_boards() if x["board_id"] == "pynq_z2")
             self.assertEqual(after["availability"], "offline")
             self.assertEqual(after["display_status"], "NOT AVAILABLE")
             self.assertFalse(after["detected"])
             self.assertNotIn("usb_detected", after)
             self.assertNotIn("gateway_id", after)
-            after_adm = self.admin.list_boards()[0]
+            after_adm = next(x for x in self.admin.list_boards() if x["board_id"] == "pynq_z2")
             self.assertFalse(after_adm["usb_detected"])
             self.assertFalse(after_adm["jtag_detected"])
             self.assertFalse(after_adm["detected"])
@@ -201,10 +202,10 @@ class TestBoardAvailabilityDetection(unittest.TestCase):
             # Also verify powered-off (USB visible, JTAG gone) stays offline.
             scan_state["fn"] = _scan_powered_off
             time.sleep(0.35)
-            poff = self.alice.list_boards()[0]
+            poff = next(x for x in self.alice.list_boards() if x["board_id"] == "pynq_z2")
             self.assertEqual(poff["availability"], "offline")
             self.assertFalse(poff["detected"])
-            poff_adm = self.admin.list_boards()[0]
+            poff_adm = next(x for x in self.admin.list_boards() if x["board_id"] == "pynq_z2")
             self.assertTrue(poff_adm["usb_detected"])
             self.assertFalse(poff_adm["jtag_detected"])
             self.assertFalse(poff_adm["detected"])

@@ -87,14 +87,15 @@ class TestMilestone11And12WebAPI(unittest.TestCase):
         alice.login("alice", "AlicePass!99")
 
         profiles = alice._request_json("GET", "/api/v1/board-profiles")["board_profiles"]
-        self.assertEqual(profiles[0]["board_id"], "pynq_z2")
-        self.assertEqual(profiles[0]["access_modes"], ["jtag_sram"])
-        self.assertNotIn("ssh_supported", profiles[0])
+        pynq_prof = next(p for p in profiles if p["board_id"] == "pynq_z2")
+        self.assertEqual(pynq_prof["access_modes"], ["jtag_sram"])
+        self.assertNotIn("ssh_supported", pynq_prof)
 
         boards = alice.list_boards()
-        self.assertEqual(boards[0]["gateway_status"], "online")
-        self.assertEqual(boards[0]["access_modes"], ["jtag_sram"])
-        self.assertNotIn("ssh_status", boards[0])
+        pynq_board = next(b for b in boards if b["board_id"] == "pynq_z2")
+        self.assertEqual(pynq_board["gateway_status"], "online")
+        self.assertEqual(pynq_board["access_modes"], ["jtag_sram"])
+        self.assertNotIn("ssh_status", pynq_board)
 
     def test_projects_crud_and_cross_user_isolation(self) -> None:
         alice = NexusHostClient(self.url, ca_cert=self.cert)

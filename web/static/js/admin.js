@@ -731,7 +731,7 @@
         t.textContent = b.display_name || b.board_id;
         const sub = document.createElement("div");
         sub.className = "board-sub";
-        sub.textContent = `${b.board_id} · ${b.fpga_part}`;
+        sub.textContent = `${b.board_id} · ${b.family ? `${b.family} · ` : ""}${b.fpga_part}`;
         left.append(t, sub);
         const label = state.helpers.boardDisplayStatus(b);
         head.append(left, state.helpers.makeBadge(label));
@@ -750,7 +750,7 @@
         };
         addProbe("GW", Boolean(b.gateway_healthy), b.gateway_healthy ? "ONLINE" : "OFFLINE");
         addProbe("USB", Boolean(b.gateway_healthy && b.usb_detected), b.gateway_healthy && b.usb_detected ? "OK" : "NO");
-        addProbe("JTAG", Boolean(b.gateway_healthy && b.jtag_detected), b.gateway_healthy && b.jtag_detected ? "OK" : "NO");
+        addProbe(b.jtag_required === false ? "REPL" : "JTAG", Boolean(b.gateway_healthy && b.jtag_detected), b.gateway_healthy && b.jtag_detected ? "OK" : "NO");
         addProbe("ID", Boolean(b.gateway_healthy && b.jtag_identity_verified), b.gateway_healthy && b.jtag_identity_verified ? "VERIFIED" : "NO");
 
         const spec = document.createElement("div");
@@ -767,8 +767,10 @@
           spec.appendChild(cell);
         };
         const hbAge = b.gateway_heartbeat_age_seconds == null ? "no hb" : `${Math.round(b.gateway_heartbeat_age_seconds)}s ago`;
+        addSpec("Family / Vendor", `${b.family || "-"} · ${b.vendor || "-"}`);
+        addSpec("Interface", b.programming_interface || "FTDI USB-JTAG");
         addSpec("Physical Detection", b.detected ? "DETECTED" : "NOT DETECTED");
-        addSpec("FPGA Identity", `${b.detected_fpga_model || "none"}${b.jtag_identity_verified ? " (verified)" : " (unverified)"}`);
+        addSpec("FPGA Identity", `${b.detected_fpga_model || "none"}${b.jtag_idcode ? ` / ${b.jtag_idcode}` : ""}${b.jtag_identity_verified ? " (verified)" : " (unverified)"}`);
         addSpec("Gateway Assignment", `${b.gateway_id} · ${hbAge}`, true);
         addSpec("USB Selector", b.detected && b.usb_identity && b.usb_identity.busdev_num ? b.usb_identity.busdev_num : "Not attached", true);
         addSpec("Last Scan", b.last_scan_at ? state.helpers.fmtTime(b.last_scan_at) : "Never scanned");
@@ -878,7 +880,7 @@
     tbody.textContent = "";
     profiles.forEach((p) => {
       const tr = document.createElement("tr");
-      [p.board_id, p.display_name, p.fpga_part, `${p.programmer} (${p.programming_mode})`].forEach((v, i) => {
+      [p.board_id, p.display_name, `${p.fpga_part}${p.family ? ` (${p.family})` : ""}`, `${p.programmer} (${p.programming_mode})`].forEach((v, i) => {
         const td = document.createElement("td");
         if (i === 0 || i === 2) td.className = "mono";
         td.textContent = v;

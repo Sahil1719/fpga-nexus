@@ -30,6 +30,13 @@
     selectedJob: null,
     lastSubmittedJobId: null,
     failedAttempt: null,
+    pendingSubmission: null,
+    uploadLogsJobId: null,
+    uploadLogsSig: null,
+    uploadLogsReqSeq: 0,
+    detailLogsJobId: null,
+    detailLogsSig: null,
+    detailLogsReqSeq: 0,
     pollError: "",
     isSubmittingJob: false,
     jobFilter: "all",
@@ -296,6 +303,11 @@
     state.user = user;
     state.policy = policy;
     state.failedAttempt = null;
+    state.pendingSubmission = null;
+    state.uploadLogsJobId = null;
+    state.uploadLogsSig = null;
+    state.detailLogsJobId = null;
+    state.detailLogsSig = null;
     state.pollError = "";
     state.queuedCreateFiles = [];
     state.activeProjectId = null;
@@ -342,6 +354,7 @@
       const pid = $("upload-project").value;
       if (pid) loadUploadArtifacts(pid);
       else renderUploadArtifacts();
+      renderLastSubmission();
     }
     if (target === "projects" && state.activeProjectId) {
       openProjectFiles(state.activeProjectId, false);
@@ -549,6 +562,7 @@
       setStage("stage-4", "Pending", "badge-muted");
       setStage("stage-5", "Pending", "badge-muted");
       setStage("stage-6", isNet ? "Unconfirmed" : "Failed", isNet ? "badge-muted" : "badge-danger");
+      renderUploadLiveJob();
       return;
     }
 
@@ -562,6 +576,7 @@
       if (!state.isSubmittingJob) {
         resetPipeline();
       }
+      renderUploadLiveJob();
       return;
     }
 
@@ -594,6 +609,142 @@
 
     if (!state.isSubmittingJob) {
       syncPipelineFromJob(tracked);
+    }
+    renderUploadLiveJob();
+  }
+
+  const ACTIVE_JOB_STATUSES = ["queued", "dispatched", "validating", "programming"];
+
+  function getTrackedUploadJob() {
+    return state.lastSubmittedJobId
+      ? state.jobs.find((j) => j.job_id === state.lastSubmittedJobId) || null
+      : state.jobs[0] || null;
+  }
+
+  function jobLogSignature(job) {
+    if (!job) return "";
+    return `${job.job_id}|${job.status || ""}|${job.hardware_test_status || ""}|${job.return_code ?? ""}|${job.finished_at ?? ""}|${job.error_message || ""}`;
+  }
+
+  function hwBannerClass(hwStatus) {
+    const hw = String(hwStatus || "").toLowerCase();
+    if (hw === "passed_user_visual_confirmation") return "banner ready";
+    if (hw === "hardware_test_failed") return "banner error";
+    return "banner warn";
+  }
+
+  function getJobStatusGuide(j) {
+    if (!j) return "";
+    const st = String(j.status || "").toLowerCase();
+    const hw = String(j.hardware_test_status || "").toLowerCase();
+    if (st === "queued") return "Job is queued and waiting for hardware pickup.";
+    if (st === "dispatched") return "Dispatched for validation and programming.";
+    if (st === "validating") return "Validating bitstream integrity before programming.";
+    if (st === "programming") return "FPGA programming is actively running.";
+    if (st === "programmed" && hw === "requires_user_confirmation") return "Programming finished with exit code 0. Confirm physical board behavior (e.g., LED0) below.";
+    if (st === "programmed" && hw === "passed_user_visual_confirmation") return "Programming succeeded and hardware verification was confirmed PASSED.";
+    if (st === "programmed" && hw === "hardware_test_failed") return "Programming exited 0, but physical hardware verification was reported FAILED.";
+    if (st === "failed") return `Job failed${j.error_message ? `: ${j.error_message}` : ". Inspect the log output below."}`;
+    if (st === "cancelled") return "Job was cancelled before programming started.";
+    return "";
+  }
+
+  function formatJobLogsText(logs) {
+    const lines = [`=== Events (${logs.status} / ${fmtHwLabel(logs.hardware_test_status)}) ===`];
+    (logs.events || []).forEach((ev) => {
+      lines.push(`[${fmtShortTime(ev.timestamp)}] ${ev.actor_type}:${ev.event} — ${ev.message}`);
+    });
+    if (logs.duration_ms != null) lines.push(`\nDuration: ${(logs.duration_ms / 1000).toFixed(2)} s | Return code: ${logs.return_code ?? "-"}`);
+    if (logs.stdout) lines.push(`\n--- stdout ---\n${logs.stdout}`);
+    if (logs.stderr) lines.push(`\n--- stderr ---\n${logs.stderr}`);
+    if (logs.error && logs.error.code) lines.push(`\n--- error ---\n${logs.error.code}: ${logs.error.message || ""}`);
+    return lines.join("\n");
+  }
+
+  function setUploadPollBadge(text, cls) {
+    const el = $("upload-log-poll-badge");
+    if (!el) return;
+    el.textContent = text;
+    el.className = `badge ${cls}`;
+  }
+
+  function renderUploadLiveJob(opts = {}) {
+    const panel = $("upload-live-job-panel");
+    const sub = $("upload-job-detail-sub");
+    const badge = $("upload-job-status-badge");
+    const guide = $("upload-job-status-guide");
+    const cancelBtn = $("btn-upload-cancel-job");
+    const hwBar = $("upload-hw-confirm-bar");
+    const pre = $("upload-job-logs-view");
+    if (!panel || !pre) return;
+
+    if (state.pendingSubmission) {
+      const p = state.pendingSubmission;
+      panel.classList.remove("hidden");
+      sub.textContent = `Submitting… · ${p.board_id} · ${p.filename}`;
+      badge.textContent = "SUBMITTING";
+      badge.className = "badge badge-info";
+      guide.textContent = "Submitting programming job to the central server…";
+      cancelBtn.classList.add("hidden");
+      hwBar.classList.add("hidden");
+      setUploadPollBadge("Live (2s)", "badge-info");
+      if (!state.uploadLogsJobId) {
+        pre.textContent = `[${fmtShortTime(p.timestamp)}] Submitting '${p.filename}' to board '${p.board_id}'…`;
+      }
+      return;
+    }
+
+    if (state.failedAttempt) {
+      const f = state.failedAttempt;
+      const isNet = f.status === 0;
+      panel.classList.remove("hidden");
+      sub.textContent = `Not created · ${f.board_id || "-"} · ${f.filename || "-"}`;
+      badge.textContent = isNet ? "NETWORK ERROR" : "FAILED";
+      badge.className = `badge ${isNet ? "badge-warn" : "badge-danger"}`;
+      guide.textContent = isNet
+        ? "Submission was interrupted before confirmation. Check My Jobs before retrying."
+        : "The server rejected this programming request.";
+      cancelBtn.classList.add("hidden");
+      hwBar.classList.add("hidden");
+      setUploadPollBadge(isNet ? "Interrupted" : "Failed", isNet ? "badge-warn" : "badge-danger");
+      state.uploadLogsJobId = null;
+      state.uploadLogsSig = null;
+      pre.textContent = `[${fmtShortTime(f.timestamp)}] ${isNet ? "Network interruption" : "Submission rejected"}: ${f.message}`;
+      return;
+    }
+
+    const tracked = getTrackedUploadJob();
+    if (!tracked) {
+      panel.classList.add("hidden");
+      state.uploadLogsJobId = null;
+      state.uploadLogsSig = null;
+      pre.textContent = "";
+      return;
+    }
+
+    const st = String(tracked.status || "").toLowerCase();
+    const isActive = ACTIVE_JOB_STATUSES.includes(st);
+    panel.classList.remove("hidden");
+    sub.textContent = `${tracked.job_id} · ${tracked.board_id} · ${tracked.filename}`;
+    badge.textContent = st.toUpperCase();
+    badge.className = `badge ${badgeClassFor(st)}`;
+    guide.textContent = getJobStatusGuide(tracked);
+    cancelBtn.classList.toggle("hidden", !["queued", "dispatched"].includes(st));
+    hwBar.className = `${hwBannerClass(tracked.hardware_test_status)} mb-12${st === "programmed" ? "" : " hidden"}`;
+
+    if (isActive) setUploadPollBadge("Live (2s)", "badge-info");
+    else if (st === "programmed") setUploadPollBadge("Complete", "badge-pass");
+    else if (st === "failed") setUploadPollBadge("Failed", "badge-danger");
+    else setUploadPollBadge("Cancelled", "badge-muted");
+
+    const sig = jobLogSignature(tracked);
+    const needsFetch = Boolean(opts.forceLogFetch)
+      || isActive
+      || state.uploadLogsJobId !== tracked.job_id
+      || state.uploadLogsSig !== sig
+      || !pre.textContent;
+    if (needsFetch && (state.view === "upload" || opts.forceLogFetch)) {
+      loadJobLogs(tracked.job_id, "upload", { sig });
     }
   }
 
@@ -794,7 +945,7 @@
       t.textContent = b.display_name || b.board_id;
       const sub = document.createElement("div");
       sub.className = "board-sub";
-      sub.textContent = `${b.board_id} · ${b.fpga_part}`;
+      sub.textContent = `${b.board_id} · ${b.family ? `${b.family} · ` : ""}${b.fpga_part}`;
       left.append(t, sub);
       const label = boardDisplayStatus(b);
       head.append(left, makeBadge(label, badgeClassFor(label)));
@@ -812,9 +963,14 @@
         cell.append(ks, vs);
         spec.appendChild(cell);
       };
-      addSpec("FPGA Model", b.fpga_part);
-      addSpec("Programming Mode", (b.access_modes || ["jtag_sram"]).join(", "));
+      addSpec("Vendor", b.vendor || b.fpga_vendor || "-");
+      addSpec("FPGA Family", b.family || "-");
+      addSpec("FPGA Device", b.fpga_part);
+      addSpec("Interface", b.programming_interface || "-");
+      addSpec("Gateway", b.gateway_status === "online" ? "Online" : "Offline");
       addSpec("Hardware State", b.detected ? "Online" : "Offline");
+      addSpec("Programming State", b.programming_state || "idle");
+      addSpec("Programming Mode", (b.access_modes || ["jtag_sram"]).join(", "));
       const mine = isBoardMine(b);
       if (b.reservation) {
         const pill = document.createElement("span");
@@ -874,16 +1030,32 @@
     });
   }
 
+  function allowedExtsForBoardModel(boardId) {
+    const prof = state.profiles.find((p) => p.board_id === boardId);
+    const exts = prof && Array.isArray(prof.allowed_extensions) && prof.allowed_extensions.length
+      ? prof.allowed_extensions
+      : [".bit"];
+    return exts.map((e) => String(e).toLowerCase());
+  }
+
+  function hasAllowedExt(filename, exts) {
+    const nm = String(filename || "").toLowerCase();
+    return exts.some((e) => nm.endsWith(e));
+  }
+
   // ---- My Projects: Queued Create Files & Persistent Bitstream Library ----
   function addQueuedCreateFiles(fileList) {
+    const selBoard = $("proj-board") ? $("proj-board").value : "";
+    const exts = allowedExtsForBoardModel(selBoard);
     const incoming = Array.from(fileList || []);
     incoming.forEach((f) => {
-      const valid = f.name.toLowerCase().endsWith(".bit") && f.size > 0;
+      const extOk = hasAllowedExt(f.name, exts);
+      const valid = extOk && f.size > 0;
       state.queuedCreateFiles.push({
         file: f,
         valid,
-        reason: !f.name.toLowerCase().endsWith(".bit")
-          ? "Only .bit files are accepted"
+        reason: !extOk
+          ? `Only ${exts.join(" / ")} files are accepted for this board`
           : f.size <= 0
             ? "Empty file (0 bytes)"
             : "",
@@ -965,9 +1137,13 @@
     const tbody = $("proj-artifacts-tbody");
     tbody.textContent = "";
 
+    const projExts = allowedExtsForBoardModel(proj.board_id);
+    const addInp = $("proj-add-files");
+    if (addInp) addInp.accept = projExts.join(",");
+
     if (!state.activeProjectArtifacts.length) {
       emptyEl.textContent = "";
-      emptyEl.appendChild(makeEmptyState("No bitstream files stored yet", "Drop one or more compiled Xilinx .bit files above to save them permanently in this project."));
+      emptyEl.appendChild(makeEmptyState("No bitstream files stored yet", `Drop one or more compiled ${projExts.join(" / ")} files above to save them permanently in this project.`));
       emptyEl.classList.remove("hidden");
       wrapEl.classList.add("hidden");
       return;
@@ -1012,8 +1188,8 @@
       useBtn.addEventListener("click", () => {
         state.selectedArtifactId = art.artifact_id;
         setUserView("upload");
-        const matchingBoard = state.boards.find((b) => b.board_id === proj.board_id && isBoardMine(b) && isBoardReady(b))
-          || state.boards.find((b) => b.board_id === proj.board_id && b.availability === "available");
+        const matchingBoard = state.boards.find((b) => (b.profile_id || b.board_id) === proj.board_id && isBoardMine(b) && isBoardReady(b))
+          || state.boards.find((b) => (b.profile_id || b.board_id) === proj.board_id && b.availability === "available");
         if (matchingBoard) $("upload-board").value = matchingBoard.board_id;
         $("upload-project").value = proj.project_id;
         loadUploadArtifacts(proj.project_id, art.artifact_id);
@@ -1049,11 +1225,13 @@
   }
 
   async function uploadMultipleToProject(projectId, files, progressRefs = null) {
+    const proj = state.projects.find((p) => p.project_id === projectId);
+    const exts = allowedExtsForBoardModel(proj ? proj.board_id : "");
     const validFiles = [];
     const errors = [];
     Array.from(files || []).forEach((f) => {
-      if (!f.name.toLowerCase().endsWith(".bit")) {
-        errors.push(`${f.name}: only .bit files are accepted`);
+      if (!hasAllowedExt(f.name, exts)) {
+        errors.push(`${f.name}: only ${exts.join(" / ")} files are accepted`);
       } else if (f.size <= 0) {
         errors.push(`${f.name}: file is empty`);
       } else {
@@ -1288,7 +1466,7 @@
 
     const profileOpts = state.profiles.map((p) => ({
       value: p.board_id,
-      label: `${p.board_id} (${p.fpga_part})`,
+      label: `${p.display_name || p.board_id} (${p.family ? `${p.family} · ` : ""}${p.fpga_part})`,
     }));
     syncSelect($("proj-board"), profileOpts, "No supported board models");
     syncSelect($("edit-proj-board"), profileOpts, "No supported board models");
@@ -1313,6 +1491,8 @@
 
     // Step 2: user's projects
     const selectedBoardId = $("upload-board").value;
+    const selectedBoardObj = state.boards.find((b) => b.board_id === selectedBoardId) || null;
+    const selectedBoardModel = selectedBoardObj ? (selectedBoardObj.profile_id || selectedBoardObj.board_id) : selectedBoardId;
     const prevProj = $("upload-project").value;
     const projSel = $("upload-project");
     projSel.textContent = "";
@@ -1324,7 +1504,7 @@
       const opt = document.createElement("option");
       opt.value = p.project_id;
       const fc = Number(p.artifact_count || 0);
-      const mismatch = selectedBoardId && p.board_id !== selectedBoardId;
+      const mismatch = selectedBoardId && p.board_id !== selectedBoardModel;
       opt.textContent = mismatch
         ? `${p.name} (${p.board_id} — board mismatch · ${fc} file${fc === 1 ? "" : "s"})`
         : `${p.name} (${p.board_id} · ${fc} file${fc === 1 ? "" : "s"})`;
@@ -1380,6 +1560,8 @@
 
     listEl.textContent = "";
     const boardId = $("upload-board").value;
+    const selBoard = state.boards.find((b) => b.board_id === boardId) || null;
+    const boardModel = selBoard ? (selBoard.profile_id || selBoard.board_id) : boardId;
     const projectId = $("upload-project").value;
     const proj = state.projects.find((p) => p.project_id === projectId) || null;
 
@@ -1392,7 +1574,7 @@
       return;
     }
 
-    if (boardId && proj.board_id !== boardId) {
+    if (boardId && proj.board_id !== boardModel) {
       if (projInfo) projInfo.textContent = `Board mismatch: '${proj.name}' targets ${proj.board_id}, while selected board is ${boardId}.`;
     } else if (projInfo) {
       projInfo.textContent = `Target model matches ${proj.board_id} (${proj.fpga_part}).`;
@@ -1454,33 +1636,50 @@
     const proj = state.projects.find((p) => p.project_id === $("upload-project").value) || null;
     const artOk = Boolean(state.selectedArtifactId && state.uploadArtifacts.some((a) => a.artifact_id === state.selectedArtifactId));
     const boardOk = Boolean(board && isBoardMine(board) && isBoardReady(board));
-    const matchOk = Boolean(proj && board && proj.board_id === board.board_id);
+    const matchOk = Boolean(proj && board && proj.board_id === (board.profile_id || board.board_id));
     btn.disabled = maint || state.isSubmittingJob || !boardOk || !matchOk || !artOk;
   }
 
-  async function loadJobLogs(jobId) {
-    const pre = $("job-logs-view");
+  async function loadJobLogs(jobId, target = "detail", opts = {}) {
+    const isUpload = target === "upload";
+    const pre = $(isUpload ? "upload-job-logs-view" : "job-logs-view");
     if (!pre) return;
-    pre.textContent = "Loading logs…";
+    const prevJobId = isUpload ? state.uploadLogsJobId : state.detailLogsJobId;
+    const switchingJob = prevJobId !== jobId;
+    const reqSeq = isUpload ? ++state.uploadLogsReqSeq : ++state.detailLogsReqSeq;
+    const wasNearBottom = switchingJob || (pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 48);
+
+    if (switchingJob || !pre.textContent) {
+      pre.textContent = "Loading logs…";
+    }
+    if (isUpload) state.uploadLogsJobId = jobId;
+    else state.detailLogsJobId = jobId;
+
     try {
       const logs = await api.getJobLogs(jobId);
-      const lines = [`=== Events (${logs.status} / ${fmtHwLabel(logs.hardware_test_status)}) ===`];
-      (logs.events || []).forEach((ev) => {
-        lines.push(`[${fmtShortTime(ev.timestamp)}] ${ev.actor_type}:${ev.event} — ${ev.message}`);
-      });
-      if (logs.duration_ms != null) lines.push(`\nDuration: ${(logs.duration_ms / 1000).toFixed(2)} s | Return code: ${logs.return_code ?? "-"}`);
-      if (logs.stdout) lines.push(`\n--- stdout ---\n${logs.stdout}`);
-      if (logs.stderr) lines.push(`\n--- stderr ---\n${logs.stderr}`);
-      if (logs.error && logs.error.code) lines.push(`\n--- error ---\n${logs.error.code}: ${logs.error.message || ""}`);
-      if (!state.selectedJob || state.selectedJob.job_id === jobId) {
-        pre.textContent = lines.join("\n");
+      const curSeq = isUpload ? state.uploadLogsReqSeq : state.detailLogsReqSeq;
+      const curJobId = isUpload ? state.uploadLogsJobId : state.detailLogsJobId;
+      if (reqSeq !== curSeq || curJobId !== jobId) return;
+      if (isUpload && opts.sig) state.uploadLogsSig = opts.sig;
+      if (!isUpload && opts.sig) state.detailLogsSig = opts.sig;
+      const nextText = formatJobLogsText(logs);
+      if (pre.textContent !== nextText) {
+        pre.textContent = nextText;
+        if (wasNearBottom) {
+          pre.scrollTop = pre.scrollHeight;
+        }
       }
     } catch (err) {
-      pre.textContent = `Could not load logs: ${err.message}`;
+      const curSeq = isUpload ? state.uploadLogsReqSeq : state.detailLogsReqSeq;
+      const curJobId = isUpload ? state.uploadLogsJobId : state.detailLogsJobId;
+      if (reqSeq !== curSeq || curJobId !== jobId) return;
+      if (switchingJob || !pre.textContent || pre.textContent === "Loading logs…") {
+        pre.textContent = `Could not load logs: ${err.message}`;
+      }
     }
   }
 
-  function renderJobDetail(j) {
+  function renderJobDetail(j, opts = {}) {
     $("job-detail-panel").classList.remove("hidden");
     $("job-detail-sub").textContent = `${j.job_id} · ${j.board_id} · ${j.filename}`;
     const meta = $("job-detail-meta");
@@ -1503,24 +1702,18 @@
       meta.appendChild(cell);
     });
 
-    const canCancel = ["queued", "dispatched"].includes(String(j.status || ""));
-    $("btn-cancel-job").classList.toggle("hidden", !canCancel);
-    $("hw-confirm-bar").classList.toggle("hidden", String(j.status || "") !== "programmed");
-    const guide = $("job-status-guide");
     const st = String(j.status || "").toLowerCase();
-    const hw = String(j.hardware_test_status || "").toLowerCase();
-    if (st === "queued") guide.textContent = "Job is queued and waiting for hardware pickup.";
-    else if (st === "dispatched") guide.textContent = "Dispatched for validation and programming.";
-    else if (st === "validating") guide.textContent = "Validating bitstream integrity before programming.";
-    else if (st === "programming") guide.textContent = "FPGA programming is actively running.";
-    else if (st === "programmed" && hw === "requires_user_confirmation") guide.textContent = "Programming finished with exit code 0. Confirm physical board behavior (e.g., LED0) below.";
-    else if (st === "programmed" && hw === "passed_user_visual_confirmation") guide.textContent = "Programming succeeded and hardware verification was confirmed PASSED.";
-    else if (st === "programmed" && hw === "hardware_test_failed") guide.textContent = "Programming exited 0, but physical hardware verification was reported FAILED.";
-    else if (st === "failed") guide.textContent = `Job failed${j.error_message ? `: ${j.error_message}` : ". Inspect the log output below."}`;
-    else if (st === "cancelled") guide.textContent = "Job was cancelled before programming started.";
-    else guide.textContent = "";
+    const canCancel = ["queued", "dispatched"].includes(st);
+    $("btn-cancel-job").classList.toggle("hidden", !canCancel);
+    $("hw-confirm-bar").className = `${hwBannerClass(j.hardware_test_status)} mb-12${st === "programmed" ? "" : " hidden"}`;
+    $("job-status-guide").textContent = getJobStatusGuide(j);
 
-    loadJobLogs(j.job_id);
+    const sig = jobLogSignature(j);
+    const isActive = ACTIVE_JOB_STATUSES.includes(st);
+    const pre = $("job-logs-view");
+    if (opts.forceLogFetch || isActive || state.detailLogsJobId !== j.job_id || state.detailLogsSig !== sig || !pre.textContent) {
+      loadJobLogs(j.job_id, "detail", { sig });
+    }
 
     const steps = ["queued", "dispatched", "validating", "programming", "programmed"];
     const stepper = $("job-stepper");
@@ -1676,6 +1869,11 @@
     state.policy = null;
     state.selectedJob = null;
     state.failedAttempt = null;
+    state.pendingSubmission = null;
+    state.uploadLogsJobId = null;
+    state.uploadLogsSig = null;
+    state.detailLogsJobId = null;
+    state.detailLogsSig = null;
     state.pollError = "";
     state.queuedCreateFiles = [];
     state.activeProjectId = null;
@@ -1881,6 +2079,10 @@
     const txt = $("job-logs-view") ? $("job-logs-view").textContent : "";
     if (txt) copyText("Logs", txt);
   });
+  $("btn-copy-upload-job-logs").addEventListener("click", () => {
+    const txt = $("upload-job-logs-view") ? $("upload-job-logs-view").textContent : "";
+    if (txt) copyText("Logs", txt);
+  });
 
   $("project-search").addEventListener("input", (ev) => {
     state.projectSearch = ev.target.value;
@@ -2066,6 +2268,16 @@
 
     const selArt = state.uploadArtifacts.find((a) => a.artifact_id === artifactId) || null;
     state.isSubmittingJob = true;
+    state.failedAttempt = null;
+    state.pendingSubmission = {
+      board_id: boardId,
+      filename: selArt ? selArt.filename : "-",
+      timestamp: new Date().toISOString(),
+    };
+    state.uploadLogsJobId = null;
+    state.uploadLogsSig = null;
+    const uploadHwNote = $("upload-hw-confirm-note");
+    if (uploadHwNote) uploadHwNote.value = "";
     const submitBtn = $("btn-submit-job");
     submitBtn.disabled = true;
     const prevLabel = submitBtn.textContent;
@@ -2076,9 +2288,15 @@
     setStage("stage-4", "Pending", "badge-muted");
     setStage("stage-5", "Pending", "badge-muted");
     setStage("stage-6", "Pending", "badge-muted");
+    renderUploadLiveJob();
+    const livePanel = $("upload-live-job-panel");
+    if (livePanel && typeof livePanel.scrollIntoView === "function") {
+      livePanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
 
     try {
       const res = await api.submitJobFromArtifact(boardId, projectId, artifactId);
+      state.pendingSubmission = null;
       state.failedAttempt = null;
       saveLastSubmittedJobId(res.job.job_id);
       if (!state.jobs.some((j) => j.job_id === res.job.job_id)) {
@@ -2090,6 +2308,7 @@
       renderLastSubmission();
       refreshUserAll();
     } catch (err) {
+      state.pendingSubmission = null;
       const isNet = err.status === 0;
       state.failedAttempt = {
         board_id: boardId,
@@ -2110,28 +2329,33 @@
       renderLastSubmission();
       toast(err.message, "error");
     } finally {
+      state.pendingSubmission = null;
       state.isSubmittingJob = false;
       submitBtn.textContent = prevLabel;
       updateSubmitButtonState();
     }
   });
 
-  $("btn-cancel-job").addEventListener("click", async () => {
-    if (!state.selectedJob) return;
-    const jid = state.selectedJob.job_id;
+  async function handleCancelJob(job) {
+    if (!job) return;
+    const jid = job.job_id;
     const ok = await askConfirm("Cancel Programming Job", `Cancel queued/dispatched job ${jid.slice(0, 12)}…?`, "Cancel Job");
     if (!ok) return;
     try {
       await api.cancelJob(jid, "user_cancelled");
       toast(`Cancelled job ${jid.slice(0, 8)}…`);
-      refreshUserAll();
+      await refreshUserAll();
+      if (state.view === "upload") renderUploadLiveJob({ forceLogFetch: true });
+      if (state.selectedJob && state.selectedJob.job_id === jid) renderJobDetail(state.selectedJob, { forceLogFetch: true });
     } catch (err) {
       toast(err.message, "error");
     }
-  });
+  }
+  $("btn-cancel-job").addEventListener("click", () => handleCancelJob(state.selectedJob));
+  $("btn-upload-cancel-job").addEventListener("click", () => handleCancelJob(getTrackedUploadJob()));
 
-  async function submitHwConfirm(status) {
-    if (!state.selectedJob) return;
+  async function submitHwConfirm(job, status, noteEl) {
+    if (!job) return;
     if (status === "hardware_test_failed") {
       const ok = await askConfirm(
         "Report Hardware Failure",
@@ -2140,19 +2364,24 @@
       );
       if (!ok) return;
     }
-    const jid = state.selectedJob.job_id;
-    const note = ($("hw-confirm-note").value || "").trim();
+    const jid = job.job_id;
+    const note = noteEl ? (noteEl.value || "").trim() : "";
     try {
       await api.confirmJobHardware(jid, status, note);
       toast(`Recorded hardware verification: ${fmtHwLabel(status)}`);
-      $("hw-confirm-note").value = "";
-      refreshUserAll();
+      if (noteEl) noteEl.value = "";
+      await refreshUserAll();
+      const tracked = getTrackedUploadJob();
+      if (tracked && tracked.job_id === jid) renderUploadLiveJob({ forceLogFetch: true });
+      if (state.selectedJob && state.selectedJob.job_id === jid) renderJobDetail(state.selectedJob, { forceLogFetch: true });
     } catch (err) {
       toast(err.message, "error");
     }
   }
-  $("btn-hw-pass").addEventListener("click", () => submitHwConfirm("passed_user_visual_confirmation"));
-  $("btn-hw-fail").addEventListener("click", () => submitHwConfirm("hardware_test_failed"));
+  $("btn-hw-pass").addEventListener("click", () => submitHwConfirm(state.selectedJob, "passed_user_visual_confirmation", $("hw-confirm-note")));
+  $("btn-hw-fail").addEventListener("click", () => submitHwConfirm(state.selectedJob, "hardware_test_failed", $("hw-confirm-note")));
+  $("btn-upload-hw-pass").addEventListener("click", () => submitHwConfirm(getTrackedUploadJob(), "passed_user_visual_confirmation", $("upload-hw-confirm-note")));
+  $("btn-upload-hw-fail").addEventListener("click", () => submitHwConfirm(getTrackedUploadJob(), "hardware_test_failed", $("upload-hw-confirm-note")));
 
   // Account management
   $("acc-profile-form").addEventListener("submit", async (ev) => {

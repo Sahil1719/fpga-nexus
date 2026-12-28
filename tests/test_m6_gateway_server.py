@@ -94,15 +94,16 @@ class TestMilestone6GatewayServer(unittest.TestCase):
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
                 boards = self.store.list_boards()
-                if boards and boards[0]["availability"] == "available":
+                pynq_list = [b for b in boards if b["board_id"] == "pynq_z2"]
+                if pynq_list and pynq_list[0]["availability"] == "available":
                     break
                 time.sleep(0.05)
 
             boards = self.store.list_boards()
-            self.assertEqual(len(boards), 1)
-            self.assertEqual(boards[0]["board_id"], "pynq_z2")
-            self.assertTrue(boards[0]["hardware_detected"])
-            self.assertEqual(boards[0]["availability"], "available")
+            self.assertEqual({b["board_id"] for b in boards}, {"lattice_ecp5_versa_01", "pynq_z2", "vicharak_shrike_lite_01"})
+            pynq_b = next(b for b in boards if b["board_id"] == "pynq_z2")
+            self.assertTrue(pynq_b["hardware_detected"])
+            self.assertEqual(pynq_b["availability"], "available")
 
             # Verify heartbeat updates
             with self.store._lock:

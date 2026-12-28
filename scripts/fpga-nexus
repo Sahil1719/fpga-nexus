@@ -1,0 +1,592 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real repo directory even when invoked via symlink in ~/.local/bin/fpga-nexus
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+REPO_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+
+PYTHON="/usr/bin/python3"
+if [ ! -x "$PYTHON" ]; then
+  PYTHON="$(command -v python3)"
+fi
+
+SERVER_DATA_DIR="${FPGA_NEXUS_SERVER_DATA_DIR:-$REPO_DIR/data/server}"
+GW_DATA_DIR="${FPGA_NEXUS_GW_DATA_DIR:-$REPO_DIR/data}"
+TOKEN_FILE="${FPGA_NEXUS_TOKEN_FILE:-$REPO_DIR/data/gateway.token}"
+GATEWAY_ID="${FPGA_NEXUS_GATEWAY_ID:-gw-local-01}"
+PORT="${FPGA_NEXUS_PORT:-8443}"
+BOARDS_CONFIG="${FPGA_NEXUS_BOARDS_CONFIG:-}"
+LOG_DIR="$REPO_DIR/data/logs"
+LOG_FILE="$LOG_DIR/fpga-nexus-launcher.log"
+PID_FILE="$LOG_DIR/fpga-nexus.pid"
+ICON_PATH="$HOME/.local/share/icons/fpga-nexus.svg"
+
+mkdir -p "$LOG_DIR"
+
+# Print "<server_pid>\t<host>\t<port>\t<scheme>\t<gw_pids_csv>" for running instances of this repo/user.
+detect_running() {
+  "$PYTHON" - <<'PY'
+import os, sys
+
+uid = os.getuid()
+server_hits = []
+gw_hits = []
+
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    try:
+        st = os.stat(f"/proc/{pid}")
+        if st.st_uid != uid:
+            continue
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except OSError:
+        continue
+    if not raw:
+        continue
+    args = [a.decode("utf-8", errors="ignore") for a in raw.split(b"\x00") if a]
+    if len(args) < 3 or "python" not in os.path.basename(args[0]).lower():
+        continue
+    try:
+        m_idx = args.index("-m")
+    except ValueError:
+        continue
+    if m_idx + 1 >= len(args):
+        continue
+    mod = args[m_idx + 1]
+    if mod == "server.main":
+        host = "127.0.0.1"
+        port = "8443"
+        scheme = "https" if ("--tls-cert" in args or "--dev-self-signed" in args) else "http"
+        for i, a in enumerate(args):
+            if a == "--host" and i + 1 < len(args):
+                host = args[i + 1]
+            elif a.startswith("--host="):
+                host = a.split("=", 1)[1]
+            elif a == "--port" and i + 1 < len(args):
+                port = args[i + 1]
+            elif a.startswith("--port="):
+                port = a.split("=", 1)[1]
+        server_hits.append((pid, host, port, scheme))
+    elif mod == "gateway.agent":
+        gw_hits.append(str(pid))
+
+if server_hits:
+    pid, host, port, scheme = sorted(server_hits)[0]
+    print(f"{pid}|{host}|{port}|{scheme}|{','.join(sorted(gw_hits))}")
+elif gw_hits:
+    print(f"||||{','.join(sorted(gw_hits))}")
+PY
+}
+
+# Print "<host>\t<port>\t<tls_cert>\t<tls_key>\t<note>" for starting the server.
+resolve_launch_config() {
+  local host="${FPGA_NEXUS_HOST:-}"
+  local cert="${FPGA_NEXUS_TLS_CERT:-}"
+  local key="${FPGA_NEXUS_TLS_KEY:-}"
+  local note=""
+
+  if [ -n "$cert" ] && [ -n "$key" ]; then
+    host="${host:-127.0.0.1}"
+    printf "%s|%s|%s|%s|%s\n" "$host" "$PORT" "$cert" "$key" "$note"
+    return
+  fi
+
+  local lan_crt="$SERVER_DATA_DIR/tls/lan_dev.crt"
+  local lan_key="$SERVER_DATA_DIR/tls/lan_dev.key"
+  local loc_crt="$SERVER_DATA_DIR/tls/server.crt"
+  local loc_key="$SERVER_DATA_DIR/tls/server.key"
+
+  if [ -z "$host" ] && [ -f "$lan_crt" ] && [ -f "$lan_key" ] && command -v openssl >/dev/null 2>&1; then
+    local matched_ip
+    matched_ip="$("$PYTHON" - "$lan_crt" <<'PY'
+import re, subprocess, sys
+cert = sys.argv[1]
+try:
+    local_ips = set(subprocess.check_output(["hostname", "-I"], text=True).split())
+    out = subprocess.check_output(
+        ["openssl", "x509", "-in", cert, "-noout", "-ext", "subjectAltName"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+except Exception:
+    sys.exit(0)
+for ip in re.findall(r"IP Address:([0-9.]+)", out):
+    if not ip.startswith("127.") and ip in local_ips:
+        print(ip)
+        sys.exit(0)
+PY
+)"
+    if [ -n "$matched_ip" ]; then
+      printf "%s|%s|%s|%s|%s\n" "$matched_ip" "$PORT" "$lan_crt" "$lan_key" ""
+      return
+    fi
+    note="LAN cert IP not currently assigned on this host; falling back to 127.0.0.1."
+  fi
+
+  if [ -n "$host" ] && [ "$host" != "127.0.0.1" ] && [ "$host" != "localhost" ] && [ -f "$lan_crt" ] && [ -f "$lan_key" ]; then
+    printf "%s|%s|%s|%s|%s\n" "$host" "$PORT" "$lan_crt" "$lan_key" ""
+    return
+  fi
+
+  host="${host:-127.0.0.1}"
+  if [ -f "$loc_crt" ] && [ -f "$loc_key" ]; then
+    printf "%s|%s|%s|%s|%s\n" "$host" "$PORT" "$loc_crt" "$loc_key" "$note"
+  else
+    printf "%s|%s|||%s\n" "$host" "$PORT" "Using --dev-self-signed TLS cert."
+  fi
+}
+
+query_db_summary() {
+  local db_path="$SERVER_DATA_DIR/central.db"
+  [ -f "$db_path" ] || return 0
+  "$PYTHON" - "$db_path" "$GATEWAY_ID" <<'PY'
+import sqlite3, sys
+from urllib.parse import quote
+
+db_path, gw_id = sys.argv[1], sys.argv[2]
+uri = f"file:{quote(db_path)}?mode=ro"
+try:
+    conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+    gw_row = conn.execute(
+        "SELECT status, last_heartbeat_at FROM gateways WHERE gateway_id = ?",
+        (gw_id,),
+    ).fetchone()
+    if gw_row:
+        print(f"Gateway ({gw_id}): {gw_row[0]}")
+    else:
+        print(f"Gateway ({gw_id}): not provisioned")
+    boards = conn.execute(
+        "SELECT board_id, operational_status, detected_fpga_model FROM boards ORDER BY board_id"
+    ).fetchall()
+    online = [b for b in boards if b[1] == "operational"]
+    if online:
+        print(f"Boards online ({len(online)}):")
+        for bid, _st, model in online:
+            print(f"  - {bid}" + (f" ({model})" if model else ""))
+    else:
+        print("Boards online: 0")
+    conn.close()
+except Exception as exc:
+    print(f"DB status unavailable: {exc}")
+PY
+}
+
+wait_for_port() {
+  local host="$1"
+  local port="$2"
+  "$PYTHON" - "$host" "$port" <<'PY'
+import socket, sys, time
+host, port = sys.argv[1], int(sys.argv[2])
+deadline = time.monotonic() + 12.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.25)
+sys.exit(1)
+PY
+}
+
+notify() {
+  local title="$1"
+  local body="$2"
+  if command -v notify-send >/dev/null 2>&1 && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    notify-send -i "$ICON_PATH" "$title" "$body" >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_start() {
+  local info server_pid host port scheme gw_pids
+  info="$(detect_running)"
+  if [ -n "$info" ]; then
+    IFS='|' read -r server_pid host port scheme gw_pids <<<"$info"
+    if [ -n "$server_pid" ] && [ -n "$gw_pids" ]; then
+      echo "FPGA Nexus is already running: ${scheme}://${host}:${port} (server PID ${server_pid}, gateway PID ${gw_pids})"
+      return 0
+    elif [ -n "$server_pid" ]; then
+      echo "Server is running (PID ${server_pid}) WITHOUT gateway agent. Restarting with gateway enabled..."
+      cmd_stop
+    elif [ -n "$gw_pids" ]; then
+      echo "Orphan gateway agent detected (PID ${gw_pids}). Stopping it before starting..."
+      cmd_stop
+    fi
+  fi
+
+  if [ ! -f "$TOKEN_FILE" ]; then
+    echo "Error: gateway token file not found at '$TOKEN_FILE'." >&2
+    return 1
+  fi
+
+  local cfg cert key note
+  cfg="$(resolve_launch_config)"
+  IFS='|' read -r host port cert key note <<<"$cfg"
+  [ -n "$note" ] && echo "Note: $note"
+
+  local -a cmd=(
+    env PYTHONUNBUFFERED=1 "$PYTHON" -m server.main
+    --host "$host"
+    --port "$port"
+    --data-dir "$SERVER_DATA_DIR"
+    --with-local-gateway
+    --gateway-id "$GATEWAY_ID"
+    --gateway-token-file "$TOKEN_FILE"
+    --gateway-data-dir "$GW_DATA_DIR"
+  )
+  if [ -n "$cert" ] && [ -n "$key" ]; then
+    cmd+=(--tls-cert "$cert" --tls-key "$key")
+  else
+    cmd+=(--dev-self-signed)
+  fi
+  if [ -n "$BOARDS_CONFIG" ]; then
+    cmd+=(--gateway-boards-config "$BOARDS_CONFIG")
+  fi
+
+  echo "=== [$(date -Is)] Starting FPGA Nexus on https://${host}:${port} (gateway ${GATEWAY_ID}) ===" >>"$LOG_FILE"
+  cd "$REPO_DIR"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "${cmd[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "${cmd[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
+  local pid=$!
+  echo "$pid" >"$PID_FILE"
+
+  if ! wait_for_port "$host" "$port"; then
+    echo "Error: server failed to listen on https://${host}:${port} within 12s. Recent log:" >&2
+    tail -n 25 "$LOG_FILE" >&2 || true
+    return 1
+  fi
+
+  sleep 1.2
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "Error: server exited early (PID ${pid}). Recent log:" >&2
+    tail -n 25 "$LOG_FILE" >&2 || true
+    rm -f "$PID_FILE"
+    return 1
+  fi
+
+  info="$(detect_running)"
+  IFS='|' read -r server_pid host port scheme gw_pids <<<"$info"
+  echo "Started FPGA Nexus: ${scheme}://${host}:${port}"
+  echo "  Server PID : ${server_pid}"
+  echo "  Gateway PID: ${gw_pids:-WARNING: not running}"
+  echo "  Logs       : ${LOG_FILE}"
+  if [ -z "$gw_pids" ]; then
+    echo "WARNING: gateway agent did not stay up; check $LOG_FILE" >&2
+    notify "FPGA Nexus Started (Warning)" "Server running at ${scheme}://${host}:${port}, but gateway agent is not running."
+    return 1
+  fi
+  notify "FPGA Nexus Started" "Server & gateway running at ${scheme}://${host}:${port}"
+}
+
+cmd_stop() {
+  local info server_pid host port scheme gw_pids
+  info="$(detect_running)"
+  if [ -z "$info" ]; then
+    rm -f "$PID_FILE"
+    echo "FPGA Nexus is not running."
+    return 0
+  fi
+
+  IFS='|' read -r server_pid host port scheme gw_pids <<<"$info"
+  local -a pids=()
+  [ -n "$server_pid" ] && pids+=("$server_pid")
+  if [ -n "$gw_pids" ]; then
+    local g
+    for g in ${gw_pids//,/ }; do
+      pids+=("$g")
+    done
+  fi
+
+  if [ -n "$server_pid" ]; then
+    kill -TERM "$server_pid" 2>/dev/null || true
+  elif [ -n "$gw_pids" ]; then
+    for g in ${gw_pids//,/ }; do
+      kill -TERM "$g" 2>/dev/null || true
+    done
+  fi
+
+  local i alive=0
+  for i in $(seq 1 32); do
+    alive=0
+    for g in "${pids[@]}"; do
+      if kill -0 "$g" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    [ "$alive" -eq 0 ] && break
+    sleep 0.25
+  done
+
+  if [ "$alive" -eq 1 ]; then
+    for g in "${pids[@]}"; do
+      kill -KILL "$g" 2>/dev/null || true
+    done
+    sleep 0.3
+  fi
+
+  rm -f "$PID_FILE"
+  echo "Stopped FPGA Nexus."
+  notify "FPGA Nexus Stopped" "Server and gateway agent have been stopped."
+}
+
+cmd_run() {
+  local info server_pid host port scheme gw_pids
+  info="$(detect_running)"
+  if [ -n "$info" ]; then
+    IFS='|' read -r server_pid host port scheme gw_pids <<<"$info"
+    echo "FPGA Nexus is already running: ${scheme}://${host}:${port} (server PID ${server_pid:-none}, gateway PID ${gw_pids:-none})." >&2
+    echo "Stop it first with: fpga-nexus stop" >&2
+    return 1
+  fi
+
+  if [ ! -f "$TOKEN_FILE" ]; then
+    echo "Error: gateway token file not found at '$TOKEN_FILE'." >&2
+    return 1
+  fi
+
+  local cfg cert key note
+  cfg="$(resolve_launch_config)"
+  IFS='|' read -r host port cert key note <<<"$cfg"
+  [ -n "$note" ] && echo "Note: $note"
+
+  local -a cmd=(
+    env PYTHONUNBUFFERED=1 "$PYTHON" -m server.main
+    --host "$host"
+    --port "$port"
+    --data-dir "$SERVER_DATA_DIR"
+    --with-local-gateway
+    --gateway-id "$GATEWAY_ID"
+    --gateway-token-file "$TOKEN_FILE"
+    --gateway-data-dir "$GW_DATA_DIR"
+  )
+  if [ -n "$cert" ] && [ -n "$key" ]; then
+    cmd+=(--tls-cert "$cert" --tls-key "$key")
+  else
+    cmd+=(--dev-self-signed)
+  fi
+  if [ -n "$BOARDS_CONFIG" ]; then
+    cmd+=(--gateway-boards-config "$BOARDS_CONFIG")
+  fi
+
+  cd "$REPO_DIR"
+  echo "Starting FPGA Nexus in foreground on https://${host}:${port} (Ctrl+C stops both)..."
+  exec "${cmd[@]}"
+}
+
+status_text() {
+  local info server_pid host port scheme gw_pids
+  info="$(detect_running)"
+  if [ -z "$info" ]; then
+    echo "Status: STOPPED"
+    echo "Server : not running"
+    echo "Gateway: not running"
+    return 1
+  fi
+  IFS='|' read -r server_pid host port scheme gw_pids <<<"$info"
+  if [ -n "$server_pid" ] && [ -n "$gw_pids" ]; then
+    echo "Status: RUNNING"
+  else
+    echo "Status: PARTIAL"
+  fi
+  if [ -n "$server_pid" ]; then
+    echo "URL    : ${scheme}://${host}:${port}"
+    echo "Server : PID ${server_pid}"
+  else
+    echo "Server : not running"
+  fi
+  if [ -n "$gw_pids" ]; then
+    echo "Gateway: PID ${gw_pids}"
+  else
+    echo "Gateway: NOT RUNNING"
+  fi
+  query_db_summary
+  echo "Logs   : ${LOG_FILE}"
+}
+
+cmd_status() {
+  status_text
+}
+
+cmd_open() {
+  local info server_pid host port scheme gw_pids url
+  info="$(detect_running)"
+  if [ -n "$info" ]; then
+    IFS='|' read -r server_pid host port scheme gw_pids <<<"$info"
+    if [ -n "$server_pid" ]; then
+      url="${scheme}://${host}:${port}"
+    fi
+  fi
+  if [ -z "${url:-}" ]; then
+    local cfg cert key note
+    cfg="$(resolve_launch_config)"
+    IFS='|' read -r host port cert key note <<<"$cfg"
+    url="https://${host}:${port}"
+  fi
+  echo "Opening ${url} ..."
+  xdg-open "$url" >/dev/null 2>&1 &
+}
+
+cmd_logs() {
+  if [ ! -f "$LOG_FILE" ]; then
+    echo "No launcher log yet at '$LOG_FILE'."
+    echo "(If the server was started outside fpga-nexus, its output went to that terminal or task.)"
+    return 0
+  fi
+  if [ "${1:-}" = "--no-follow" ]; then
+    tail -n 60 "$LOG_FILE"
+  else
+    tail -n 50 -f "$LOG_FILE"
+  fi
+}
+
+cmd_gui() {
+  if ! command -v zenity >/dev/null 2>&1 || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
+    cmd_start
+    return $?
+  fi
+
+  local info
+  info="$(detect_running)"
+  if [ -z "$info" ]; then
+    local err_out
+    if ! err_out="$(cmd_start 2>&1)"; then
+      zenity --error \
+        --title="FPGA Nexus" \
+        --icon="$ICON_PATH" \
+        --no-markup \
+        --width=480 \
+        --text="Failed to start FPGA Nexus:\n\n${err_out}" 2>/dev/null || true
+      return 1
+    fi
+  else
+    local server_pid host port scheme gw_pids
+    IFS='|' read -r server_pid host port scheme gw_pids <<<"$info"
+    if [ -z "$server_pid" ] || [ -z "$gw_pids" ]; then
+      local err_out
+      if ! err_out="$(cmd_start 2>&1)"; then
+        zenity --error \
+          --title="FPGA Nexus" \
+          --icon="$ICON_PATH" \
+          --no-markup \
+          --width=480 \
+          --text="Failed to start FPGA Nexus:\n\n${err_out}" 2>/dev/null || true
+        return 1
+      fi
+    fi
+  fi
+
+  while true; do
+    local summary choice rc=0
+    summary="$(status_text || true)"
+    choice="$(zenity --info \
+      --title="FPGA Nexus" \
+      --icon="$ICON_PATH" \
+      --no-markup \
+      --width=460 \
+      --ok-label="Open Web UI" \
+      --extra-button="Refresh" \
+      --extra-button="View Logs" \
+      --extra-button="Restart" \
+      --extra-button="Stop Server" \
+      --text="${summary}\n\nClosing this dialog keeps FPGA Nexus running in the background." 2>/dev/null)" || rc=$?
+
+    if [ "$rc" -eq 0 ] && [ -z "$choice" ]; then
+      cmd_open
+      return 0
+    fi
+
+    case "$choice" in
+      "Refresh")
+        continue
+        ;;
+      "View Logs")
+        if [ -f "$LOG_FILE" ]; then
+          tail -n 200 "$LOG_FILE" | zenity --text-info \
+            --title="FPGA Nexus Logs" \
+            --width=820 \
+            --height=520 2>/dev/null || true
+        else
+          zenity --info \
+            --title="FPGA Nexus Logs" \
+            --no-markup \
+            --width=460 \
+            --text="No launcher log yet at:\n${LOG_FILE}\n\n(The currently running server was started outside the launcher.)" 2>/dev/null || true
+        fi
+        ;;
+      "Restart")
+        cmd_stop >/dev/null 2>&1 || true
+        local err_out
+        if ! err_out="$(cmd_start 2>&1)"; then
+          zenity --error \
+            --title="FPGA Nexus" \
+            --icon="$ICON_PATH" \
+            --no-markup \
+            --width=480 \
+            --text="Restart failed:\n\n${err_out}" 2>/dev/null || true
+          return 1
+        fi
+        ;;
+      "Stop Server")
+        cmd_stop >/dev/null 2>&1 || true
+        return 0
+        ;;
+      *)
+        return 0
+        ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<'EOF'
+Usage: fpga-nexus [command]
+
+Commands:
+  start      Start central server + local gateway agent in background (default)
+  stop       Stop central server + gateway agent cleanly
+  restart    Restart central server + gateway agent
+  status     Show server, gateway agent, and connected board status
+  open       Open the FPGA Nexus web UI in your browser
+  logs       Tail launcher logs (pass --no-follow to print once)
+  run        Start in foreground (live output; Ctrl+C stops both)
+  gui        Launch/manage via desktop popup dialog (used by desktop icon)
+  help       Show this help text
+
+Optional environment overrides:
+  FPGA_NEXUS_HOST           Bind host (auto-detects LAN IP matching lan_dev.crt)
+  FPGA_NEXUS_PORT           Port (default: 8443)
+  FPGA_NEXUS_GATEWAY_ID     Gateway ID (default: gw-local-01)
+  FPGA_NEXUS_BOARDS_CONFIG  Optional boards.json path
+  FPGA_NEXUS_TLS_CERT       Custom TLS certificate path
+  FPGA_NEXUS_TLS_KEY        Custom TLS private key path
+EOF
+}
+
+case "${1:-start}" in
+  start)   cmd_start ;;
+  stop)    cmd_stop ;;
+  restart) cmd_stop; cmd_start ;;
+  status)  cmd_status ;;
+  open)    cmd_open ;;
+  logs)    shift || true; cmd_logs "${1:-}" ;;
+  run)     cmd_run ;;
+  gui)     cmd_gui ;;
+  -h|--help|help) usage ;;
+  *)
+    echo "Unknown command: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

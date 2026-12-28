@@ -248,8 +248,8 @@ class TestGatewayHardeningStepB(unittest.TestCase):
         )
 
         # Mock download to write local bytes directly (valid for j1, j2; bad header for jbad).
-        def fake_dl(job_id, _path, _sha):
-            p = self.jobs_dir / f"{job_id}.bit"
+        def fake_dl(job_id, _path, _sha, *, ext=".bit"):
+            p = self.jobs_dir / f"{job_id}{ext}"
             if job_id == "jbad":
                 p.write_bytes(b"NOT_A_XILINX_BIT")
             else:

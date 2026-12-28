@@ -1,0 +1,1470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FPGA Nexus — Bitstream Journey Animation (Top to Bottom)</title>
+  <style>
+    :root {
+      --bg: #F4F7FA;
+      --surface: #FFFFFF;
+      --surface-alt: #F8FAFC;
+      --ink: #172B4D;
+      --muted: #64748B;
+      --blue: #1769AA;
+      --blue-soft: #DCEFFA;
+      --blue-line: #93C5FD;
+      --green: #15966B;
+      --green-soft: #E6F6F0;
+      --green-line: #6EE7B7;
+      --amber: #B47209;
+      --amber-soft: #FEF5E6;
+      --amber-line: #FCD34D;
+      --purple: #5B4B9E;
+      --purple-soft: #F1EEFA;
+      --teal: #0F766E;
+      --teal-soft: #E6F7F5;
+      --red: #DC5050;
+      --border: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --shadow: 0 2px 8px rgba(23, 43, 77, 0.06);
+      --shadow-lg: 0 12px 32px rgba(23, 43, 77, 0.12);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Header */
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      box-shadow: 0 1px 4px rgba(23, 43, 77, 0.05);
+    }
+
+    .topbar-inner {
+      max-width: 1480px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-mark {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: linear-gradient(135deg, #1769AA, #0F4C81);
+      color: #FFFFFF; display: grid; place-items: center;
+      font-weight: 800; font-size: 14px; letter-spacing: -0.02em;
+      flex-shrink: 0;
+    }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand p { margin: 1px 0 0; font-size: 12px; color: var(--muted); }
+
+    .board-switch {
+      display: inline-flex;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 3px;
+      flex-wrap: wrap;
+    }
+
+    .board-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 12.2px;
+      font-weight: 600;
+      padding: 7px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s;
+    }
+    .board-btn:hover { background: var(--surface); color: var(--ink); }
+    .board-btn.active { background: var(--blue); color: #FFFFFF; box-shadow: 0 2px 6px rgba(23, 105, 170, 0.28); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+    /* Main Workspace */
+    .workspace {
+      max-width: 1480px;
+      margin: 18px auto 34px;
+      padding: 0 24px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(340px, 0.85fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 1060px) {
+      .workspace { grid-template-columns: 1fr; }
+      .side-panel { position: static !important; }
+    }
+
+    /* Player Frame */
+    .player-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: var(--shadow-lg);
+      overflow: hidden;
+    }
+
+    .stage-wrap {
+      position: relative;
+      background:
+        radial-gradient(circle at 12% 10%, rgba(23, 105, 170, 0.06), transparent 38%),
+        radial-gradient(circle at 88% 85%, rgba(21, 150, 107, 0.06), transparent 42%),
+        #FAFBFD;
+      padding: 18px 20px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .stage-hud {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .rec-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.2px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+    }
+
+    .rec-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--muted);
+    }
+    .rec-dot.playing {
+      background: var(--green);
+      box-shadow: 0 0 0 4px rgba(21, 150, 107, 0.2);
+      animation: pulseDot 1.2s infinite;
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+
+    .hud-right {
+      display: flex;
+      gap: 7px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .chip {
+      font-family: var(--mono);
+      font-size: 10.8px;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+    }
+    .chip.amber { background: var(--amber-soft); border-color: #F4D59B; color: var(--amber); }
+    .chip.green { background: var(--green-soft); border-color: #A7DFC9; color: var(--green); }
+    .chip.blue { background: var(--blue-soft); border-color: var(--blue-line); color: var(--blue); }
+
+    /* SVG stage */
+    #journeySvg {
+      width: 100%;
+      height: auto;
+      display: block;
+      user-select: none;
+    }
+
+    /* Animated SVG styles */
+    .lane-rect {
+      fill: #FFFFFF;
+      stroke: #CBD5E1;
+      stroke-width: 1.5;
+      transition: fill 0.28s ease, stroke 0.28s ease, filter 0.28s ease;
+    }
+    .lane-rect.active {
+      stroke-width: 2.6;
+      filter: url(#softGlow);
+    }
+    .lane-rect.done {
+      fill: #F6FBF9;
+      stroke: #86D4B8;
+    }
+    .lane-badge-bg { fill: #F1F5F9; stroke: #E2E8F0; stroke-width: 1; }
+    .lane-title { font-family: var(--sans); font-size: 13px; font-weight: 700; fill: #172B4D; }
+    .lane-sub { font-family: var(--mono); font-size: 10.2px; fill: #64748B; }
+    .lane-num { font-family: var(--sans); font-size: 11px; font-weight: 800; fill: #FFFFFF; }
+    .spine-bg { stroke: #E2E8F0; stroke-width: 5; fill: none; stroke-linecap: round; }
+    .spine-fill { stroke: #1769AA; stroke-width: 5; fill: none; stroke-linecap: round; }
+    .ret-bg { stroke: #E2E8F0; stroke-width: 3; stroke-dasharray: 5 5; fill: none; }
+    .ret-fill { stroke: #15966B; stroke-width: 3.4; fill: none; stroke-linecap: round; }
+
+    .pkt-glow { filter: url(#packetGlow); }
+    .side-tag { font-family: var(--sans); font-size: 9.8px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; fill: #64748B; }
+
+    /* Subtitle Strip */
+    .subtitle-bar {
+      background: #0F233D;
+      color: #F8FAFC;
+      padding: 13px 20px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-height: 68px;
+    }
+
+    .sub-chapter {
+      flex-shrink: 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: rgba(147, 197, 253, 0.18);
+      border: 1px solid rgba(147, 197, 253, 0.45);
+      color: #BAE6FD;
+    }
+
+    .sub-text {
+      font-size: 13.6px;
+      line-height: 1.45;
+      color: #F1F5F9;
+    }
+
+    /* Controls Bar */
+    .controls-bar {
+      background: var(--surface);
+      padding: 13px 20px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .scrubber-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .timeline-track {
+      position: relative;
+      height: 12px;
+      background: #E9EFF6;
+      border-radius: 999px;
+      cursor: pointer;
+      border: 1px solid var(--border);
+    }
+
+    .timeline-fill {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      background: linear-gradient(90deg, #1769AA, #15966B);
+      border-radius: 999px;
+      pointer-events: none;
+    }
+
+    .timeline-thumb {
+      position: absolute;
+      top: 50%;
+      left: 0%;
+      width: 16px; height: 16px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      border: 3px solid var(--blue);
+      transform: translate(-50%, -50%);
+      box-shadow: 0 2px 6px rgba(23, 43, 77, 0.25);
+      pointer-events: none;
+    }
+
+    .chapter-dots {
+      display: grid;
+      grid-template-columns: repeat(10, 1fr);
+      gap: 4px;
+    }
+
+    .ch-dot-btn {
+      border: 0;
+      background: transparent;
+      padding: 2px 0;
+      cursor: pointer;
+      font-family: var(--mono);
+      font-size: 9.8px;
+      font-weight: 600;
+      color: var(--muted);
+      border-radius: 4px;
+      transition: all 0.12s;
+    }
+    .ch-dot-btn:hover { background: var(--surface-alt); color: var(--ink); }
+    .ch-dot-btn.active { color: var(--blue); background: var(--blue-soft); font-weight: 700; }
+
+    .ctrl-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .ctrl-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .btn {
+      height: 36px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 12.6px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.14s;
+    }
+    .btn:hover { background: var(--surface-alt); border-color: var(--blue); color: var(--blue); }
+    .btn.primary {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #FFFFFF;
+      min-width: 98px;
+      justify-content: center;
+    }
+    .btn.primary:hover { background: #12568C; border-color: #12568C; color: #FFFFFF; }
+    .btn.toggled { background: var(--green-soft); border-color: var(--green); color: var(--green); }
+
+    .speed-select {
+      height: 36px;
+      padding: 0 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 12.4px;
+      font-weight: 600;
+    }
+
+    .time-readout {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    /* Side Panel */
+    .side-panel {
+      position: sticky;
+      top: 84px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .card h2 {
+      margin: 0 0 6px;
+      font-size: 15.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .card h3 {
+      margin: 0 0 9px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .scene-desc {
+      margin: 0 0 11px;
+      font-size: 13.2px;
+      color: #334155;
+      line-height: 1.5;
+    }
+
+    .shield-box {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      background: var(--purple-soft);
+      border: 1px solid #D5CDF0;
+      border-radius: 9px;
+      padding: 9px 11px;
+      font-size: 12px;
+      color: #3E3175;
+    }
+
+    .shield-icon {
+      width: 22px; height: 22px; border-radius: 6px;
+      background: var(--purple); color: #FFFFFF;
+      display: grid; place-items: center; font-size: 11px; font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .kv-item {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .kv-item.wide { grid-column: 1 / -1; }
+    .kv-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 700;
+      margin-bottom: 2px;
+    }
+    .kv-val {
+      font-family: var(--mono);
+      font-size: 11.4px;
+      color: var(--ink);
+      font-weight: 600;
+      word-break: break-word;
+    }
+
+    /* Live Terminal */
+    .terminal {
+      background: #0F172A;
+      color: #E2E8F0;
+      border-radius: 10px;
+      padding: 11px 12px;
+      font-family: var(--mono);
+      font-size: 11.2px;
+      line-height: 1.5;
+      height: 190px;
+      overflow-y: auto;
+      border: 1px solid #1E293B;
+    }
+
+    .log-line { display: flex; gap: 7px; margin-bottom: 3px; }
+    .log-ts { color: #64748B; flex-shrink: 0; }
+    .log-ok { color: #4ADE80; }
+    .log-info { color: #7DD3FC; }
+    .log-warn { color: #FCD34D; }
+
+    /* Hardware Preview Widget */
+    .hw-box {
+      background: #0B192C;
+      border-radius: 10px;
+      padding: 13px 14px;
+      color: #E2E8F0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border: 1px solid #1E3A5F;
+    }
+
+    .hw-meta strong { display: block; font-size: 12.6px; color: #FFFFFF; }
+    .hw-meta span { font-family: var(--mono); font-size: 10.6px; color: #94A3B8; }
+
+    .led-row { display: flex; align-items: center; gap: 6px; }
+    .led {
+      width: 14px; height: 14px; border-radius: 50%;
+      background: #1E293B;
+      border: 1.5px solid #334155;
+      transition: background 0.1s, box-shadow 0.1s;
+    }
+    .led.on-green {
+      background: #22C55E;
+      border-color: #86EFAC;
+      box-shadow: 0 0 10px rgba(34, 197, 94, 0.9);
+    }
+    .led.on-amber {
+      background: #F59E0B;
+      border-color: #FDE68A;
+      box-shadow: 0 0 10px rgba(245, 158, 11, 0.9);
+    }
+    .led.on-cyan {
+      background: #06B6D4;
+      border-color: #A5F3FC;
+      box-shadow: 0 0 10px rgba(6, 182, 212, 0.9);
+    }
+
+    .seg-display {
+      font-family: var(--mono);
+      font-size: 20px;
+      font-weight: 800;
+      min-width: 38px;
+      text-align: center;
+      padding: 3px 6px;
+      border-radius: 6px;
+      background: #160B0B;
+      border: 1px solid #472020;
+      color: #F87171;
+      text-shadow: 0 0 8px rgba(248, 113, 113, 0.8);
+      letter-spacing: 0.05em;
+    }
+
+    .hint-line {
+      font-size: 11.4px;
+      color: var(--muted);
+      text-align: center;
+      margin-top: 2px;
+    }
+
+    .kbd {
+      font-family: var(--mono);
+      font-size: 10.2px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">FN</div>
+        <div>
+          <h1>Bitstream Journey — Animated Walkthrough (Top to Bottom)</h1>
+          <p>Watch a real FPGA design travel from your laptop, through validation and the gateway, down to blinking LEDs</p>
+        </div>
+      </div>
+
+      <div class="board-switch" role="group" aria-label="Choose board family">
+        <button class="board-btn active" data-board="pynq" type="button">
+          <span class="dot" style="background:#1769AA"></span>PYNQ-Z2 (.bit)
+        </button>
+        <button class="board-btn" data-board="lattice" type="button">
+          <span class="dot" style="background:#15966B"></span>Lattice ECP5 (.bit)
+        </button>
+        <button class="board-btn" data-board="shrike" type="button">
+          <span class="dot" style="background:#D97706"></span>Shrike-lite (.bin)
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT: VIDEO STAGE + SUBTITLES + CONTROLS -->
+    <section class="player-card" aria-label="Animated bitstream video player">
+      <div class="stage-wrap">
+        <div class="stage-hud">
+          <span class="rec-pill">
+            <span id="recDot" class="rec-dot playing"></span>
+            <span id="recLabel">Playing</span>
+          </span>
+          <div class="hud-right">
+            <span id="hudBoardChip" class="chip blue">PYNQ-Z2 · XC7Z020</span>
+            <span id="hudFileChip" class="chip">blink.bit</span>
+            <span id="hudStatusChip" class="chip green">Hardware Verified</span>
+          </div>
+        </div>
+
+        <svg id="journeySvg" viewBox="0 0 760 760" role="img" aria-label="Top-to-bottom bitstream flow animation">
+          <defs>
+            <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+              <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#1769AA" flood-opacity="0.22" />
+            </filter>
+            <filter id="packetGlow" x="-80%" y="-80%" width="260%" height="260%">
+              <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#15966B" flood-opacity="0.55" />
+            </filter>
+            <linearGradient id="pktGradBlue" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#1E88E5" />
+              <stop offset="100%" stop-color="#155FA0" />
+            </linearGradient>
+            <linearGradient id="pktGradGreen" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#10B981" />
+              <stop offset="100%" stop-color="#0F766E" />
+            </linearGradient>
+            <linearGradient id="pktGradAmber" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#F59E0B" />
+              <stop offset="100%" stop-color="#B45309" />
+            </linearGradient>
+            <marker id="downArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 9 5 L 0 9 z" fill="#1769AA" />
+            </marker>
+            <marker id="upArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 9 5 L 0 9 z" fill="#15966B" />
+            </marker>
+          </defs>
+
+          <!-- Vertical lane labels -->
+          <text x="58" y="20" text-anchor="middle" class="side-tag">Bitstream Down</text>
+          <text x="702" y="20" text-anchor="middle" class="side-tag">Live Logs Up</text>
+
+          <!-- Left Downward Spine -->
+          <path id="spineBg" class="spine-bg" d="M 58 42 L 58 726" />
+          <path id="spineFill" class="spine-fill" d="M 58 42 L 58 42" />
+
+          <!-- Right Upward Return Lane (Logs + HW Confirm) -->
+          <path id="retBg" class="ret-bg" d="M 702 722 L 702 128" />
+          <path id="retFill" class="ret-fill" d="M 702 722 L 702 722" />
+
+          <!-- Layer boxes injected safely via JS -->
+          <g id="nodesLayer"></g>
+
+          <!-- Animated trailing pulse ring -->
+          <circle id="packetPulse" cx="58" cy="60" r="14" fill="rgba(23,105,170,0.18)" opacity="0" />
+
+          <!-- Animated moving bitstream packet -->
+          <g id="bitstreamPacket" class="pkt-glow" transform="translate(58, 60)">
+            <rect id="pktBody" x="-26" y="-14" width="52" height="28" rx="8" fill="url(#pktGradBlue)" stroke="#FFFFFF" stroke-width="2" />
+            <text id="pktText" x="0" y="4" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="800" fill="#FFFFFF">.BIT</text>
+          </g>
+
+          <!-- Animated upward log / ACK orb -->
+          <g id="logOrb" transform="translate(702, 718)" opacity="0">
+            <rect x="-24" y="-11" width="48" height="22" rx="11" fill="#15966B" stroke="#FFFFFF" stroke-width="1.8" />
+            <text id="logOrbText" x="0" y="3.5" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.6" font-weight="800" fill="#FFFFFF">LOG</text>
+          </g>
+        </svg>
+      </div>
+
+      <!-- Video Subtitles -->
+      <div class="subtitle-bar" aria-live="polite">
+        <span id="subChapter" class="sub-chapter">01 / 10</span>
+        <span id="subText" class="sub-text">Your laptop compiles the design into a bitstream file first — the gateway never runs synthesis.</span>
+      </div>
+
+      <!-- Video Controls -->
+      <div class="controls-bar">
+        <div class="scrubber-wrap">
+          <div id="timelineTrack" class="timeline-track" role="slider" aria-label="Animation progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+            <div id="timelineFill" class="timeline-fill"></div>
+            <div id="timelineThumb" class="timeline-thumb"></div>
+          </div>
+          <div id="chapterDots" class="chapter-dots"></div>
+        </div>
+
+        <div class="ctrl-row">
+          <div class="ctrl-group">
+            <button id="playPauseBtn" class="btn primary" type="button">Pause</button>
+            <button id="restartBtn" class="btn" type="button">Restart</button>
+            <button id="prevBtn" class="btn" type="button">Prev</button>
+            <button id="nextBtn" class="btn" type="button">Next</button>
+            <button id="loopBtn" class="btn toggled" type="button">Loop: On</button>
+            <button id="voiceBtn" class="btn" type="button">Voice: Off</button>
+          </div>
+          <div class="ctrl-group">
+            <select id="speedSelect" class="speed-select" aria-label="Playback speed">
+              <option value="0.65">0.65× Slow</option>
+              <option value="1.0" selected>1.0× Normal</option>
+              <option value="1.5">1.5× Fast</option>
+              <option value="2.0">2.0× Very Fast</option>
+            </select>
+            <span id="timeReadout" class="time-readout">00:00 / 00:40</span>
+          </div>
+        </div>
+        <div class="hint-line">
+          Shortcuts: <span class="kbd">Space</span> Play/Pause · <span class="kbd">←</span>/<span class="kbd">→</span> Step Scene · <span class="kbd">R</span> Restart · Click any block or timeline chapter to jump
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: LIVE INSPECTOR, PACKET STATE, LOG STREAM, MINI BOARD -->
+    <aside class="side-panel">
+      <div class="card">
+        <h3>
+          <span id="sceneBadge">SCENE 1 OF 10</span>
+          <span id="sceneLayerTag" style="color:var(--blue)">Layer 1 · Host PC</span>
+        </h3>
+        <h2 id="sceneTitle">Build the Bitstream on Your Laptop</h2>
+        <p id="sceneDesc" class="scene-desc"></p>
+        <div class="shield-box">
+          <div class="shield-icon">✓</div>
+          <div>
+            <strong style="display:block;font-size:11.2px;text-transform:uppercase;letter-spacing:0.04em;">Safety Check Here</strong>
+            <span id="sceneShield"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Live Packet Inspector <span id="pktStateTag" style="color:var(--green)">LOCAL</span></h3>
+        <div class="kv-grid">
+          <div class="kv-item">
+            <div class="kv-label">File</div>
+            <div id="kvFile" class="kv-val">—</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-label">Size</div>
+            <div id="kvSize" class="kv-val">—</div>
+          </div>
+          <div class="kv-item wide">
+            <div class="kv-label">SHA-256 Fingerprint</div>
+            <div id="kvSha" class="kv-val">—</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-label">Transport</div>
+            <div id="kvTransport" class="kv-val">—</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-label">Lock / Queue</div>
+            <div id="kvLock" class="kv-val">—</div>
+          </div>
+          <div class="kv-item wide">
+            <div class="kv-label">Active Command / Endpoint</div>
+            <div id="kvEndpoint" class="kv-val">—</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Live Programming Log Stream <span id="logLiveTag" style="color:var(--muted)">IDLE</span></h3>
+        <div id="terminalBox" class="terminal" aria-live="polite"></div>
+      </div>
+
+      <div class="card">
+        <h3>Physical Board Output <span id="hwStatusTag" style="color:var(--muted)">WAITING</span></h3>
+        <div class="hw-box">
+          <div class="hw-meta">
+            <strong id="hwBoardTitle">PYNQ-Z2 (XC7Z020)</strong>
+            <span id="hwBoardSub">JP4 = JTAG · Waiting for bitstream...</span>
+          </div>
+          <div id="hwVisual" class="led-row"></div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const SCENE_DURATION = 4.0; // seconds per scene at 1.0x
+      const TOTAL_SCENES = 10;
+      const TOTAL_TIME = SCENE_DURATION * TOTAL_SCENES;
+
+      const NODES = [
+        { id: 0, y: 38,  h: 62, title: "1. Your Host PC",              sub: "Build .bit / .bin locally",                    badge: "LOCAL",    accent: "#1769AA" },
+        { id: 1, y: 114, h: 62, title: "2. Web Browser (Arctic White)", sub: "web/static/js/api.js · SHA-256 hash",          badge: "HTTPS",    accent: "#1769AA" },
+        { id: 2, y: 190, h: 62, title: "3. Server Validation Gate",     sub: "server/app.py + common/bitstream.py",          badge: "CHECK",    accent: "#5B4B9E" },
+        { id: 3, y: 266, h: 62, title: "4. Permanent Project Shelf",    sub: "data/server/project_artifacts/ (0700)",        badge: "SAVED",    accent: "#15966B" },
+        { id: 4, y: 342, h: 62, title: "5. Job Staging Tray",           sub: "data/server/bitstreams/ (168 h TTL)",          badge: "STAGED",   accent: "#B47209" },
+        { id: 5, y: 418, h: 62, title: "6. Encrypted WSS + HTTPS Pipe", sub: "/ws/gateway dispatch → GET /bitstream",        badge: "WSS+TLS",  accent: "#1769AA" },
+        { id: 6, y: 494, h: 62, title: "7. Gateway FIFO Queue & Locks", sub: "gateway.db · threading.Lock + flock",          badge: "LOCKED",   accent: "#0F766E" },
+        { id: 7, y: 570, h: 62, title: "8. Board Probe & Adapter",      sub: "detector.py + programmer.py (shell=False)",    badge: "ADAPTER",  accent: "#B47209" },
+        { id: 8, y: 646, h: 72, title: "9. Physical FPGA Board",        sub: "Receives config & drives real LEDs/display",   badge: "HARDWARE", accent: "#15966B" },
+      ];
+
+      const BOARD_DATA = {
+        pynq: {
+          label: "PYNQ-Z2",
+          hudChip: "PYNQ-Z2 · XC7Z020",
+          hudStatus: "Hardware Verified",
+          hudStatusClass: "green",
+          pktLabel: ".BIT",
+          pktGrad: "url(#pktGradBlue)",
+          color: "#1769AA",
+          file: "nexus_blink.bit",
+          size: "4,045,667 B (~3.9 MiB)",
+          sha: "7047fd14d0ec37206b3f7a20fd0d16c9b2aa09f4eafdcedf03586e4034356747",
+          toolchain: "Vivado or ~/opt/openxc7 (on user's PC)",
+          target: "pynq_z2 · 0403:6010 (Xilinx / TUL · 0:10.3)",
+          validatorName: "xilinx_7series_bit (header + part xc7z020 + sync word)",
+          adapterCmd: "openFPGALoader -b pynq_z2 --busdev-num 001:030",
+          hwSubIdle: "JP4 = JTAG · Waiting for bitstream...",
+          hwSubDone: "LED0 blinking ~1 Hz (physically verified)",
+          transportLabel: "FTDI USB-JTAG",
+          expectedOutcome: "LED0 blinks cleanly at ~1 Hz. Click Pass and release the board.",
+          uploadExt: ".bit",
+          progLog: [
+            ["info", "Acquiring threading.Lock + flock for pynq_z2..."],
+            ["info", "USB match: Xilinx/TUL (0403:6010), usb_path 0:10.3"],
+            ["info", "JTAG OK: ARM DAP (0x4ba00477) + XC7Z020 (0x03727093)"],
+            ["info", "Exec: openFPGALoader -b pynq_z2 --busdev-num 001:030"],
+            ["ok",   "Loading to SRAM: 100.00% Done (return_code=0)"],
+          ],
+          note: "Hardware verified on real PYNQ-Z2 (LED0 blink).",
+          hwKind: "pynq",
+        },
+        lattice: {
+          label: "Lattice ECP5",
+          hudChip: "ECP5-5G Versa · LFE5UM5G-45F",
+          hudStatus: "4× Hardware Verified",
+          hudStatusClass: "green",
+          pktLabel: ".BIT",
+          pktGrad: "url(#pktGradGreen)",
+          color: "#15966B",
+          file: "versa_countdown.bit",
+          size: "1,032,328 B (1.0 MiB)",
+          sha: "731184811913517b729c801961bf0a63b3e2695aebbcb3228f6a275d238bf072",
+          toolchain: "OSS CAD Suite ~/opt/ecp5 (Yosys + nextpnr-ecp5 + ecppack)",
+          target: "lattice_ecp5_versa_01 · 0403:6010 (FTDI · FT1V73S6)",
+          validatorName: "lattice_ecp5_bit (Part + 0xBDB3 + 0x81112043 + 0x5E000000)",
+          adapterCmd: "openFPGALoader -c ft2232 --file-type bit --misc-device 0x00191043,8,ispclock --index-chain 0",
+          hwSubIdle: "J50 factory default · Waiting for bitstream...",
+          hwSubDone: "10→0 countdown → 8-LED chase verified!",
+          transportLabel: "FTDI USB-JTAG (+ispClock)",
+          expectedOutcome: "14-seg counts 10→0, then D25–D29 chase fast in one direction.",
+          uploadExt: ".bit",
+          progLog: [
+            ["info", "Acquiring threading.Lock + flock for lattice_ecp5_versa_01..."],
+            ["info", "USB match: FTDI/Lattice (0403:6010), serial FT1V73S6"],
+            ["info", "JTAG chain: [0] LFE5UM5G-45 (0x81112043), [1] ispClock (0x00191043)"],
+            ["info", "Exec: openFPGALoader -c ft2232 --misc-device ispclock --index-chain 0"],
+            ["ok",   "Loading: 100.00% Done · Disable config: DONE (~1.48 s)"],
+          ],
+          note: "Hardware verified across all 4 Lattice boards.",
+          hwKind: "lattice",
+        },
+        shrike: {
+          label: "Shrike-lite",
+          hudChip: "Shrike-lite v1.0 · RP2040 + SLG47910V",
+          hudStatus: "Preview · Awaiting USB",
+          hudStatusClass: "amber",
+          pktLabel: ".BIN",
+          pktGrad: "url(#pktGradAmber)",
+          color: "#B47209",
+          file: "led_blink.bin",
+          size: "46,408 B (exact fixed size)",
+          sha: "5cda7261fdeb4b1f60fdb3c9a33b2893f76bb3a6c800fcf3de0627a51aed8d28",
+          toolchain: "Renesas ForgeFPGA Workshop (on user's PC)",
+          target: "vicharak_shrike_lite_01 · 2e8a:0005 (/dev/ttyACM*)",
+          validatorName: "forgefpga_slg47910_bin (46,408 B + 1280×0x00 + 0xAA22FF11 + footer)",
+          adapterCmd: "mpremote connect /dev/ttyACM0 fs cp ... :nexus_active.bin && shrike.flash()",
+          hwSubIdle: "Simulated preview (M17-F USB check pending)",
+          hwSubDone: "Preview: RP2040 → SPI0 → FPGA GPIO16 blink",
+          transportLabel: "USB-CDC → MicroPython → SPI0",
+          expectedOutcome: "Simulated preview: once USB is connected, GPIO16 LED blinks.",
+          uploadExt: ".bin",
+          progLog: [
+            ["warn", "PREVIEW — mocked flow (physical USB test pending M17-F)"],
+            ["info", "USB-CDC scan: /dev/ttyACM0 (expected 2e8a:0005)"],
+            ["info", "REPL probe: import shrike; print('SHRIKE_OK')"],
+            ["info", "Copy led_blink.bin -> :nexus_active.bin (46,408 bytes)"],
+            ["ok",   "shrike.flash(':nexus_active.bin') -> SHRIKE_FLASH_OK"],
+          ],
+          note: "Software & 6/6 mocked tests ready; waiting on USB enumeration.",
+          hwKind: "shrike",
+        }
+      };
+
+      function buildScenes(b) {
+        return [
+          {
+            nodeIdx: 0, pktY: 69, spineY: 69, retY: 722, state: "LOCAL BUILD", logTag: "HOST",
+            title: "Build the Bitstream on Your Laptop",
+            subtitle: `Your own PC compiles Verilog/RTL into ${b.file} — the Gateway PC never runs synthesis.`,
+            desc: `Everything starts on your computer using ${b.toolchain}. The finished ${b.uploadExt} file contains the wiring blueprint for ${b.label}.`,
+            shield: "Keeping synthesis on user PCs isolates heavy builds and untrusted tools from lab hardware.",
+            transport: "Local disk", lock: "None", endpoint: b.file,
+            logs: [
+              ["info", `Design compiled locally -> ${b.file}`],
+              ["info", `Target board family: ${b.label}`],
+              ["ok",   `File size: ${b.size}`],
+            ]
+          },
+          {
+            nodeIdx: 1, pktY: 145, spineY: 145, retY: 722, state: "HASHING", logTag: "BROWSER",
+            title: "Browser Picks File & Computes SHA-256",
+            subtitle: `In My Projects, the website restricts the picker to ${b.uploadExt} and fingerprints the file before upload.`,
+            desc: "api.js reads your file inside the browser, computes a unique 64-character SHA-256 fingerprint, and sends it with your Bearer login token over encrypted HTTPS.",
+            shield: "TLS 1.2+ encryption protects uploads; sessionStorage Bearer token avoids cookie CSRF.",
+            transport: "HTTPS POST (TLS 1.2+)", lock: "Rate limit: 30/min", endpoint: "POST /api/v1/projects/{pid}/artifacts",
+            logs: [
+              ["info", `Browser picked ${b.file} (accepted: ${b.uploadExt})`],
+              ["info", `SHA-256: ${b.sha.slice(0, 28)}...`],
+              ["info", "Uploading over HTTPS with Bearer token..."],
+            ]
+          },
+          {
+            nodeIdx: 2, pktY: 221, spineY: 221, retY: 722, state: "VALIDATING", logTag: "SERVER",
+            title: "Server Opens & Inspects Real File Bytes",
+            subtitle: `The server NEVER trusts the ${b.uploadExt} filename alone — it checks real binary structure and chip compatibility.`,
+            desc: `common/bitstream.py dispatches to ${b.validatorName}. Any corrupted, truncated, oversized, or wrong-board file is rejected immediately.`,
+            shield: "Board-specific validator + 64 MiB cap + X-Filename slash rejection + SHA-256 check.",
+            transport: "Internal server call", lock: "Strict schema", endpoint: `BITSTREAM_VALIDATORS[${b.uploadExt}]`,
+            logs: [
+              ["info", `Validator selected: ${b.validatorName.split(" ")[0]}`],
+              ["info", "Checking header, sync pattern, size & target chip..."],
+              ["ok",   "Bitstream integrity & SHA-256 MATCH!"],
+            ]
+          },
+          {
+            nodeIdx: 3, pktY: 297, spineY: 297, retY: 722, state: "SAVED", logTag: "STORAGE",
+            title: "Saved Once on Your Permanent Shelf",
+            subtitle: "The file is stored inside project_artifacts/ under a random ID so you never have to re-upload it.",
+            desc: "Your file now lives safely inside data/server/project_artifacts/ (permissions 0700). Automatic cleanup never deletes project library files (quota: 100 files / 512 MiB per project).",
+            shield: "Atomic writes with owner-only 0700 folder permissions and collision-proof artifact_id names.",
+            transport: "Local disk write", lock: "Project quota OK", endpoint: `data/server/project_artifacts/{id}${b.uploadExt}`,
+            logs: [
+              ["ok",   `Saved permanently as artifact_id${b.uploadExt}`],
+              ["info", "TTL cleanup: EXEMPT (permanent library)"],
+              ["info", "Recorded in central.db -> project_artifacts"],
+            ]
+          },
+          {
+            nodeIdx: 4, pktY: 373, spineY: 373, retY: 722, state: "STAGED", logTag: "UPLOAD TAB",
+            title: "Click Program → Copy Staged & Live Logs Open",
+            subtitle: "When you hit Program, a short-lived copy lands in bitstreams/ and the Live Log box appears instantly!",
+            desc: "CentralStore confirms you hold the active reservation for this exact board, copies the file into the ephemeral staging tray (168 h TTL / 2 GiB cap), and your browser immediately begins 2 s log polling.",
+            shield: "SQLite partial unique index guarantees only ONE active reservation per physical board.",
+            transport: "HTTPS + DB tx", lock: "Board reserved", endpoint: "POST /api/v1/jobs/from-artifact -> 202",
+            logs: [
+              ["info", "Reservation ownership verified in central.db"],
+              ["info", `Staged copy -> bitstreams/{job_id}${b.uploadExt}`],
+              ["ok",   "202 Queued — Upload & Program live panel active!"],
+            ]
+          },
+          {
+            nodeIdx: 5, pktY: 449, spineY: 449, retY: 600, state: "DISPATCHED", logTag: "WSS / HTTPS",
+            title: "Ticket Pushed Down, Bitstream Pulled Securely",
+            subtitle: "Server pings the outbound Gateway over WebSocket; Gateway downloads the file over HTTPS.",
+            desc: "The Gateway opens zero incoming ports — it dialed IN to /ws/gateway earlier. It receives job_dispatch, checks download_path against SAFE_DOWNLOAD_PATH_RE, and fetches the staged copy with no-store.",
+            shield: "Strict download URL regex + symlink rejection + Cache-Control: no-store + bounded 256/512 outboxes.",
+            transport: "WSS + HTTPS GET", lock: "Outbox bounded", endpoint: "GET /api/v1/gateway/jobs/{jid}/bitstream",
+            logs: [
+              ["info", "WSS -> job_dispatch received by gw-local-01"],
+              ["info", "SAFE_DOWNLOAD_PATH_RE verified"],
+              ["ok",   `Downloaded ${b.file} — SHA-256 re-verified!`],
+            ]
+          },
+          {
+            nodeIdx: 6, pktY: 525, spineY: 525, retY: 520, state: "LOCKED", logTag: "FIFO QUEUE",
+            title: "Wait Your Turn & Grab Double Locks",
+            subtitle: "Per-board FIFO queue + thread lock + Linux flock make overlapping flashes impossible.",
+            desc: "GatewayJobManager saves the job inside gateway.db (0600) in a fair single-file line for that exact board. Before touching hardware, programmer.py acquires both threading.Lock and OS fcntl.flock.",
+            shield: "Even two separate Python processes cannot flash the same board simultaneously.",
+            transport: "Local SQLite queue", lock: "FIFO + flock", endpoint: "data/gateway.db + data/locks/*.lock",
+            logs: [
+              ["info", `Enqueued at head of ${b.target.split(" ")[0]} FIFO`],
+              ["info", "Acquired threading.Lock + cross-process flock"],
+              ["ok",   "Board locked exclusively for this job"],
+            ]
+          },
+          {
+            nodeIdx: 7, pktY: 601, spineY: 601, retY: 410, state: "FLASHING", logTag: "PROGRAMMER",
+            title: "Identify Exact Board & Run Safe Adapter",
+            subtitle: `detector.py confirms the exact physical board, then runs ${b.adapterCmd.split(" ")[0]} with shell=False.`,
+            desc: `Target: ${b.target}. PYNQ and Lattice share 0403:6010, so vendor/model + serial/usb_path keep them separate. Fixed argument list runs with timeout protection (process-group kill if hung).`,
+            shield: "shell=False blocks command injection; regex guards USB busdev, serials & /dev/ttyACM*.",
+            transport: b.transportLabel, lock: "Exclusive HW lock", endpoint: b.adapterCmd,
+            logs: b.progLog.slice(0, 4)
+          },
+          {
+            nodeIdx: 8, pktY: 682, spineY: 682, retY: 280, state: "PROGRAMMED", logTag: "HARDWARE",
+            title: "Bitstream Loads Into Physical FPGA Silicon!",
+            subtitle: `${b.file} configures the chip in volatile SRAM mode — watch the live hardware indicator!`,
+            desc: `${b.progLog[4][1]} The physical chip now runs your digital logic circuit directly in SRAM (safe & reversible — clears on power-off). ${b.note}`,
+            shield: "Volatile SRAM only — never overwrites permanent board flash or changes boot jumpers.",
+            transport: b.transportLabel, lock: "Lock releasing", endpoint: b.target,
+            logs: b.progLog
+          },
+          {
+            nodeIdx: 1, pktY: 145, spineY: 726, retY: 132, state: "COMPLETE", logTag: "LIVE UI",
+            title: "Logs & Pass/Fail Return Straight to Your Screen",
+            subtitle: b.expectedOutcome,
+            desc: "The Gateway streams final exit code and stdout/stderr back UP the encrypted WSS pipe. Upload & Program displays them instantly with Hardware Verification Pass/Fail buttons so you can confirm and release the board.",
+            shield: "Immutable terminal job state + full audit trail in central.db + reservation released cleanly.",
+            transport: "WSS job_result → Browser", lock: "Ready for release", endpoint: "POST /hardware-confirm & /boards/{id}/release",
+            logs: [
+              ...b.progLog.slice(3),
+              ["ok",   "WSS -> job_result delivered (terminal state immutable)"],
+              ["ok",   "Shown instantly in Upload & Program — awaiting confirm!"],
+            ]
+          }
+        ];
+      }
+
+      // Render static layer boxes inside SVG using safe DOM APIs
+      const svgNS = "http://www.w3.org/2000/svg";
+      const nodesLayer = document.getElementById("nodesLayer");
+      const nodeEls = [];
+
+      function svgEl(tag, attrs, text) {
+        const el = document.createElementNS(svgNS, tag);
+        if (attrs) Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+        if (text !== undefined) el.textContent = text;
+        return el;
+      }
+
+      NODES.forEach((n, idx) => {
+        const g = svgEl("g", { class: "layer-node", "data-idx": String(idx), style: "cursor:pointer;" });
+        const rect = svgEl("rect", { x: 96, y: n.y, width: 568, height: n.h, rx: 12, class: "lane-rect" });
+        const accentBar = svgEl("rect", { x: 96, y: n.y, width: 6, height: n.h, rx: 3, fill: n.accent });
+        const numCircle = svgEl("circle", { cx: 126, cy: n.y + n.h / 2, r: 12.5, fill: n.accent });
+        const numText = svgEl("text", { x: 126, y: n.y + n.h / 2 + 4, "text-anchor": "middle", class: "lane-num" }, String(idx + 1));
+        const title = svgEl("text", { x: 150, y: n.y + 26, class: "lane-title" }, n.title);
+        const sub = svgEl("text", { x: 150, y: n.y + 44, class: "lane-sub" }, n.sub);
+        const badgeBg = svgEl("rect", { x: 566, y: n.y + (n.h - 24) / 2, width: 82, height: 24, rx: 6, class: "lane-badge-bg" });
+        const badgeText = svgEl("text", {
+          x: 607, y: n.y + n.h / 2 + 3.5, "text-anchor": "middle",
+          "font-family": "ui-monospace, monospace", "font-size": "9.6", "font-weight": "700", fill: "#334155"
+        }, n.badge);
+        // Left spine connector tick
+        const tickL = svgEl("line", { x1: 62, y1: n.y + n.h / 2, x2: 96, y2: n.y + n.h / 2, stroke: "#CBD5E1", "stroke-width": 2 });
+        // Right return connector tick (for active log return)
+        const tickR = svgEl("line", { x1: 664, y1: n.y + n.h / 2, x2: 698, y2: n.y + n.h / 2, stroke: "#CBD5E1", "stroke-width": 1.8, "stroke-dasharray": "3 3" });
+
+        g.append(tickL, tickR, rect, accentBar, numCircle, numText, title, sub, badgeBg, badgeText);
+        g.addEventListener("click", () => jumpToScene(idx));
+        nodesLayer.appendChild(g);
+        nodeEls.push({ g, rect, tickL, tickR, accentBar, numCircle, sub });
+      });
+
+      // Build chapter buttons
+      const chapterDots = document.getElementById("chapterDots");
+      const chBtns = [];
+      for (let i = 0; i < TOTAL_SCENES; i++) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ch-dot-btn";
+        btn.textContent = String(i + 1).padStart(2, "0");
+        btn.title = `Jump to scene ${i + 1}`;
+        btn.addEventListener("click", () => jumpToScene(i));
+        chapterDots.appendChild(btn);
+        chBtns.push(btn);
+      }
+
+      // DOM references
+      const recDot = document.getElementById("recDot");
+      const recLabel = document.getElementById("recLabel");
+      const hudBoardChip = document.getElementById("hudBoardChip");
+      const hudFileChip = document.getElementById("hudFileChip");
+      const hudStatusChip = document.getElementById("hudStatusChip");
+      const spineFill = document.getElementById("spineFill");
+      const retFill = document.getElementById("retFill");
+      const pktGroup = document.getElementById("bitstreamPacket");
+      const pktBody = document.getElementById("pktBody");
+      const pktText = document.getElementById("pktText");
+      const pktPulse = document.getElementById("packetPulse");
+      const logOrb = document.getElementById("logOrb");
+      const logOrbText = document.getElementById("logOrbText");
+
+      const subChapter = document.getElementById("subChapter");
+      const subText = document.getElementById("subText");
+      const timelineTrack = document.getElementById("timelineTrack");
+      const timelineFill = document.getElementById("timelineFill");
+      const timelineThumb = document.getElementById("timelineThumb");
+      const playPauseBtn = document.getElementById("playPauseBtn");
+      const restartBtn = document.getElementById("restartBtn");
+      const prevBtn = document.getElementById("prevBtn");
+      const nextBtn = document.getElementById("nextBtn");
+      const loopBtn = document.getElementById("loopBtn");
+      const voiceBtn = document.getElementById("voiceBtn");
+      const speedSelect = document.getElementById("speedSelect");
+      const timeReadout = document.getElementById("timeReadout");
+
+      const sceneBadge = document.getElementById("sceneBadge");
+      const sceneLayerTag = document.getElementById("sceneLayerTag");
+      const sceneTitle = document.getElementById("sceneTitle");
+      const sceneDesc = document.getElementById("sceneDesc");
+      const sceneShield = document.getElementById("sceneShield");
+      const pktStateTag = document.getElementById("pktStateTag");
+      const kvFile = document.getElementById("kvFile");
+      const kvSize = document.getElementById("kvSize");
+      const kvSha = document.getElementById("kvSha");
+      const kvTransport = document.getElementById("kvTransport");
+      const kvLock = document.getElementById("kvLock");
+      const kvEndpoint = document.getElementById("kvEndpoint");
+      const terminalBox = document.getElementById("terminalBox");
+      const logLiveTag = document.getElementById("logLiveTag");
+      const hwStatusTag = document.getElementById("hwStatusTag");
+      const hwBoardTitle = document.getElementById("hwBoardTitle");
+      const hwBoardSub = document.getElementById("hwBoardSub");
+      const hwVisual = document.getElementById("hwVisual");
+
+      // State
+      let boardKey = "pynq";
+      let scenes = buildScenes(BOARD_DATA[boardKey]);
+      let playing = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      let loop = true;
+      let voiceOn = false;
+      let speed = 1.0;
+      let elapsed = 0;
+      let lastSceneIdx = -1;
+      let lastFrameTs = null;
+      let hwTick = 0;
+
+      function fmtTime(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+      }
+
+      function easeInOutCubic(t) {
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      }
+
+      function speakSubtitle(text) {
+        if (!voiceOn || !("speechSynthesis" in window)) return;
+        try {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(
+            text.replace(/SHA-256/g, "Shah 256").replace(/PYNQ-Z2/g, "pink zee two")
+              .replace(/WSS/g, "secure WebSocket").replace(/\.bit/g, "dot bit").replace(/\.bin/g, "dot bin")
+          );
+          u.rate = Math.min(1.4, Math.max(0.85, speed));
+          window.speechSynthesis.speak(u);
+        } catch (_) {}
+      }
+
+      function rebuildHwWidget(active) {
+        hwVisual.textContent = "";
+        const b = BOARD_DATA[boardKey];
+        hwBoardTitle.textContent = b.hudChip;
+        hwBoardSub.textContent = active ? b.hwSubDone : b.hwSubIdle;
+        hwStatusTag.textContent = active ? (boardKey === "shrike" ? "PREVIEW" : "RUNNING") : "WAITING";
+        hwStatusTag.style.color = active ? (boardKey === "shrike" ? "#B47209" : "#15966B") : "#64748B";
+
+        if (b.hwKind === "pynq") {
+          for (let i = 0; i < 4; i++) {
+            const led = document.createElement("div");
+            led.className = "led";
+            led.title = `LD${i}`;
+            hwVisual.appendChild(led);
+          }
+        } else if (b.hwKind === "lattice") {
+          const seg = document.createElement("div");
+          seg.className = "seg-display";
+          seg.id = "miniSeg";
+          seg.textContent = active ? "10" : "--";
+          hwVisual.appendChild(seg);
+          for (let i = 0; i < 8; i++) {
+            const led = document.createElement("div");
+            led.className = "led";
+            led.style.width = "10px";
+            led.style.height = "10px";
+            hwVisual.appendChild(led);
+          }
+        } else {
+          const tag = document.createElement("span");
+          tag.style.fontFamily = "var(--mono)";
+          tag.style.fontSize = "10.5px";
+          tag.style.color = "#FCD34D";
+          tag.textContent = active ? "SPI0 →" : "IDLE";
+          hwVisual.appendChild(tag);
+          const led = document.createElement("div");
+          led.className = "led";
+          led.title = "FPGA GPIO16";
+          hwVisual.appendChild(led);
+        }
+      }
+
+      function animateHwWidget(nowSec, active) {
+        if (!active) return;
+        const b = BOARD_DATA[boardKey];
+        if (b.hwKind === "pynq") {
+          const leds = hwVisual.querySelectorAll(".led");
+          const on = Math.floor(nowSec * 2) % 2 === 0;
+          if (leds[0]) leds[0].className = "led" + (on ? " on-green" : "");
+        } else if (b.hwKind === "lattice") {
+          const seg = document.getElementById("miniSeg");
+          const leds = hwVisual.querySelectorAll(".led");
+          const cycle = Math.floor(nowSec * 2.5) % 18;
+          if (cycle < 11) {
+            if (seg) seg.textContent = String(10 - cycle).padStart(2, "0");
+            leds.forEach(l => l.className = "led");
+          } else {
+            if (seg) seg.textContent = "00";
+            const chase = Math.floor(nowSec * 10) % 8;
+            leds.forEach((l, i) => l.className = "led" + (i === chase ? " on-cyan" : ""));
+          }
+        } else {
+          const led = hwVisual.querySelector(".led");
+          const on = Math.floor(nowSec * 3) % 2 === 0;
+          if (led) led.className = "led" + (on ? " on-amber" : "");
+        }
+      }
+
+      function renderSceneInfo(idx) {
+        const b = BOARD_DATA[boardKey];
+        const s = scenes[idx];
+        sceneBadge.textContent = `SCENE ${idx + 1} OF ${TOTAL_SCENES}`;
+        sceneLayerTag.textContent = NODES[s.nodeIdx].title;
+        sceneTitle.textContent = s.title;
+        sceneDesc.textContent = s.desc;
+        sceneShield.textContent = s.shield;
+        pktStateTag.textContent = s.state;
+        logLiveTag.textContent = s.logTag;
+        subChapter.textContent = `${String(idx + 1).padStart(2, "0")} / ${TOTAL_SCENES}`;
+        subText.textContent = s.subtitle;
+
+        kvFile.textContent = b.file;
+        kvSize.textContent = b.size;
+        kvSha.textContent = b.sha;
+        kvTransport.textContent = s.transport;
+        kvLock.textContent = s.lock;
+        kvEndpoint.textContent = s.endpoint;
+
+        terminalBox.textContent = "";
+        s.logs.forEach(([lvl, msg], li) => {
+          const row = document.createElement("div");
+          row.className = "log-line";
+          const ts = document.createElement("span");
+          ts.className = "log-ts";
+          ts.textContent = `[0${idx}:0${li}]`;
+          const body = document.createElement("span");
+          body.className = lvl === "ok" ? "log-ok" : (lvl === "warn" ? "log-warn" : "log-info");
+          body.textContent = msg;
+          row.append(ts, body);
+          terminalBox.appendChild(row);
+        });
+        terminalBox.scrollTop = terminalBox.scrollHeight;
+
+        chBtns.forEach((btn, i) => btn.classList.toggle("active", i === idx));
+
+        nodeEls.forEach((el, i) => {
+          const isCurr = i === s.nodeIdx;
+          const isDone = idx === TOTAL_SCENES - 1 ? i >= 1 : i < s.nodeIdx;
+          el.rect.classList.toggle("active", isCurr);
+          el.rect.classList.toggle("done", !isCurr && isDone);
+          el.rect.setAttribute("stroke", isCurr ? b.color : (isDone ? "#86D4B8" : "#CBD5E1"));
+          el.tickL.setAttribute("stroke", isCurr ? b.color : (isDone ? "#1769AA" : "#CBD5E1"));
+          el.tickR.setAttribute("stroke", (idx >= 5 && i >= 1 && i <= 8) ? "#15966B" : "#CBD5E1");
+        });
+
+        rebuildHwWidget(idx >= 8);
+        speakSubtitle(s.subtitle);
+      }
+
+      function applyBoard(key) {
+        boardKey = key;
+        const b = BOARD_DATA[key];
+        scenes = buildScenes(b);
+
+        document.querySelectorAll(".board-btn").forEach(btn => {
+          btn.classList.toggle("active", btn.dataset.board === key);
+        });
+        hudBoardChip.textContent = b.hudChip;
+        hudFileChip.textContent = b.file;
+        hudStatusChip.textContent = b.hudStatus;
+        hudStatusChip.className = `chip ${b.hudStatusClass}`;
+        pktBody.setAttribute("fill", b.pktGrad);
+        pktText.textContent = b.pktLabel;
+        spineFill.setAttribute("stroke", b.color);
+
+        // Update node subtitle hints for selected board
+        nodeEls[2].sub.textContent = `common/bitstream.py · ${b.validatorName.split(" ")[0]}`;
+        nodeEls[7].sub.textContent = `programmer.py · ${b.adapterCmd.split(" ")[0]} (shell=False)`;
+        nodeEls[8].sub.textContent = key === "shrike"
+          ? "RP2040 → SPI0 → SLG47910V (preview pending USB)"
+          : `${b.hudChip} · SRAM mode`;
+
+        lastSceneIdx = -1;
+        renderFrame(elapsed, 0);
+      }
+
+      function updatePlayUI() {
+        playPauseBtn.textContent = playing ? "Pause" : "Play";
+        recLabel.textContent = playing ? "Playing" : "Paused";
+        recDot.classList.toggle("playing", playing);
+      }
+
+      function jumpToScene(idx) {
+        const clamped = Math.max(0, Math.min(TOTAL_SCENES - 1, idx));
+        elapsed = clamped * SCENE_DURATION + 0.01;
+        lastSceneIdx = -1;
+        renderFrame(elapsed, hwTick);
+      }
+
+      function renderFrame(sec, nowSec) {
+        const clamped = Math.max(0, Math.min(TOTAL_TIME - 0.001, sec));
+        const idx = Math.floor(clamped / SCENE_DURATION);
+        const localT = (clamped - idx * SCENE_DURATION) / SCENE_DURATION;
+        const curr = scenes[idx];
+        const prev = scenes[Math.max(0, idx - 1)];
+
+        if (idx !== lastSceneIdx) {
+          lastSceneIdx = idx;
+          renderSceneInfo(idx);
+        }
+
+        // Smooth packet interpolation down the left spine (Scenes 0..8)
+        if (idx <= 8) {
+          const moveT = easeInOutCubic(Math.min(1, localT / 0.42));
+          const py = idx === 0 ? curr.pktY : prev.pktY + (curr.pktY - prev.pktY) * moveT;
+          pktGroup.setAttribute("transform", `translate(58, ${py.toFixed(1)})`);
+          pktGroup.setAttribute("opacity", "1");
+          const pulseR = 16 + Math.sin(nowSec * 5) * 4;
+          pktPulse.setAttribute("cx", "58");
+          pktPulse.setAttribute("cy", py.toFixed(1));
+          pktPulse.setAttribute("r", pulseR.toFixed(1));
+          pktPulse.setAttribute("opacity", playing ? "0.75" : "0.4");
+          spineFill.setAttribute("d", `M 58 42 L 58 ${py.toFixed(1)}`);
+        } else {
+          // Scene 9: packet rests inside FPGA while live LOG orb races UP the right lane!
+          pktGroup.setAttribute("transform", "translate(58, 682)");
+          pktPulse.setAttribute("opacity", "0");
+          spineFill.setAttribute("d", "M 58 42 L 58 682");
+        }
+
+        // Right upward return lane (log stream + final PASS/FAIL confirmation)
+        if (idx >= 5) {
+          const orbProg = easeInOutCubic(Math.min(1, localT / 0.72));
+          const startY = idx === 9 ? 682 : (idx >= 8 ? 682 : curr.pktY);
+          const endY = idx === 9 ? 145 : Math.max(145, curr.retY);
+          const oy = startY + (endY - startY) * orbProg;
+          logOrb.setAttribute("transform", `translate(702, ${oy.toFixed(1)})`);
+          logOrb.setAttribute("opacity", "1");
+          logOrbText.textContent = idx === 9 ? "DONE" : (idx === 8 ? "OK" : "LOG");
+          retFill.setAttribute("d", `M 702 722 L 702 ${oy.toFixed(1)}`);
+        } else {
+          logOrb.setAttribute("opacity", "0");
+          retFill.setAttribute("d", "M 702 722 L 702 722");
+        }
+
+        // Timeline scrubber
+        const pct = (clamped / TOTAL_TIME) * 100;
+        timelineFill.style.width = `${pct.toFixed(2)}%`;
+        timelineThumb.style.left = `${pct.toFixed(2)}%`;
+        timelineTrack.setAttribute("aria-valuenow", String(Math.round(pct)));
+        timeReadout.textContent = `${fmtTime(clamped)} / ${fmtTime(TOTAL_TIME)}`;
+
+        animateHwWidget(nowSec, idx >= 8);
+      }
+
+      function tick(ts) {
+        if (lastFrameTs === null) lastFrameTs = ts;
+        const dt = Math.min(0.1, (ts - lastFrameTs) / 1000);
+        lastFrameTs = ts;
+        hwTick += dt;
+
+        if (playing) {
+          elapsed += dt * speed;
+          if (elapsed >= TOTAL_TIME) {
+            if (loop) {
+              elapsed = 0;
+              lastSceneIdx = -1;
+            } else {
+              elapsed = TOTAL_TIME - 0.001;
+              playing = false;
+              updatePlayUI();
+            }
+          }
+        }
+        renderFrame(elapsed, hwTick);
+        requestAnimationFrame(tick);
+      }
+
+      // Wire controls
+      document.querySelectorAll(".board-btn").forEach(btn => {
+        btn.addEventListener("click", () => applyBoard(btn.dataset.board));
+      });
+
+      playPauseBtn.addEventListener("click", () => {
+        if (!playing && elapsed >= TOTAL_TIME - 0.05) { elapsed = 0; lastSceneIdx = -1; }
+        playing = !playing;
+        updatePlayUI();
+      });
+
+      restartBtn.addEventListener("click", () => {
+        elapsed = 0; lastSceneIdx = -1; playing = true;
+        updatePlayUI();
+        renderFrame(elapsed, hwTick);
+      });
+
+      prevBtn.addEventListener("click", () => jumpToScene(Math.floor(elapsed / SCENE_DURATION) - 1));
+      nextBtn.addEventListener("click", () => jumpToScene(Math.floor(elapsed / SCENE_DURATION) + 1));
+
+      loopBtn.addEventListener("click", () => {
+        loop = !loop;
+        loopBtn.textContent = `Loop: ${loop ? "On" : "Off"}`;
+        loopBtn.classList.toggle("toggled", loop);
+      });
+
+      voiceBtn.addEventListener("click", () => {
+        voiceOn = !voiceOn;
+        voiceBtn.textContent = `Voice: ${voiceOn ? "On" : "Off"}`;
+        voiceBtn.classList.toggle("toggled", voiceOn);
+        if (!voiceOn && "speechSynthesis" in window) {
+          try { window.speechSynthesis.cancel(); } catch (_) {}
+        } else if (voiceOn) {
+          speakSubtitle(scenes[Math.floor(elapsed / SCENE_DURATION)].subtitle);
+        }
+      });
+
+      speedSelect.addEventListener("change", () => {
+        speed = parseFloat(speedSelect.value) || 1.0;
+      });
+
+      // Click/drag timeline scrubbing
+      function scrubFromEvent(e) {
+        const rect = timelineTrack.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        elapsed = ratio * TOTAL_TIME;
+        lastSceneIdx = -1;
+        renderFrame(elapsed, hwTick);
+      }
+      let dragging = false;
+      timelineTrack.addEventListener("pointerdown", e => {
+        dragging = true;
+        timelineTrack.setPointerCapture(e.pointerId);
+        scrubFromEvent(e);
+      });
+      timelineTrack.addEventListener("pointermove", e => { if (dragging) scrubFromEvent(e); });
+      timelineTrack.addEventListener("pointerup", () => { dragging = false; });
+
+      // Keyboard shortcuts
+      window.addEventListener("keydown", e => {
+        if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+        if (e.code === "Space") { e.preventDefault(); playPauseBtn.click(); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); nextBtn.click(); }
+        else if (e.key === "ArrowLeft") { e.preventDefault(); prevBtn.click(); }
+        else if (e.key === "r" || e.key === "R") { restartBtn.click(); }
+      });
+
+      // Start
+      updatePlayUI();
+      applyBoard("pynq");
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

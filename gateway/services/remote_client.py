@@ -162,35 +162,45 @@ class GatewayRemoteClient:
             self._exec_threads.clear()
         self.connected_event.clear()
 
-    def _artifact_path(self, job_id: str) -> Path:
-        return self.config.jobs_dir / f"{job_id}.bit"
+    def _ext_for_board(self, board_id: str) -> str:
+        get_inst = getattr(self.board_manager, "get_instance", None)
+        inst = get_inst(board_id) if callable(get_inst) else None
+        if inst is not None and getattr(inst, "profile", None) is not None:
+            exts = getattr(inst.profile, "allowed_extensions", None) or (".bit",)
+            return str(exts[0]).lower()
+        return ".bin" if str(board_id or "").lower().startswith("vicharak_shrike") else ".bit"
+
+    def _artifact_path(self, job_id: str, ext: str = ".bit") -> Path:
+        safe_ext = ext if ext in (".bit", ".bin") else ".bit"
+        return self.config.jobs_dir / f"{job_id}{safe_ext}"
 
     def _cleanup_artifact(self, job_id: str, *, force: bool = False) -> None:
         if not force and not self.config.cleanup_job_artifacts:
             return
         if not SAFE_JOB_ID_RE.match(job_id):
             return
-        for suffix in (".bit", ".bit.part"):
+        for suffix in (".bit", ".bit.part", ".bin", ".bin.part"):
             p = self.config.jobs_dir / f"{job_id}{suffix}"
             try:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
 
-    def _download_bitstream(self, job_id: str, download_path: str, expected_sha256: str) -> Path:
+    def _download_bitstream(self, job_id: str, download_path: str, expected_sha256: str, *, ext: str = ".bit") -> Path:
         if not SAFE_JOB_ID_RE.match(job_id):
             raise ValueError("Invalid job_id format")
         if not SAFE_DOWNLOAD_PATH_RE.match(download_path):
             raise ValueError("Disallowed bitstream download path")
 
+        safe_ext = ext if ext in (".bit", ".bin") else ".bit"
         url = f"{self.http_base}{download_path}"
         req = urllib.request.Request(
             url,
             headers={"Authorization": f"Bearer {self.gateway_token}"},
             method="GET",
         )
-        final_path = self._artifact_path(job_id)
-        tmp_path = self.config.jobs_dir / f"{job_id}.bit.part"
+        final_path = self._artifact_path(job_id, safe_ext)
+        tmp_path = self.config.jobs_dir / f"{job_id}{safe_ext}.part"
         digest = hashlib.sha256()
         total = 0
 
@@ -282,7 +292,7 @@ class GatewayRemoteClient:
 
         try:
             self._enqueue({"type": "job_update", "job_id": job_id, "status": "validating", "note": "Downloading and verifying bitstream"})
-            bit_path = self._download_bitstream(job_id, download_path, sha256)
+            bit_path = self._download_bitstream(job_id, download_path, sha256, ext=self._ext_for_board(board_id))
 
             with self._pipeline_lock:
                 if job_id in self._cancelled_jobs:
@@ -292,9 +302,13 @@ class GatewayRemoteClient:
                     return
 
             meta: Dict[str, object] = {}
-            inv = getattr(self.board_manager, "inventory", None)
-            if isinstance(inv, dict) and board_id in inv:
-                inst = inv[board_id]
+            get_inst = getattr(self.board_manager, "get_instance", None)
+            inst = get_inst(board_id) if callable(get_inst) else None
+            if inst is None:
+                inv = getattr(self.board_manager, "inventory", None)
+                if isinstance(inv, dict):
+                    inst = inv.get(board_id)
+            if inst is not None:
                 if getattr(inst, "usb_path", None):
                     meta["usb_path"] = str(inst.usb_path)
                 if getattr(inst, "ftdi_serial", None):
@@ -508,6 +522,8 @@ class GatewayRemoteClient:
 
         def _do_scan() -> None:
             try:
+                if getattr(self.board_manager, "dynamic_discovery_enabled", False):
+                    self.board_manager.discover_usb_boards()
                 status = self.board_manager.refresh_hardware(board_id)
                 self._enqueue({"type": "board_status", "board": status})
             except Exception:
@@ -518,7 +534,16 @@ class GatewayRemoteClient:
         threading.Thread(target=_do_scan, name=f"gw-scan-{board_id}", daemon=True).start()
 
     def _refresh_and_collect_boards(self) -> list:
-        """Re-probe idle boards so heartbeats never re-publish stale cached hardware status."""
+        """Auto-discover USB-port boards (when unpinned) and re-probe idle boards."""
+        if getattr(self.board_manager, "dynamic_discovery_enabled", False):
+            acquired = self._scan_lock.acquire(blocking=False)
+            if acquired:
+                try:
+                    self.board_manager.discover_usb_boards()
+                except Exception:
+                    pass
+                finally:
+                    self._scan_lock.release()
         refreshed = []
         for b in self.board_manager.list_boards():
             bid = str(b.get("board_id") or "")

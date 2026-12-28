@@ -28,9 +28,9 @@ from urllib.parse import parse_qs, urlparse
 from common.bitstream import (
     DEFAULT_MAX_BITSTREAM_BYTES,
     BitstreamValidationError,
-    validate_bitstream_file,
+    validate_bitstream_for_board,
 )
-from common.boards import list_supported_boards
+from common.boards import SUPPORTED_BOARDS, list_supported_boards
 from common.security import check_private_key_permissions
 from common.ws import WebSocketConnection, WebSocketError, compute_accept_key
 from server.db import CentralStore, ServerStoreError
@@ -991,8 +991,8 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
         if "\x00" in raw_filename or "/" in raw_filename or "\\" in raw_filename:
             raise ServerStoreError(400, "invalid_filename", "Filename must not contain path separators or null bytes")
         safe_name = Path(raw_filename).name
-        if not safe_name.lower().endswith(".bit"):
-            raise ServerStoreError(400, "invalid_extension", "Uploaded filename must end with .bit")
+        if not safe_name or not safe_name.lower().endswith((".bit", ".bin")):
+            raise ServerStoreError(400, "invalid_extension", "Uploaded filename must end with .bit or .bin")
         if not board_id:
             raise ServerStoreError(400, "missing_board_id", "X-Board-Id header is required")
         if not SAFE_JOB_ID_RE.match(board_id):
@@ -1046,16 +1046,32 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             if not SAFE_JOB_ID_RE.match(project_id):
                 raise ServerStoreError(400, "invalid_project_id", "Invalid X-Project-Id header format")
             linked_project = self.server.store.get_project(project_id, viewer=user)
-            if str(linked_project["board_id"]).lower() != board_id.lower():
+            board_profile_id = str(board.get("profile_id") or board_id).lower()
+            if (
+                str(linked_project["board_id"]).lower() != board_profile_id
+                or str(linked_project["fpga_part"]).lower() != str(board["fpga_part"]).lower()
+            ):
                 raise ServerStoreError(
                     400,
                     "project_board_mismatch",
                     f"Project '{linked_project['name']}' targets '{linked_project['board_id']}', not '{board_id}'",
                 )
 
+        board_profile = self._resolve_profile(
+            str(board.get("profile_id") or board_id),
+            str(board.get("fpga_part") or ""),
+        )
+        allowed_exts = tuple(e.lower() for e in (board_profile.allowed_extensions if board_profile else (".bit",)))
+        if not any(safe_name.lower().endswith(ext) for ext in allowed_exts):
+            raise ServerStoreError(
+                400,
+                "invalid_extension",
+                f"Only compiled {'/'.join(allowed_exts)} bitstream files are accepted for '{board_profile.display_name if board_profile else board_id}'",
+            )
+        stage_ext = allowed_exts[0]
         job_id = str(uuid.uuid4())
-        target_path = self.server.store.bitstreams_dir / f"{job_id}.bit"
-        tmp_path = self.server.store.bitstreams_dir / f".{job_id}.uploading.bit"
+        target_path = self.server.store.bitstreams_dir / f"{job_id}{stage_ext}"
+        tmp_path = self.server.store.bitstreams_dir / f".{job_id}.uploading{stage_ext}"
         remaining = length
         try:
             with tmp_path.open("wb") as fh:
@@ -1065,10 +1081,11 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         raise ServerStoreError(400, "truncated_upload", "Connection ended before Content-Length bytes received")
                     fh.write(chunk)
                     remaining -= len(chunk)
-            # Validate Xilinx .bit header, sync word, target part, and exact SHA-256 on server.
-            meta = validate_bitstream_file(
+            # Validate board-family bitstream format, compatibility, and exact SHA-256 on server.
+            meta = validate_bitstream_for_board(
                 tmp_path,
                 allowed_dirs=(self.server.store.bitstreams_dir,),
+                board_profile=board_profile,
                 expected_fpga_part=str(board["fpga_part"]),
                 expected_sha256=expected_sha,
                 max_bytes=self.server.max_bitstream_bytes,
@@ -1090,7 +1107,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 bitstream_path=str(target_path),
                 size_bytes=meta.size_bytes,
                 sha256=meta.sha256,
-                fpga_part=str(meta.target_part),
+                fpga_part=str(meta.target_part or board["fpga_part"]),
                 host_id=host_id,
                 project_id=str(linked_project["project_id"]) if linked_project is not None else None,
             )
@@ -1116,18 +1133,34 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             payload["project"] = updated_project
         self._send_json(202, payload)
 
+    @staticmethod
+    def _resolve_profile(board_or_profile_id: str, fpga_part: str = ""):
+        prof = SUPPORTED_BOARDS.get((board_or_profile_id or "").strip().lower())
+        if prof is not None and prof.enabled:
+            return prof
+        part_l = (fpga_part or "").strip().lower()
+        if part_l:
+            return next((p for p in SUPPORTED_BOARDS.values() if p.enabled and p.fpga_part.lower() == part_l), None)
+        return None
+
     def _handle_project_artifact_upload(self, project_id: str) -> None:
         user = self._require_user()
         ok_up, retry_up = self.server.upload_user_limiter.check_and_record(str(user["user_id"]))
         if not ok_up:
             raise ServerStoreError(429, "rate_limited", f"Too many uploads; retry in {retry_up}s")
         proj = self.server.store.get_project(project_id, viewer=user)
+        proj_profile = self._resolve_profile(str(proj.get("board_id") or ""), str(proj.get("fpga_part") or ""))
+        allowed_exts = tuple(e.lower() for e in (proj_profile.allowed_extensions if proj_profile else (".bit",)))
         raw_filename = (self.headers.get("X-Filename") or "").strip()
         if "\x00" in raw_filename or "\\" in raw_filename or "/" in raw_filename:
             raise ServerStoreError(400, "invalid_filename", "Filename must not contain path separators or null bytes")
         safe_name = Path(raw_filename).name
-        if not safe_name or not safe_name.lower().endswith(".bit"):
-            raise ServerStoreError(400, "invalid_extension", "Only compiled Xilinx .bit files are accepted")
+        if not safe_name or not any(safe_name.lower().endswith(ext) for ext in allowed_exts):
+            raise ServerStoreError(
+                400,
+                "invalid_extension",
+                f"Only compiled {'/'.join(allowed_exts)} bitstream files are accepted for '{proj_profile.display_name if proj_profile else proj['board_id']}'",
+            )
         expected_sha = (self.headers.get("X-Bitstream-SHA256") or "").strip().lower() or None
         if expected_sha is not None and not SAFE_SHA256_RE.match(expected_sha):
             raise ServerStoreError(400, "invalid_sha256", "X-Bitstream-SHA256 must be a 64-char hex digest")
@@ -1149,9 +1182,10 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             )
 
         artifact_id = str(uuid.uuid4())
-        rel_name = f"{artifact_id}.bit"
+        stage_ext = allowed_exts[0]
+        rel_name = f"{artifact_id}{stage_ext}"
         target_path = self.server.store.project_artifacts_dir / rel_name
-        tmp_path = self.server.store.project_artifacts_dir / f".{artifact_id}.uploading.bit"
+        tmp_path = self.server.store.project_artifacts_dir / f".{artifact_id}.uploading{stage_ext}"
         remaining = length
         try:
             with tmp_path.open("wb") as fh:
@@ -1161,9 +1195,10 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         raise ServerStoreError(400, "truncated_upload", "Connection ended before Content-Length bytes received")
                     fh.write(chunk)
                     remaining -= len(chunk)
-            meta = validate_bitstream_file(
+            meta = validate_bitstream_for_board(
                 tmp_path,
                 allowed_dirs=(self.server.store.project_artifacts_dir,),
+                board_profile=proj_profile,
                 expected_fpga_part=str(proj["fpga_part"]),
                 expected_sha256=expected_sha,
                 max_bytes=self.server.max_bitstream_bytes,
@@ -1185,7 +1220,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 storage_relpath=rel_name,
                 size_bytes=meta.size_bytes,
                 sha256=meta.sha256,
-                target_part=str(meta.target_part),
+                target_part=str(meta.target_part or proj["fpga_part"]),
             )
         except Exception:
             target_path.unlink(missing_ok=True)
@@ -1230,7 +1265,11 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             )
 
         proj = self.server.store.get_project(project_id, viewer=user)
-        if str(proj["board_id"]).lower() != board_id.lower():
+        board_profile_id = str(board.get("profile_id") or board_id).lower()
+        if (
+            str(proj["board_id"]).lower() != board_profile_id
+            or str(proj["fpga_part"]).lower() != str(board["fpga_part"]).lower()
+        ):
             raise ServerStoreError(
                 400,
                 "project_board_mismatch",
@@ -1238,14 +1277,23 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             )
         art, src_path = self.server.store.get_project_artifact_internal(project_id, artifact_id, viewer=user)
 
+        board_profile = self._resolve_profile(
+            str(board.get("profile_id") or board_id),
+            str(board.get("fpga_part") or ""),
+        )
+        allowed_exts = tuple(e.lower() for e in (board_profile.allowed_extensions if board_profile else (".bit",)))
+        stage_ext = Path(str(src_path)).suffix.lower()
+        if stage_ext not in allowed_exts:
+            stage_ext = allowed_exts[0]
         job_id = str(uuid.uuid4())
-        target_path = self.server.store.bitstreams_dir / f"{job_id}.bit"
-        tmp_path = self.server.store.bitstreams_dir / f".{job_id}.uploading.bit"
+        target_path = self.server.store.bitstreams_dir / f"{job_id}{stage_ext}"
+        tmp_path = self.server.store.bitstreams_dir / f".{job_id}.uploading{stage_ext}"
         try:
             shutil.copyfile(src_path, tmp_path)
-            meta = validate_bitstream_file(
+            meta = validate_bitstream_for_board(
                 tmp_path,
                 allowed_dirs=(self.server.store.bitstreams_dir,),
+                board_profile=board_profile,
                 expected_fpga_part=str(board["fpga_part"]),
                 expected_sha256=str(art["sha256"]),
                 max_bytes=self.server.max_bitstream_bytes,
@@ -1267,7 +1315,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 bitstream_path=str(target_path),
                 size_bytes=meta.size_bytes,
                 sha256=meta.sha256,
-                fpga_part=str(meta.target_part),
+                fpga_part=str(meta.target_part or board["fpga_part"]),
                 project_id=str(proj["project_id"]),
                 artifact_id=str(art["artifact_id"]),
             )

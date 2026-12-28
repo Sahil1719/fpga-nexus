@@ -22,13 +22,21 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from common.boards import BoardProfile, UnsupportedBoardError, get_board_profile
+from common.boards import BoardProfile, SUPPORTED_BOARDS, UnsupportedBoardError, get_board_profile
 from gateway.config import GatewayConfig
-from gateway.hardware.detector import scan_hardware
+from gateway.hardware.detector import (
+    detect_usb,
+    detect_usb_serial,
+    device_matches_profile,
+    normalize_jtag_idcode,
+    scan_hardware,
+    validate_ftdi_serial,
+)
 from gateway.hardware.inventory import (
     BoardInstance,
     default_board_inventory,
     load_board_inventory,
+    validate_usb_path,
 )
 
 
@@ -65,6 +73,8 @@ class BoardManager:
         db_path: Optional[Path] = None,
         hardware_scanner: Callable[[], Dict[str, object]] = scan_hardware,
         board_inventory: Optional[Dict[str, BoardInstance]] = None,
+        auto_discover_usb: Optional[bool] = None,
+        usb_detector: Optional[Callable[[], Dict[str, object]]] = None,
     ) -> None:
         self.config = config or GatewayConfig()
         if board_inventory is not None:
@@ -73,6 +83,18 @@ class BoardManager:
             self.inventory = load_board_inventory(self.config.boards_config_path)
         else:
             self.inventory = default_board_inventory()
+        # Only auto-discover multi-board USB ports when no explicit static inventory/config is provided.
+        if auto_discover_usb is None:
+            self.dynamic_discovery_enabled = (
+                board_inventory is None and self.config.boards_config_path is None
+            )
+        else:
+            self.dynamic_discovery_enabled = bool(auto_discover_usb)
+        self._usb_detector = (
+            usb_detector
+            if usb_detector is not None
+            else (detect_usb if hardware_scanner is scan_hardware else None)
+        )
         self.db_path = Path(db_path) if db_path is not None else self.config.db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._scanner = hardware_scanner
@@ -82,9 +104,15 @@ class BoardManager:
         self._init_schema()
         self._sync_profiles()
 
+    def get_instance(self, board_id: str) -> Optional[BoardInstance]:
+        key = (board_id or "").strip().lower()
+        with self._lock:
+            return self.inventory.get(key)
+
     def _get_instance(self, board_id: str) -> BoardInstance:
         key = (board_id or "").strip().lower()
-        inst = self.inventory.get(key)
+        with self._lock:
+            inst = self.inventory.get(key)
         if inst is not None:
             return inst
         profile = get_board_profile(board_id)
@@ -94,6 +122,195 @@ class BoardManager:
             display_name=profile.display_name,
             profile=profile,
         )
+
+    def _safe_usb_path(self, raw: object) -> Optional[str]:
+        if raw is None:
+            return None
+        try:
+            return validate_usb_path(str(raw))
+        except ValueError:
+            return None
+
+    def _allocate_dynamic_slot_id(self, profile: BoardProfile) -> tuple[str, str]:
+        if profile.board_id not in self.inventory:
+            return profile.board_id, profile.display_name
+        idx = 2
+        while f"{profile.board_id}_slot{idx}" in self.inventory:
+            idx += 1
+        return f"{profile.board_id}_slot{idx}", f"{profile.display_name} #{idx}"
+
+    def discover_usb_boards(self) -> List[str]:
+        """Auto-pin identical boards attached to distinct physical USB ports.
+
+        Runs only when ``dynamic_discovery_enabled`` is True (no static ``boards.json``).
+        Leaves unidentifiable/duplicate ``usb_path`` setups unpinned so refresh/program
+        still fail closed with ``ambiguous_usb_device``.
+        """
+        if not self.dynamic_discovery_enabled:
+            with self._lock:
+                return sorted(self.inventory.keys())
+
+        if self._usb_detector is not None:
+            usb = self._usb_detector()
+            raw_devs = usb.get("devices") if isinstance(usb, dict) and isinstance(usb.get("devices"), list) else []
+        else:
+            # Avoid invoking a custom full scanner while any board is actively programming.
+            with self._lock:
+                busy = self._conn.execute(
+                    "SELECT 1 FROM board_states WHERE programming_state = 'programming' LIMIT 1"
+                ).fetchone()
+            if busy is not None:
+                with self._lock:
+                    return sorted(self.inventory.keys())
+            scan = self._scanner()
+            usb = scan.get("usb") if isinstance(scan, dict) and isinstance(scan.get("usb"), dict) else {}
+            raw_devs = usb.get("devices") if isinstance(usb, dict) and isinstance(usb.get("devices"), list) else []
+
+        # Also enumerate USB-CDC serial boards (e.g. Shrike-lite RP2040) when using real detector.
+        raw_cdc_devs: List[Dict[str, object]] = []
+        if self._usb_detector is detect_usb:
+            cdc_scan = detect_usb_serial()
+            if isinstance(cdc_scan, dict) and isinstance(cdc_scan.get("devices"), list):
+                raw_cdc_devs = [d for d in cdc_scan["devices"] if isinstance(d, dict)]
+        combined_devs = list(raw_devs) + raw_cdc_devs
+        now_s = _iso(_utc_now_dt())
+
+        with self._lock:
+            self.expire_reservations()
+            rows = self._conn.execute(
+                "SELECT board_id, reservation_state, programming_state FROM board_states"
+            ).fetchall()
+            state_by_id = {
+                str(r["board_id"]): (str(r["reservation_state"]), str(r["programming_state"]))
+                for r in rows
+            }
+            new_board_ids: List[str] = []
+
+            for profile_id, profile in sorted(SUPPORTED_BOARDS.items()):
+                if not profile.enabled:
+                    continue
+                pool = raw_cdc_devs if (profile.transport == "usb_cdc" and self._usb_detector is detect_usb) else combined_devs
+                profile_devs = [
+                    d for d in pool
+                    if device_matches_profile(d, profile)
+                ]
+                if not profile_devs:
+                    continue
+
+                paths = [self._safe_usb_path(d.get("usb_path")) for d in profile_devs]
+                # Multiple identical boards must all have valid, distinct physical usb_paths.
+                if len(profile_devs) > 1 and (any(p is None for p in paths) or len(set(paths)) != len(paths)):
+                    continue
+                if len(profile_devs) == 1 and paths[0] is None:
+                    continue
+
+                # Determine whether each device has a unique, non-shared FTDI serial.
+                raw_serials: List[Optional[str]] = []
+                for d in profile_devs:
+                    ser = None
+                    if not d.get("shared_factory_serial") and d.get("ftdi_serial"):
+                        try:
+                            ser = validate_ftdi_serial(str(d["ftdi_serial"]))
+                        except ValueError:
+                            ser = None
+                    raw_serials.append(ser)
+                serial_counts: Dict[str, int] = {}
+                for s in raw_serials:
+                    if s:
+                        serial_counts[s] = serial_counts.get(s, 0) + 1
+
+                dev_entries: List[tuple[str, Optional[str]]] = []
+                for upath, ser in zip(paths, raw_serials):
+                    assert upath is not None
+                    unique_ser = ser if (ser and serial_counts.get(ser, 0) == 1) else None
+                    dev_entries.append((upath, unique_ser))
+                dev_entries.sort(key=lambda item: item[0])
+
+                existing_ids = sorted(
+                    (bid for bid, inst in self.inventory.items() if inst.profile_id == profile_id),
+                    key=lambda bid: (0 if bid == profile.board_id else 1, bid),
+                )
+                matched_bids: set[str] = set()
+                unmatched_entries: List[tuple[str, Optional[str]]] = []
+
+                # Pass 1: preserve existing board_id <-> (usb_path or unique serial) bindings.
+                for upath, unique_ser in dev_entries:
+                    owner = next(
+                        (
+                            bid for bid in existing_ids
+                            if bid not in matched_bids and self.inventory[bid].usb_path == upath
+                        ),
+                        None,
+                    )
+                    if owner is None and unique_ser is not None:
+                        owner = next(
+                            (
+                                bid for bid in existing_ids
+                                if bid not in matched_bids and self.inventory[bid].ftdi_serial == unique_ser
+                            ),
+                            None,
+                        )
+                    if owner is not None:
+                        cur = self.inventory[owner]
+                        if cur.usb_path != upath or cur.ftdi_serial != unique_ser:
+                            self.inventory[owner] = BoardInstance(
+                                board_id=cur.board_id,
+                                profile_id=cur.profile_id,
+                                display_name=cur.display_name,
+                                profile=cur.profile,
+                                usb_path=upath,
+                                ftdi_serial=unique_ser,
+                            )
+                        matched_bids.add(owner)
+                    else:
+                        unmatched_entries.append((upath, unique_ser))
+
+                # Pass 2: reuse idle, unreserved, absent slots (prefer canonical ID), else allocate _slotN.
+                for upath, unique_ser in unmatched_entries:
+                    reusable = next(
+                        (
+                            bid for bid in existing_ids
+                            if bid not in matched_bids
+                            and state_by_id.get(bid, ("unreserved", "idle")) == ("unreserved", "idle")
+                        ),
+                        None,
+                    )
+                    if reusable is not None:
+                        cur = self.inventory[reusable]
+                        self.inventory[reusable] = BoardInstance(
+                            board_id=cur.board_id,
+                            profile_id=cur.profile_id,
+                            display_name=cur.display_name,
+                            profile=cur.profile,
+                            usb_path=upath,
+                            ftdi_serial=unique_ser,
+                        )
+                        matched_bids.add(reusable)
+                    else:
+                        new_bid, new_name = self._allocate_dynamic_slot_id(profile)
+                        self.inventory[new_bid] = BoardInstance(
+                            board_id=new_bid,
+                            profile_id=profile.board_id,
+                            display_name=new_name,
+                            profile=profile,
+                            usb_path=upath,
+                            ftdi_serial=unique_ser,
+                        )
+                        existing_ids.append(new_bid)
+                        matched_bids.add(new_bid)
+                        new_board_ids.append(new_bid)
+
+            for bid in new_board_ids:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO board_states (board_id, updated_at)
+                    VALUES (?, ?)
+                    """,
+                    (bid, now_s),
+                )
+            if new_board_ids:
+                self._conn.commit()
+            return sorted(self.inventory.keys())
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -177,12 +394,16 @@ class BoardManager:
                 "timestamp": row["error_timestamp"],
             }
         usb_identity = None
+        detected_jtag_idcode = None
         raw_jtag = row["detected_jtag_json"]
         if raw_jtag:
             try:
                 parsed_jtag = json.loads(raw_jtag)
-                if isinstance(parsed_jtag, dict) and isinstance(parsed_jtag.get("_usb_identity"), dict):
-                    usb_identity = parsed_jtag["_usb_identity"]
+                if isinstance(parsed_jtag, dict):
+                    if isinstance(parsed_jtag.get("_usb_identity"), dict):
+                        usb_identity = parsed_jtag["_usb_identity"]
+                    if parsed_jtag.get("idcode"):
+                        detected_jtag_idcode = normalize_jtag_idcode(str(parsed_jtag["idcode"]))
             except json.JSONDecodeError:
                 pass
         usb_ok = bool(row["usb_detected"])
@@ -191,7 +412,9 @@ class BoardManager:
         has_scan = bool(row["last_scan_at"])
         det_model = str(row["detected_fpga_model"] or "").strip().lower() or None
         exp_model = profile.jtag_model.lower()
-        id_verified = bool(jtag_ok and det_model == exp_model)
+        exp_idcode = normalize_jtag_idcode(profile.jtag_idcode)
+        idcode_ok = (exp_idcode is None or detected_jtag_idcode is None or detected_jtag_idcode == exp_idcode)
+        id_verified = bool(jtag_ok and det_model == exp_model and idcode_ok)
         live_detected = bool(has_scan and usb_ok and jtag_ok and hw_ok and id_verified)
         if not has_scan:
             display_status = "UNKNOWN"
@@ -203,15 +426,26 @@ class BoardManager:
             scan_state = "not_detected"
         elif not usb_ok:
             display_status = "NOT AVAILABLE"
-            status_reason = "USB-JTAG device not detected (powered off or unplugged)"
+            status_reason = (
+                "USB-CDC device not detected (unplugged or in BOOTSEL mode)"
+                if profile.transport == "usb_cdc"
+                else "USB-JTAG device not detected (powered off or unplugged)"
+            )
             scan_state = "not_detected"
         elif not jtag_ok:
             display_status = "NOT AVAILABLE"
-            status_reason = "USB interface detected, but JTAG target missing"
+            status_reason = (
+                f"USB-CDC device detected, awaiting ready firmware ({profile.jtag_hint})"
+                if not profile.jtag_required
+                else f"USB interface detected, but JTAG target missing ({profile.jtag_hint})"
+            )
             scan_state = "not_detected"
         elif not id_verified:
             display_status = "NOT AVAILABLE"
-            status_reason = f"JTAG FPGA model mismatch (expected '{exp_model}', detected '{det_model or 'none'}')"
+            if det_model == exp_model and not idcode_ok:
+                status_reason = f"JTAG IDCODE mismatch (expected '{exp_idcode}', detected '{detected_jtag_idcode}')"
+            else:
+                status_reason = f"JTAG FPGA model mismatch (expected '{exp_model}', detected '{det_model or 'none'}')"
             scan_state = "identity_mismatch"
         elif not hw_ok or row["operational_status"] == "offline":
             display_status = "NOT AVAILABLE"
@@ -231,16 +465,31 @@ class BoardManager:
             scan_state = "detected"
         else:
             display_status = "AVAILABLE"
-            status_reason = "USB-JTAG detected and FPGA identity verified"
+            status_reason = (
+                "USB-CDC device detected and Shrike MicroPython ready"
+                if not profile.jtag_required
+                else "USB-JTAG detected and FPGA identity verified"
+            )
             scan_state = "detected"
 
         data: Dict[str, object] = {
             "board_id": row["board_id"],
             "profile_id": inst.profile_id,
             "display_name": inst.display_name,
+            "vendor": profile.vendor or profile.manufacturer,
+            "fpga_vendor": profile.fpga_vendor or profile.vendor or profile.manufacturer,
+            "family": profile.family,
+            "mcu_part": profile.mcu_part,
+            "transport": profile.transport,
+            "jtag_required": profile.jtag_required,
             "fpga_part": profile.fpga_part,
             "jtag_model": profile.jtag_model,
+            "jtag_idcode": exp_idcode,
+            "detected_jtag_idcode": detected_jtag_idcode,
+            "programming_interface": profile.programming_interface,
             "programming_mode": profile.programming_mode,
+            "allowed_extensions": list(profile.allowed_extensions),
+            "toolchain_requirements": list(profile.toolchain_requirements),
             "pinned_usb_path": inst.usb_path,
             "configured": True,
             "detected": live_detected,
@@ -313,18 +562,21 @@ class BoardManager:
         busdev_num: Optional[str] = None,
         ftdi_serial: Optional[str] = None,
         usb_path: Optional[str] = None,
+        profile: Optional[BoardProfile] = None,
     ) -> Dict[str, object]:
-        if not (busdev_num or ftdi_serial or usb_path):
+        if not (busdev_num or ftdi_serial or usb_path or profile is not None):
             return self._scanner()
         try:
             params = inspect.signature(self._scanner).parameters
             kwargs: Dict[str, object] = {}
-            if "busdev_num" in params:
+            if busdev_num and "busdev_num" in params:
                 kwargs["busdev_num"] = busdev_num
-            if "ftdi_serial" in params:
+            if ftdi_serial and "ftdi_serial" in params:
                 kwargs["ftdi_serial"] = ftdi_serial
-            if "usb_path" in params:
+            if usb_path and "usb_path" in params:
                 kwargs["usb_path"] = usb_path
+            if profile is not None and "profile" in params:
+                kwargs["profile"] = profile
             if kwargs:
                 return self._scanner(**kwargs)  # type: ignore[call-arg]
         except (TypeError, ValueError):
@@ -345,7 +597,7 @@ class BoardManager:
         eff_usb_path = usb_path if usb_path is not None else inst.usb_path
         eff_serial = ftdi_serial if ftdi_serial is not None else inst.ftdi_serial
         self.expire_reservations()
-        scan = self._invoke_scanner(busdev_num=busdev_num, ftdi_serial=eff_serial, usb_path=eff_usb_path)
+        scan = self._invoke_scanner(busdev_num=busdev_num, ftdi_serial=eff_serial, usb_path=eff_usb_path, profile=profile)
         now_s = _iso(_utc_now_dt())
 
         usb = scan.get("usb") if isinstance(scan.get("usb"), dict) else {}
@@ -354,9 +606,7 @@ class BoardManager:
         devices = usb.get("devices") if isinstance(usb.get("devices"), list) else []
         matching_devices = [
             d for d in devices
-            if isinstance(d, dict)
-            and str(d.get("vendor_id", "")).lower() == profile.usb_vid.lower()
-            and str(d.get("product_id", "")).lower() == profile.usb_pid.lower()
+            if device_matches_profile(d, profile)
             and (not eff_usb_path or d.get("usb_path") == eff_usb_path)
             and (not eff_serial or d.get("ftdi_serial") == eff_serial)
             and (not busdev_num or d.get("busdev_num") == busdev_num)
@@ -364,8 +614,16 @@ class BoardManager:
         # Fail closed on ambiguous unpinned multi-board USB detection (shared 1234-tul serial).
         ambiguous = len(matching_devices) > 1
         usb_ok = bool(usb.get("detected")) and len(matching_devices) == 1
-        detected_model = str(jtag.get("fpga_model") or "").strip().lower() or None
-        jtag_ok = (not ambiguous) and bool(jtag.get("detected")) and detected_model == profile.jtag_model.lower()
+        detected_model = (str(jtag.get("fpga_model") or "").strip().lower() or None) if usb_ok else None
+        det_idcode = normalize_jtag_idcode(jtag.get("idcode")) if jtag.get("idcode") else None
+        exp_idcode = normalize_jtag_idcode(profile.jtag_idcode)
+        idcode_ok = (exp_idcode is None or det_idcode is None or det_idcode == exp_idcode)
+        jtag_ok = (
+            (not ambiguous)
+            and bool(jtag.get("detected"))
+            and detected_model == profile.jtag_model.lower()
+            and idcode_ok
+        )
         hw_detected = usb_ok and jtag_ok
 
         jtag_record = dict(jtag)
@@ -374,7 +632,11 @@ class BoardManager:
             jtag_record["_usb_identity"] = {
                 "busdev_num": primary.get("busdev_num"),
                 "usb_path": primary.get("usb_path"),
+                "serial_port": primary.get("serial_port"),
                 "ftdi_serial": primary.get("ftdi_serial"),
+                "vendor_string": primary.get("vendor_string"),
+                "model_string": primary.get("model_string"),
+                "transport": primary.get("transport") or profile.transport,
                 "shared_factory_serial": bool(primary.get("shared_factory_serial")),
             }
 
