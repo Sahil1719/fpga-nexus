@@ -132,7 +132,6 @@ Enabled board profiles live in [common/boards.py](common/boards.py):
 ├── docs/                          # Reports, simple guide, PDFs, HTML diagram, animation
 │   ├── README.md                  # Index of active vs older docs
 │   ├── architecture-audio/        # Offline MP3 clips for the earlier PYNQ-only diagram
-│   ├── milestone-reports/         # Older milestone PDFs (M3 to M15) and legacy master report
 │   ├── tools/                     # PyCairo/PangoCairo PDF generators
 │   ├── ui-screenshots/            # Browser screenshots
 │   └── versa_countdown.bit        # Verified Lattice ECP5-5G Versa 10-to-0 countdown + LED chase .bit

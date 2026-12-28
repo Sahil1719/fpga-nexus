@@ -1,6 +1,6 @@
 # Documentation Index
 
-Active technical docs sit at the top; older milestone records are kept below for reference.
+Active technical documentation for the FPGA Nexus platform. Retired SSH, USB-Ethernet, and M3 to M15 milestone snapshots have been removed from the repository.
 
 ## Active Documentation
 
@@ -36,18 +36,9 @@ Active technical docs sit at the top; older milestone records are kept below for
 ## Reference Bitstreams and PDF Generators
 
 - [versa_countdown.bit](versa_countdown.bit): verified Lattice ECP5-5G Versa 10-to-0 countdown + 8-LED chase bitstream (`1,032,328 B`)
-- `tools/`: PyCairo/PangoCairo PDF generators (`generate_component_guide_pdf.py`, `generate_m16_report_pdf.py`, `generate_multiboard_simple_guide_pdf.py`, plus earlier milestone generators)
+- `tools/`: PyCairo/PangoCairo PDF generators (`generate_component_guide_pdf.py`, `generate_m16_report_pdf.py`, `generate_multiboard_simple_guide_pdf.py`)
 
 ## Architecture Transition Package
 
 - [`FPGA_NEXUS_NEW_ARCHITECTURE/`](../FPGA_NEXUS_NEW_ARCHITECTURE/): PDFs, Markdown, and Mermaid diagrams from the USB-JTAG transition (written before Step E, M16, M17, and later UI/security work).
 
-## Historical and Deprecated Records
-
-Kept unchanged for traceability; these do not describe the active setup:
-
-- `milestone-reports/`: milestone PDFs (M3 to M15) and legacy master report (v2.5).
-- [NETWORK_AND_SSH_ARCHITECTURE.md](NETWORK_AND_SSH_ARCHITECTURE.md): retired direct-SSH architecture (ADR-016 and Step D).
-- [M15_HARDWARE_INTEGRATION_CHECKLIST.md](M15_HARDWARE_INTEGRATION_CHECKLIST.md): old USB-Ethernet link experiment.
-- `FPGA_Nexus_PYNQ_Z2_Gateway_Milestone_Documentation_v2.pdf` and `FPGA_Nexus_PYNQ_Z2_Technical_Record.pdf`: early standalone PDFs.
-- `mermaid-diagram.png`: legacy unreferenced diagram image.
