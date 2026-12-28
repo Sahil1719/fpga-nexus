@@ -135,7 +135,7 @@ Enabled board profiles live in [common/boards.py](common/boards.py):
 │   ├── tools/                     # PyCairo/PangoCairo PDF generators
 │   ├── ui-screenshots/            # Browser screenshots
 │   └── versa_countdown.bit        # Verified Lattice ECP5-5G Versa 10-to-0 countdown + LED chase .bit
-├── FPGA_NEXUS_NEW_ARCHITECTURE/   # Earlier USB-JTAG transition PDFs, Markdown, and Mermaid files
+├── FPGA_NEXUS_MAIN_ARCHITECTURE/   # Earlier USB-JTAG transition PDFs, Markdown, and Mermaid files
 ├── gateway/                       # Gateway CLI, multi-bus detector, FIFO queue, 3 adapters, WSS client
 ├── host/                          # Optional Python API and CLI client
 ├── projects/                      # PYNQ-Z2, Lattice ECP5-5G Versa, and Shrike-lite projects/bitstreams

@@ -17,7 +17,7 @@ Imagine you are an engineering student sitting in Mumbai who just wrote a Verilo
 
 With **FPGA Nexus**, you build your `.bit` bitstream file on your own laptop, open the FPGA Nexus website, reserve the PYNQ-Z2, and click upload. The website forwards the `.bit` file to an Ubuntu gateway PC beside the board. The gateway verifies the file, locks the board exclusively for your job, and programs the FPGA over its **USB-JTAG** cable using `openFPGALoader`. Seconds later, the website tells you whether programming succeeded — **with zero SD card, zero PYNQ Linux, zero board Ethernet, and zero SSH needed**.
 
-> **IMPORTANT:** Why this separate folder exists | All earlier milestone PDFs (M3–M15a) and historical reports inside `docs/` remain untouched and preserved. Read those only as historical record of earlier experiments (especially the deprecated PYNQ Linux/SSH path). Use `FPGA_NEXUS_NEW_ARCHITECTURE/` as the active technical reference going forward.
+> **IMPORTANT:** Why this separate folder exists | All earlier milestone PDFs (M3–M15a) and historical reports inside `docs/` remain untouched and preserved. Read those only as historical record of earlier experiments (especially the deprecated PYNQ Linux/SSH path). Use `FPGA_NEXUS_MAIN_ARCHITECTURE/` as the active technical reference going forward.
 
 # Complete Document Index
 
@@ -62,8 +62,8 @@ With **FPGA Nexus**, you build your `.bit` bitstream file on your own laptop, op
 
 # Directory Layout
 
-```text:FPGA_NEXUS_NEW_ARCHITECTURE layout
-FPGA_NEXUS_NEW_ARCHITECTURE/
+```text:FPGA_NEXUS_MAIN_ARCHITECTURE layout
+FPGA_NEXUS_MAIN_ARCHITECTURE/
   00_README_AND_DOCUMENT_INDEX.pdf ... 17_MASTER_PROJECT_DOCUMENTATION.pdf
   DOCUMENTATION_REGENERATION_REPORT.pdf
   diagrams/       # 11 high-DPI PNG renders + 11 editable Mermaid (.mmd) files
@@ -73,5 +73,5 @@ FPGA_NEXUS_NEW_ARCHITECTURE/
 To rebuild every PDF after editing any Markdown file inside `source_files/`, run:
 
 ```terminal:Rebuild all PDFs
-/usr/bin/python3 FPGA_NEXUS_NEW_ARCHITECTURE/source_files/build_all_pdfs.py
+/usr/bin/python3 FPGA_NEXUS_MAIN_ARCHITECTURE/source_files/build_all_pdfs.py
 ```

@@ -10,7 +10,7 @@ _Last updated: 2026-12-23 (Direct USB-JTAG architecture active; Steps B, C, D, E
 - **Step E & TLS Reports:** [STEP_E3B_TLS_HARDENING_REPORT.md](STEP_E3B_TLS_HARDENING_REPORT.md), [STEP_E3_TLS_PREPARATION_REPORT.md](STEP_E3_TLS_PREPARATION_REPORT.md), [STEP_E1_E2_COMPLETION_REPORT.md](STEP_E1_E2_COMPLETION_REPORT.md), [PRODUCTION_TLS_CA_PLAN.md](PRODUCTION_TLS_CA_PLAN.md)
 - **Step D Completion Report:** [STEP_D_COMPLETION_REPORT.md](STEP_D_COMPLETION_REPORT.md)
 - **Architecture Decisions:** [ARCHITECTURE_DECISIONS.md](ARCHITECTURE_DECISIONS.md) (ADR-001 to ADR-020)
-- **Architecture Transition Docs:** [`FPGA_NEXUS_NEW_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf`](../FPGA_NEXUS_NEW_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf)
+- **Architecture Transition Docs:** [`FPGA_NEXUS_MAIN_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf`](../FPGA_NEXUS_MAIN_ARCHITECTURE/00_README_AND_DOCUMENT_INDEX.pdf)
 
 ## New-Architecture Implementation Track (M1–M8)
 
@@ -45,7 +45,7 @@ _Last updated: 2026-12-23 (Direct USB-JTAG architecture active; Steps B, C, D, E
 | M15 | PYNQ Linux & Dedicated Board Ethernet (**DEPRECATED**) | Historical experiment preserved (`5000M` + `1000Mb/s Full` PHY link verified; [Checklist](M15_HARDWARE_INTEGRATION_CHECKLIST.md)) | — (no code change) | No longer required for USB-JTAG | [FPGA_Nexus_Milestone_15_USB_Ethernet_Preparation.pdf](milestone-reports/FPGA_Nexus_Milestone_15_USB_Ethernet_Preparation.pdf) |
 | M16 | Multi-Machine Deployment | Planned (new arch: no board NIC/SSH) | — | Separate host/server/gateway machines + CA certs | Pending |
 | M17 | Full Security & Hardware Validation | Planned (new arch) | — | Post-cleanup E2E & multi-board validation | Pending |
-| Master | Consolidated Technical Record (v2.5, legacy) | Preserved historically | 66 / 66 PASS (2026-12-20) | Superseded for new arch by `FPGA_NEXUS_NEW_ARCHITECTURE/` | [FPGA_Nexus_Master_Technical_Report.pdf](milestone-reports/FPGA_Nexus_Master_Technical_Report.pdf) |
+| Master | Consolidated Technical Record (v2.5, legacy) | Preserved historically | 66 / 66 PASS (2026-12-20) | Superseded for new arch by `FPGA_NEXUS_MAIN_ARCHITECTURE/` | [FPGA_Nexus_Master_Technical_Report.pdf](milestone-reports/FPGA_Nexus_Master_Technical_Report.pdf) |
 
 ## Verified Environment Reality (2026-12-22 Update)
 - **Python Environment:** Always use `/usr/bin/python3` (`3.12.3`) for server, gateway, tests, and PDF generation; `~/opt/openxc7/venv` lacks `cryptography`.
@@ -71,5 +71,5 @@ _Last updated: 2026-12-23 (Direct USB-JTAG architecture active; Steps B, C, D, E
 - **Security Audit & Hardening:** Remediated SEC-01 through SEC-08 code/runtime findings and verified **127/127 tests PASS**. See [SECURITY_AUDIT_REPORT.md](SECURITY_AUDIT_REPORT.md), [SECURITY_REMEDIATION_REPORT.md](SECURITY_REMEDIATION_REPORT.md), and [SECURITY_TEST_RESULTS.md](SECURITY_TEST_RESULTS.md).
 
 ## Remaining / Pending Work (New Architecture)
-- **Stage E3+ (NOT started — awaiting explicit approval):** Create `fpga-nexus` account (`plugdev`), install `deploy/systemd/*.service` at `/opt/fpga-nexus`, issue/install Institutional/IT CA TLS certs (fallback: offline private Root CA), run multi-machine deployment verification, update `FPGA_NEXUS_NEW_ARCHITECTURE/` PDFs for Step E, and capture real browser GUI screenshots.
+- **Stage E3+ (NOT started — awaiting explicit approval):** Create `fpga-nexus` account (`plugdev`), install `deploy/systemd/*.service` at `/opt/fpga-nexus`, issue/install Institutional/IT CA TLS certs (fallback: offline private Root CA), run multi-machine deployment verification, update `FPGA_NEXUS_MAIN_ARCHITECTURE/` PDFs for Step E, and capture real browser GUI screenshots.
 - **Additional Follow-Ups:** `host/client.py` Step C CLI parity, SQLite online backups, and optional removal of unused `fpga-nexus-boards` NM profile.

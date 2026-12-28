@@ -56,5 +56,5 @@ Fixes applied during test run:
 - Institutional/IT CA certificates are not yet requested or deployed; existing dev cert (`data/server/tls/server.crt`) expires `Jan 18 12:52:09 2027 GMT`.
 - Live two-physical-PYNQ-Z2 hub test has not been run yet (only 1 PYNQ-Z2 available; 2-board behavior verified via mocked scanner tests).
 - `server/main.py` TLS hot-reload (`SIGHUP`) is not implemented yet (rotation uses `systemctl restart`).
-- `FPGA_NEXUS_NEW_ARCHITECTURE/` PDFs will be synchronized in Stage E4 alongside final Step E completion.
+- `FPGA_NEXUS_MAIN_ARCHITECTURE/` PDFs will be synchronized in Stage E4 alongside final Step E completion.
 - Optional NetworkManager cleanup (`fpga-nexus-boards`) remains untouched.

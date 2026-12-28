@@ -6,16 +6,16 @@ doc_id: FNX-NA-AUDIT
 version: 1.0
 date: 2026-12-22
 status: COMPLETE (VERIFICATION PASSED)
-extra: New Folder=FPGA_NEXUS_NEW_ARCHITECTURE/; New PDFs=19 PDFs (00–17 + This Report); Diagrams=11 PNG + 11 Mermaid (.mmd); Legacy Docs=100% Untouched
+extra: New Folder=FPGA_NEXUS_MAIN_ARCHITECTURE/; New PDFs=19 PDFs (00–17 + This Report); Diagrams=11 PNG + 11 Mermaid (.mmd); Legacy Docs=100% Untouched
 summary: Audit certificate for the FPGA Nexus New Architecture documentation regeneration. Records every new PDF and editable Markdown source created, every historical PDF and log preserved unchanged, technical corrections caught against live system checks, missing information, items needing human verification, and remaining implementation work.
 highlights: New PDFs Built|19 PDFs|COMPLETE; Legacy PDFs|0 Modified|PASS; Diagrams|11 PNG + 11 MMD|PASS; Truth Audit|Actual Versions|PASS
 ---
 
 # Executive Audit Summary
 
-All 18 numbered documents (`00`–`17`) plus this `DOCUMENTATION_REGENERATION_REPORT.pdf`, 11 crisp architecture diagrams (PNG + editable Mermaid `.mmd`), and all 19 editable Markdown source files have been generated inside the **completely separate** folder `FPGA_NEXUS_NEW_ARCHITECTURE/`. **Zero original documentation files, milestone PDFs, source code files, databases, or hardware logs were modified or overwritten.**
+All 18 numbered documents (`00`–`17`) plus this `DOCUMENTATION_REGENERATION_REPORT.pdf`, 11 crisp architecture diagrams (PNG + editable Mermaid `.mmd`), and all 19 editable Markdown source files have been generated inside the **completely separate** folder `FPGA_NEXUS_MAIN_ARCHITECTURE/`. **Zero original documentation files, milestone PDFs, source code files, databases, or hardware logs were modified or overwritten.**
 
-# Documents Created (`FPGA_NEXUS_NEW_ARCHITECTURE/`)
+# Documents Created (`FPGA_NEXUS_MAIN_ARCHITECTURE/`)
 
 | PDF Document | Editable Source | Primary Coverage |
 |---|---|---|

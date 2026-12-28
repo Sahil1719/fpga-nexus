@@ -1,7 +1,7 @@
 # FPGA Nexus — New Architecture Implementation Preparation Report
 
 **Date:** 2026-12-22  
-**Architecture Reference:** [`FPGA_NEXUS_NEW_ARCHITECTURE/`](../FPGA_NEXUS_NEW_ARCHITECTURE/) (19 PDFs, 102 pages, 11 diagrams)  
+**Architecture Reference:** [`FPGA_NEXUS_MAIN_ARCHITECTURE/`](../FPGA_NEXUS_MAIN_ARCHITECTURE/) (19 PDFs, 102 pages, 11 diagrams)  
 **Mode:** Non-destructive preparation & live read-only/volatile-SRAM hardware revalidation. **No source files deleted, no legacy SSH components retired, no historical docs or DB logs overwritten.**
 
 ---
@@ -125,7 +125,7 @@ job_assign (WSS)
 
 ## Phase 5: Documentation Synchronization Summary
 
-- **Updated (preserving history):** [docs/PROJECT_STATUS.md](PROJECT_STATUS.md) — added New-Architecture M1–M8 table, cross-links to `FPGA_NEXUS_NEW_ARCHITECTURE/`, marked M10/M14/M15 deprecated without deleting rows/links, updated live 2026-12-22 hardware results.
+- **Updated (preserving history):** [docs/PROJECT_STATUS.md](PROJECT_STATUS.md) — added New-Architecture M1–M8 table, cross-links to `FPGA_NEXUS_MAIN_ARCHITECTURE/`, marked M10/M14/M15 deprecated without deleting rows/links, updated live 2026-12-22 hardware results.
 - **Updated (preserving history):** [docs/ARCHITECTURE_DECISIONS.md](ARCHITECTURE_DECISIONS.md) — marked ADR-014 & ADR-015 `SUPERSEDED by ADR-016` while keeping original text intact; added ADR-016 (Direct USB-JTAG), ADR-017 (Non-root `plugdev` + USB physical path pinning), and ADR-018 (Proposed gateway hardening & staged SSH retirement).
 - **Created:** This report (`docs/NEW_ARCH_IMPLEMENTATION_PREP_REPORT.md`).
 - **Untouched:** All historical PDFs (`docs/FPGA_Nexus_PYNQ_Z2_*.pdf`, `docs/milestone-reports/*.pdf`), `docs/M15_HARDWARE_INTEGRATION_CHECKLIST.md`, `docs/NETWORK_AND_SSH_ARCHITECTURE.md`, `data/`, and all source code.

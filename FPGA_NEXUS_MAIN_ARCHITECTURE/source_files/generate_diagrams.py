@@ -1,7 +1,7 @@
 """Generate all 11 FPGA Nexus New Architecture diagrams (Cairo vector funcs + PNG + Mermaid .mmd).
 
 Reusable directly inside PDFs via ReportBuilder.diagram(height, DRAWERS[key], caption)
-and exported standalone to FPGA_NEXUS_NEW_ARCHITECTURE/diagrams/.
+and exported standalone to FPGA_NEXUS_MAIN_ARCHITECTURE/diagrams/.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from docs.tools.pdf_builder import (  # noqa: E402
     draw_box,
 )
 
-ARCH_ROOT = REPO_ROOT / "FPGA_NEXUS_NEW_ARCHITECTURE"
+ARCH_ROOT = REPO_ROOT / "FPGA_NEXUS_MAIN_ARCHITECTURE"
 DIAG_DIR = ARCH_ROOT / "diagrams"
 
 GREEN_BG = (0.890, 0.969, 0.922)

@@ -275,7 +275,7 @@
 2. **Stage E1 (Pure-code, zero root needed):** Component 2 (`--token-file` / env / `--token-out`) + Component 4 (server bitstream retention + `410 Gone`) + Component 1 code-side (`--data-dir` + `SIGTERM` handlers) → full test suite PASS.
 3. **Stage E2 (Pure-code, zero root needed):** Component 5 (`boards.json` inventory + `ambiguous_usb_device` fail-closed + `list-usb`) + Component 3 code-side policy (`ws://` guard, non-loopback HTTP guard, cert expiry warning, HSTS, `docs/PRODUCTION_TLS_CA_PLAN.md`) → full test suite PASS + live single-board re-enumeration check.
 4. **Stage E3 (Requires explicit admin/IT approval & `sudo`):** Install `deploy/systemd/*.service`, create `fpga-nexus` user (`plugdev`), provision `/etc/fpga-nexus/`, deploy approved CA-issued TLS certificates on separate server machine, verify `systemd` restart/reboot resilience.
-5. **Stage E4 (Documentation & Sign-off):** Update `docs/PROJECT_STATUS.md`, `docs/ARCHITECTURE_DECISIONS.md` (ADR-019+), `FPGA_NEXUS_NEW_ARCHITECTURE/` PDFs, and write `docs/STEP_E_COMPLETION_REPORT.md`.
+5. **Stage E4 (Documentation & Sign-off):** Update `docs/PROJECT_STATUS.md`, `docs/ARCHITECTURE_DECISIONS.md` (ADR-019+), `FPGA_NEXUS_MAIN_ARCHITECTURE/` PDFs, and write `docs/STEP_E_COMPLETION_REPORT.md`.
 
 ## Decisions Needed Before Starting Implementation
 

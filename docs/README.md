@@ -40,5 +40,5 @@ Active technical documentation for the FPGA Nexus platform. Retired SSH, USB-Eth
 
 ## Architecture Transition Package
 
-- [`FPGA_NEXUS_NEW_ARCHITECTURE/`](../FPGA_NEXUS_NEW_ARCHITECTURE/): PDFs, Markdown, and Mermaid diagrams from the USB-JTAG transition (written before Step E, M16, M17, and later UI/security work).
+- [`FPGA_NEXUS_MAIN_ARCHITECTURE/`](../FPGA_NEXUS_MAIN_ARCHITECTURE/): PDFs, Markdown, and Mermaid diagrams from the USB-JTAG transition (written before Step E, M16, M17, and later UI/security work).
 
