@@ -426,19 +426,21 @@ class BoardManager:
             scan_state = "not_detected"
         elif not usb_ok:
             display_status = "NOT AVAILABLE"
-            status_reason = (
-                "USB-CDC device not detected (unplugged or in BOOTSEL mode)"
-                if profile.transport == "usb_cdc"
-                else "USB-JTAG device not detected (powered off or unplugged)"
-            )
+            if profile.transport == "usb_cdc":
+                status_reason = "USB-CDC device not detected (unplugged or in BOOTSEL mode)"
+            elif profile.transport == "usb_spi":
+                status_reason = "USB-SPI device not detected (powered off or unplugged)"
+            else:
+                status_reason = "USB-JTAG device not detected (powered off or unplugged)"
             scan_state = "not_detected"
         elif not jtag_ok:
             display_status = "NOT AVAILABLE"
-            status_reason = (
-                f"USB-CDC device detected, awaiting ready firmware ({profile.jtag_hint})"
-                if not profile.jtag_required
-                else f"USB interface detected, but JTAG target missing ({profile.jtag_hint})"
-            )
+            if profile.transport == "usb_spi":
+                status_reason = f"USB-SPI device detected, awaiting ready programmer ({profile.jtag_hint})"
+            elif not profile.jtag_required:
+                status_reason = f"USB-CDC device detected, awaiting ready firmware ({profile.jtag_hint})"
+            else:
+                status_reason = f"USB interface detected, but JTAG target missing ({profile.jtag_hint})"
             scan_state = "not_detected"
         elif not id_verified:
             display_status = "NOT AVAILABLE"
@@ -465,11 +467,12 @@ class BoardManager:
             scan_state = "detected"
         else:
             display_status = "AVAILABLE"
-            status_reason = (
-                "USB-CDC device detected and Shrike MicroPython ready"
-                if not profile.jtag_required
-                else "USB-JTAG detected and FPGA identity verified"
-            )
+            if profile.transport == "usb_spi":
+                status_reason = "FTDI USB-SPI bridge detected and iceprog ready (CRAM mode)"
+            elif not profile.jtag_required:
+                status_reason = "USB-CDC device detected and Shrike MicroPython ready"
+            else:
+                status_reason = "USB-JTAG detected and FPGA identity verified"
             scan_state = "detected"
 
         data: Dict[str, object] = {

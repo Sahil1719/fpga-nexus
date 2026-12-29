@@ -761,10 +761,126 @@ def validate_forgefpga_bitstream_file(
     )
 
 
+ICE40_SYNC_WORD = b"\x7e\xaa\x99\x7e"
+ICE40_WAKEUP_TAIL = b"\x01\x06\x00"
+ICE40_UP5K_MIN_BYTES = 100_000
+ICE40_UP5K_MAX_BYTES = 120_000
+
+
+def parse_ice40_bin_header(data: bytes) -> Dict[str, object]:
+    """Validate structural markers of an icepack-generated iCE40UP5K ``.bin`` bitstream."""
+    total_size = len(data)
+    if total_size == 0:
+        raise BitstreamValidationError("empty_bitstream", "Bitstream file is empty")
+    if data[:4] == b"\x00\x00\x00\x00" and total_size == 46408:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "File appears to be a Renesas ForgeFPGA SLG47910V bitstream, not an iCE40UP5K .bin",
+        )
+    if data[:2] == b"\xff\x00" and b"Part:" in data[:128]:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "File appears to be a Lattice ECP5 .bit bitstream, not an iCE40UP5K .bin",
+        )
+    if b"\xaa\x99\x55\x66" in data[:256]:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "File appears to be a Xilinx bitstream, not an iCE40UP5K .bin",
+        )
+    if total_size < ICE40_UP5K_MIN_BYTES or total_size > ICE40_UP5K_MAX_BYTES:
+        raise BitstreamValidationError(
+            "invalid_bitstream_size",
+            f"iCE40UP5K .bin size must be between {ICE40_UP5K_MIN_BYTES} and {ICE40_UP5K_MAX_BYTES} bytes (got {total_size})",
+        )
+    sync_off = data.find(ICE40_SYNC_WORD, 0, min(total_size, 4096))
+    if sync_off < 0:
+        raise BitstreamValidationError(
+            "missing_sync_word",
+            "iCE40 preamble sync word (0x7EAA997E) not found in bitstream header",
+        )
+    if b"\x51\x00" not in data[sync_off + 4 : sync_off + 24]:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "Missing iCE40 CRAM command header after sync word",
+        )
+    if not data.endswith(ICE40_WAKEUP_TAIL):
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "iCE40 .bin is missing expected wakeup trailer (0x010600)",
+        )
+    return {
+        "sync_word_offset": sync_off,
+        "data_length_bytes": total_size - sync_off,
+    }
+
+
+def validate_ice40_bitstream_file(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[Path],
+    *,
+    expected_fpga_part: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_BITSTREAM_BYTES,
+    allowed_extensions: Sequence[str] = (".bin",),
+) -> BitstreamMetadata:
+    """Validate an iCE40UP5K ``.bin`` bitstream safely before volatile CRAM loading."""
+    resolved = validate_safe_path(raw_path, allowed_dirs, allowed_extensions=allowed_extensions)
+    exts = tuple(e.lower() for e in allowed_extensions)
+    if resolved.suffix.lower() not in exts:
+        raise BitstreamValidationError(
+            "invalid_extension",
+            f"Unsupported bitstream extension '{resolved.suffix}'. Allowed: {', '.join(exts)}",
+        )
+    st = resolved.stat()
+    if st.st_size == 0:
+        raise BitstreamValidationError("empty_bitstream", "Bitstream file is empty")
+    if st.st_size > max_bytes:
+        raise BitstreamValidationError(
+            "bitstream_too_large",
+            f"Bitstream exceeds maximum allowed size ({st.st_size} > {max_bytes} bytes)",
+        )
+    sha256 = compute_sha256_file(resolved)
+    if expected_sha256 is not None:
+        exp = expected_sha256.strip().lower()
+        if not exp or sha256 != exp:
+            raise BitstreamValidationError(
+                "sha256_mismatch",
+                f"Bitstream SHA-256 mismatch (expected {exp or 'empty'}, got {sha256})",
+            )
+    data = resolved.read_bytes()
+    hdr = parse_ice40_bin_header(data)
+    if expected_fpga_part and expected_fpga_part.strip().lower() not in (
+        "ice40up5k",
+        "ice40up5k-uwg30",
+        "ice5up5k-wlcsp30",
+        "up5k",
+    ):
+        raise BitstreamValidationError(
+            "fpga_part_mismatch",
+            f"iCE40UP5K bitstream is incompatible with board part '{expected_fpga_part}'",
+        )
+    return BitstreamMetadata(
+        path=str(resolved),
+        filename=resolved.name,
+        size_bytes=st.st_size,
+        sha256=sha256,
+        design_info="Lattice iCE40UP5K (icepack CRAM .bin)",
+        target_part=expected_fpga_part or "iCE40UP5K-UWG30",
+        build_date=None,
+        build_time=None,
+        data_length_bytes=int(hdr["data_length_bytes"]),
+        sync_word_offset=int(hdr["sync_word_offset"]),
+        bitstream_format="lattice_ice40up5k_bin",
+        jtag_idcode=None,
+        compressed=False,
+    )
+
+
 BITSTREAM_VALIDATORS: Dict[str, Callable[..., BitstreamMetadata]] = {
     "xilinx_7series_bit": validate_bitstream_file,
     "lattice_ecp5_bit": validate_ecp5_bitstream_file,
     "forgefpga_slg47910_bin": validate_forgefpga_bitstream_file,
+    "lattice_ice40up5k_bin": validate_ice40_bitstream_file,
 }
 
 
@@ -803,6 +919,15 @@ def validate_bitstream_for_board(
         )
     if validator_key == "forgefpga_slg47910_bin":
         return validate_forgefpga_bitstream_file(
+            raw_path,
+            allowed_dirs,
+            expected_fpga_part=part,
+            expected_sha256=expected_sha256,
+            max_bytes=max_bytes,
+            allowed_extensions=getattr(board_profile, "allowed_extensions", (".bin",)),
+        )
+    if validator_key == "lattice_ice40up5k_bin":
+        return validate_ice40_bitstream_file(
             raw_path,
             allowed_dirs,
             expected_fpga_part=part,

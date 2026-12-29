@@ -198,6 +198,49 @@ SUPPORTED_BOARDS: Dict[str, BoardProfile] = {
         ),
         access_modes=("usb_spi_sram",),
     ),
+    "lattice_ice40up5k_mdp": BoardProfile(
+        board_id="lattice_ice40up5k_mdp",
+        display_name="Lattice iCE40UP5K MDP (U3)",
+        vendor="Lattice Semiconductor / Pactron",
+        fpga_vendor="Lattice Semiconductor",
+        fpga_part="iCE40UP5K-UWG30",
+        jtag_model="iCE40UP5K",
+        jtag_idcode=None,
+        family="iCE40UP",
+        manufacturer="lattice",
+        usb_vid="0403",
+        usb_pid="6010",
+        usb_vendor_match=r"(?i)^ftdi$",
+        usb_model_match=r"(?i)^dual[ _]rs232-hs$",
+        require_usb_strings=True,
+        transport="usb_spi",
+        jtag_required=False,
+        programming_interface="FTDI USB-SPI (CRAM)",
+        bitstream_validator="lattice_ice40up5k_bin",
+        allowed_extensions=(".bin",),
+        programmer="iceprog",
+        programmer_kind="ice40_iceprog",
+        programmer_executable="/home/sahiln/opt/ecp5/bin/iceprog",
+        programmer_board_id="",
+        programmer_cable="ft2232",
+        ftdi_channel=0,
+        programming_mode="sram",
+        default_timeout_seconds=60,
+        enabled=True,
+        toolchain_requirements=(
+            "yosys (synth_ice40)",
+            "nextpnr-ice40 (--up5k --package uwg30)",
+            "icestorm (icepack, iceprog)",
+        ),
+        jtag_hint="ensure SW2 is ON, J19 horizontal (PROG iCE), J28 open, SW5=ON/OFF (U3), and USB is connected",
+        notes=(
+            "Pactron 305-PD-17-0802 / Lattice iCE40UP5K-MDP-EVN Rev D (4x iCE40UP5K-UWG30, "
+            "27 MHz oscillator U14 via J23 2-3). Volatile CRAM programming only via iceprog -S "
+            "on FT2232H Channel A (no SPI flash writes to M25P80 U37). Shares VID:PID 0403:6010 "
+            "with PYNQ-Z2 and ECP5-5G Versa; matched by FTDI/Dual_RS232-HS and usb_path (no iSerial)."
+        ),
+        access_modes=("usb_spi_sram",),
+    ),
 }
 
 

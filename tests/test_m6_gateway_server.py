@@ -100,7 +100,7 @@ class TestMilestone6GatewayServer(unittest.TestCase):
                 time.sleep(0.05)
 
             boards = self.store.list_boards()
-            self.assertEqual({b["board_id"] for b in boards}, {"lattice_ecp5_versa_01", "pynq_z2", "vicharak_shrike_lite_01"})
+            self.assertEqual({b["board_id"] for b in boards}, {"lattice_ecp5_versa_01", "lattice_ice40up5k_mdp", "pynq_z2", "vicharak_shrike_lite_01"})
             pynq_b = next(b for b in boards if b["board_id"] == "pynq_z2")
             self.assertTrue(pynq_b["hardware_detected"])
             self.assertEqual(pynq_b["availability"], "available")

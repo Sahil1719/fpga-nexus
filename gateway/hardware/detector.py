@@ -16,6 +16,7 @@ FTDI_VID = "0403"
 FTDI_PID = "6010"
 SHARED_TUL_FACTORY_SERIAL = "1234-tul"
 DEFAULT_MPREMOTE_PATH = "/home/sahiln/opt/shrike/venv/bin/mpremote"
+DEFAULT_ICEPROG_PATH = "/home/sahiln/opt/ecp5/bin/iceprog"
 
 BUSDEV_RE = re.compile(r"^\d{1,3}:\d{1,3}$")
 FTDI_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -69,6 +70,28 @@ def find_mpremote_executable(preferred: Optional[str] = None) -> Optional[str]:
     for cand in (preferred, DEFAULT_MPREMOTE_PATH, shutil.which("mpremote")):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
+    return None
+
+
+def find_iceprog_executable(preferred: Optional[str] = None) -> Optional[str]:
+    for cand in (preferred, DEFAULT_ICEPROG_PATH, shutil.which("iceprog")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def build_iceprog_device_arg(
+    busdev_num: Optional[str] = None,
+    ftdi_serial: Optional[str] = None,
+) -> Optional[str]:
+    """Return a validated ``iceprog -d`` device selector (prefers ``d:BBB/DDD``)."""
+    safe_busdev = validate_busdev_num(busdev_num)
+    if safe_busdev:
+        bus, dev = safe_busdev.split(":", 1)
+        return f"d:{int(bus):03d}/{int(dev):03d}"
+    safe_serial = validate_ftdi_serial(ftdi_serial)
+    if safe_serial:
+        return f"s:0x{FTDI_VID}:0x{FTDI_PID}:{safe_serial}"
     return None
 
 
@@ -562,6 +585,65 @@ def scan_hardware(
                 "idcode": None,
                 "raw_output": "",
                 "error": f"No USB-CDC device matching profile '{profile.board_id}' detected",
+            }
+        return {
+            "application": "FPGA Nexus Gateway Agent",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "gateway_status": "online",
+            "usb": usb,
+            "jtag": jtag,
+            "hardware_status": "ready" if usb["detected"] and len(target_devs) == 1 and jtag["detected"] else "not_ready",
+        }
+
+    if profile is not None and getattr(profile, "transport", "usb_jtag") == "usb_spi":
+        usb = detect_usb(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
+        devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
+        target_devs = [d for d in devs if device_matches_profile(d, profile)]
+        iceprog_bin = find_iceprog_executable(getattr(profile, "programmer_executable", None))
+        if len(target_devs) == 1 and iceprog_bin:
+            jtag = {
+                "detected": True,
+                "manufacturer": getattr(profile, "manufacturer", "lattice"),
+                "family": getattr(profile, "family", "iCE40UP"),
+                "fpga_model": str(getattr(profile, "jtag_model", "iCE40UP5K")),
+                "idcode": None,
+                "irlength": None,
+                "jtag_chain": [],
+                "raw_output": (
+                    "USB FTDI Dual_RS232-HS matched and iceprog available; "
+                    "iCE40 SPI CRAM mode has no JTAG IDCODE and idle scans do not detach ftdi_sio."
+                ),
+                "error": None,
+            }
+        elif len(target_devs) > 1:
+            jtag = {
+                "detected": False,
+                "manufacturer": None,
+                "family": None,
+                "fpga_model": None,
+                "idcode": None,
+                "raw_output": "",
+                "error": f"Ambiguous USB-SPI scan matched {len(target_devs)} devices for '{profile.board_id}'",
+            }
+        elif not iceprog_bin:
+            jtag = {
+                "detected": False,
+                "manufacturer": None,
+                "family": None,
+                "fpga_model": None,
+                "idcode": None,
+                "raw_output": "",
+                "error": "iceprog executable not found",
+            }
+        else:
+            jtag = {
+                "detected": False,
+                "manufacturer": None,
+                "family": None,
+                "fpga_model": None,
+                "idcode": None,
+                "raw_output": "",
+                "error": f"No USB-SPI device matching profile '{profile.board_id}' detected",
             }
         return {
             "application": "FPGA Nexus Gateway Agent",

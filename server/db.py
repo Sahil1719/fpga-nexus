@@ -1313,7 +1313,9 @@ class CentralStore:
             avail = "offline"
             scan_state = "not_detected"
             display_status = "NOT AVAILABLE"
-            if profile is not None and not profile.jtag_required:
+            if profile is not None and profile.transport == "usb_spi":
+                status_reason = f"USB-SPI device detected, awaiting ready programmer ({profile.jtag_hint})"
+            elif profile is not None and not profile.jtag_required:
                 status_reason = f"USB-CDC device detected, awaiting ready firmware ({profile.jtag_hint})"
             else:
                 jtag_hint = profile.jtag_hint if profile is not None else "board powered off or JTAG interface missing"

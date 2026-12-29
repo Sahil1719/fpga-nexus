@@ -750,7 +750,7 @@
         };
         addProbe("GW", Boolean(b.gateway_healthy), b.gateway_healthy ? "ONLINE" : "OFFLINE");
         addProbe("USB", Boolean(b.gateway_healthy && b.usb_detected), b.gateway_healthy && b.usb_detected ? "OK" : "NO");
-        addProbe(b.jtag_required === false ? "REPL" : "JTAG", Boolean(b.gateway_healthy && b.jtag_detected), b.gateway_healthy && b.jtag_detected ? "OK" : "NO");
+        addProbe(b.transport === "usb_spi" ? "SPI" : (b.jtag_required === false ? "REPL" : "JTAG"), Boolean(b.gateway_healthy && b.jtag_detected), b.gateway_healthy && b.jtag_detected ? "OK" : "NO");
         addProbe("ID", Boolean(b.gateway_healthy && b.jtag_identity_verified), b.gateway_healthy && b.jtag_identity_verified ? "VERIFIED" : "NO");
 
         const spec = document.createElement("div");

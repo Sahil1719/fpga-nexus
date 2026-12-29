@@ -314,7 +314,7 @@ class TestStepEUSBInventoryAndTLS(unittest.TestCase):
         jm = GatewayJobManager(config=cfg, programmer=prog)
         try:
             # 1. Start with one PYNQ board powered on (Lattice stays unattached).
-            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "pynq_z2", "vicharak_shrike_lite_01"])
+            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "lattice_ice40up5k_mdp", "pynq_z2", "vicharak_shrike_lite_01"])
             st1 = bm.refresh_hardware("pynq_z2")
             self.assertEqual(st1["availability"], "available")
             self.assertEqual(st1["usb_identity"]["usb_path"], dev_a["usb_path"])
@@ -324,7 +324,7 @@ class TestStepEUSBInventoryAndTLS(unittest.TestCase):
 
             # 2. Turn on second identical PYNQ-Z2 (same 1234-tul serial, different USB port).
             active["devs"] = [dev_a, dev_b]
-            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "pynq_z2", "pynq_z2_slot2", "vicharak_shrike_lite_01"])
+            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "lattice_ice40up5k_mdp", "pynq_z2", "pynq_z2_slot2", "vicharak_shrike_lite_01"])
             s_a = bm.refresh_hardware("pynq_z2")
             s_b = bm.refresh_hardware("pynq_z2_slot2")
             self.assertEqual(s_a["availability"], "reserved")
@@ -434,7 +434,7 @@ class TestStepEUSBInventoryAndTLS(unittest.TestCase):
             usb_detector=lambda: {"detected": True, "devices": dup_devs},
         )
         try:
-            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "pynq_z2", "vicharak_shrike_lite_01"])
+            self.assertEqual(bm.discover_usb_boards(), ["lattice_ecp5_versa_01", "lattice_ice40up5k_mdp", "pynq_z2", "vicharak_shrike_lite_01"])
             st = bm.refresh_hardware("pynq_z2")
             self.assertEqual(st["availability"], "unavailable")
             self.assertEqual(st["error_state"]["code"], "ambiguous_usb_device")

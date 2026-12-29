@@ -42,7 +42,9 @@ from common.bitstream import (
 from common.boards import BoardProfile, UnsupportedBoardError, get_board_profile
 from gateway.config import GatewayConfig
 from gateway.hardware.detector import (
+    build_iceprog_device_arg,
     device_matches_profile,
+    find_iceprog_executable,
     find_mpremote_executable,
     normalize_jtag_idcode,
     scan_hardware,
@@ -441,9 +443,93 @@ class ShrikeMpremoteAdapter:
         )
 
 
+def build_iceprog_command(
+    executable: str,
+    profile: BoardProfile,
+    bitstream_path: str,
+    *,
+    busdev_num: Optional[str] = None,
+    ftdi_serial: Optional[str] = None,
+) -> List[str]:
+    """Construct a fixed argv list for volatile iCE40 CRAM programming via ``iceprog -S``."""
+    if profile.programming_mode != "sram":
+        raise ValueError(
+            f"Unsupported programming mode '{profile.programming_mode}' for iCE40; only 'sram' (CRAM) is permitted"
+        )
+    cmd = [executable]
+    dev_arg = build_iceprog_device_arg(busdev_num=busdev_num, ftdi_serial=ftdi_serial)
+    if dev_arg:
+        cmd.extend(["-d", dev_arg])
+    if profile.ftdi_channel is not None:
+        channels = ("A", "B", "C", "D")
+        ch = int(profile.ftdi_channel)
+        if ch < 0 or ch >= len(channels):
+            raise ValueError(f"Invalid FTDI channel index: {profile.ftdi_channel}")
+        cmd.extend(["-I", channels[ch]])
+    # Strictly volatile CRAM (-S); never writes/erases SPI flash.
+    cmd.extend(["-S", bitstream_path])
+    return cmd
+
+
+class Ice40IceprogAdapter:
+    """Programming adapter for Lattice iCE40UP5K MDP volatile CRAM via ``iceprog -S``."""
+
+    def execute(
+        self,
+        programmer: "FPGAProgrammer",
+        executable: str,
+        profile: BoardProfile,
+        bit_path: str,
+        *,
+        prog_busdev: Optional[str],
+        sel_serial: Optional[str],
+        timeout: int,
+    ) -> Tuple[CommandResult, Dict[str, object]]:
+        cmd = build_iceprog_command(
+            executable,
+            profile,
+            bit_path,
+            busdev_num=prog_busdev,
+            ftdi_serial=None if prog_busdev else sel_serial,
+        )
+        res = programmer._command_runner(cmd, timeout)
+        meta: Dict[str, object] = {
+            "tool": profile.programmer,
+            "adapter": "ice40_iceprog",
+            "executable": executable,
+            "board_arg": None,
+            "cable_arg": profile.programmer_cable,
+            "busdev_num": prog_busdev,
+            "ftdi_serial": None if prog_busdev else sel_serial,
+            "ftdi_channel": profile.ftdi_channel,
+        }
+        return res, meta
+
+
 _XILINX_ADAPTER = XilinxOpenFPGALoaderAdapter()
 _ECP5_ADAPTER = LatticeECP5OpenFPGALoaderAdapter()
 _SHRIKE_ADAPTER = ShrikeMpremoteAdapter()
+_ICE40_ADAPTER = Ice40IceprogAdapter()
+
+
+def _verification_scope_for_profile(profile: Optional[BoardProfile]) -> str:
+    """Return adapter-accurate verification scope metadata for a job response."""
+    if profile is None:
+        return "Programming tool exit status only; configuration is not read back from device"
+    if profile.programmer_kind == "ice40_iceprog":
+        return (
+            "iceprog -S volatile CRAM load exit status only; "
+            "CRAM is not read back, and FTDI CDONE reflects U3 CDONE_C only when J26 7-8 are bridged"
+        )
+    if profile.programmer_kind == "shrike_mpremote":
+        return (
+            "mpremote copy and shrike.flash() SHRIKE_FLASH_OK completion marker only; "
+            "FPGA configuration is not read back"
+        )
+    return (
+        "openFPGALoader SRAM load exit status only; "
+        "volatile configuration is not read back from FPGA SRAM"
+    )
 
 
 class FPGAProgrammer:
@@ -609,10 +695,7 @@ class FPGAProgrammer:
             "board_id": profile.board_id if profile else request.board_id,
             "status": JobStatus.VALIDATING.value,
             "hardware_test_status": HardwareTestStatus.NOT_RUN.value,
-            "verification_scope": (
-                "openFPGALoader SRAM load exit status only; "
-                "volatile configuration is not read back from FPGA SRAM"
-            ),
+            "verification_scope": _verification_scope_for_profile(profile),
             "fpga_part": profile.fpga_part if profile else None,
             "programming_mode": profile.programming_mode if profile else None,
             "requested_by": request.requested_by,
@@ -691,6 +774,7 @@ class FPGAProgrammer:
         response["board_id"] = resolved_bid
         response["fpga_part"] = profile.fpga_part
         response["programming_mode"] = profile.programming_mode
+        response["verification_scope"] = _verification_scope_for_profile(profile)
 
         # 2. Timeout sanity check.
         timeout = (
@@ -737,6 +821,12 @@ class FPGAProgrammer:
                         self._executable_finder(profile.programmer)
                         if self._executable_finder is not shutil.which
                         else find_mpremote_executable(profile.programmer_executable)
+                    )
+                elif profile.programmer_kind == "ice40_iceprog":
+                    executable = (
+                        self._executable_finder(profile.programmer)
+                        if self._executable_finder is not shutil.which
+                        else find_iceprog_executable(profile.programmer_executable)
                     )
                 else:
                     executable = self._executable_finder(profile.programmer)
@@ -785,6 +875,11 @@ class FPGAProgrammer:
                     proc_result, adapter_meta = _SHRIKE_ADAPTER.execute(
                         self, executable, profile, bit_meta.path,
                         serial_port=prog_serial_port, timeout=timeout,
+                    )
+                elif profile.programmer_kind == "ice40_iceprog":
+                    proc_result, adapter_meta = _ICE40_ADAPTER.execute(
+                        self, executable, profile, bit_meta.path,
+                        prog_busdev=prog_busdev, sel_serial=sel_serial, timeout=timeout,
                     )
                 elif profile.family.lower() == "ecp5":
                     proc_result, adapter_meta = _ECP5_ADAPTER.execute(
