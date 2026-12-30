@@ -522,10 +522,14 @@ class GatewayRemoteClient:
 
         def _do_scan() -> None:
             try:
-                if getattr(self.board_manager, "dynamic_discovery_enabled", False):
+                if self._should_discover_usb():
                     self.board_manager.discover_usb_boards()
                 status = self.board_manager.refresh_hardware(board_id)
                 self._enqueue({"type": "board_status", "board": status})
+                has_reg = getattr(self.board_manager, "has_slot_registry", None)
+                get_unassigned = getattr(self.board_manager, "get_unassigned_devices", None)
+                if callable(has_reg) and has_reg() and callable(get_unassigned):
+                    self._enqueue({"type": "unassigned_devices", "devices": get_unassigned()})
             except Exception:
                 pass
             finally:
@@ -533,9 +537,16 @@ class GatewayRemoteClient:
 
         threading.Thread(target=_do_scan, name=f"gw-scan-{board_id}", daemon=True).start()
 
+    def _should_discover_usb(self) -> bool:
+        has_reg = getattr(self.board_manager, "has_slot_registry", None)
+        return bool(
+            getattr(self.board_manager, "dynamic_discovery_enabled", False)
+            or (callable(has_reg) and has_reg())
+        )
+
     def _refresh_and_collect_boards(self) -> list:
         """Auto-discover USB-port boards (when unpinned) and re-probe idle boards."""
-        if getattr(self.board_manager, "dynamic_discovery_enabled", False):
+        if self._should_discover_usb():
             acquired = self._scan_lock.acquire(blocking=False)
             if acquired:
                 try:
@@ -564,6 +575,24 @@ class GatewayRemoteClient:
                 self._scan_lock.release()
         return refreshed
 
+    def _handle_slot_registry_sync(self, msg: Dict[str, object]) -> None:
+        raw_slots = msg.get("slots")
+        apply_fn = getattr(self.board_manager, "apply_slot_registry", None)
+        if not callable(apply_fn) or not isinstance(raw_slots, list):
+            self._enqueue({"type": "slot_registry_ack", "ok": False, "error": "Slot registry unsupported or malformed"})
+            return
+        try:
+            res = apply_fn(raw_slots)
+            boards = self._refresh_and_collect_boards()
+            for b in boards:
+                self._enqueue({"type": "board_status", "board": b})
+            get_unassigned = getattr(self.board_manager, "get_unassigned_devices", None)
+            if callable(get_unassigned):
+                self._enqueue({"type": "unassigned_devices", "devices": get_unassigned()})
+            self._enqueue({"type": "slot_registry_ack", "ok": True, "slot_count": len(res.get("slots") or [])})
+        except Exception as exc:
+            self._enqueue({"type": "slot_registry_ack", "ok": False, "error": str(exc)[:300]})
+
     def _run_loop(self) -> None:
         backoff = self.reconnect_initial
         while not self._stop.is_set():
@@ -580,6 +609,8 @@ class GatewayRemoteClient:
                 backoff = self.reconnect_initial
 
                 boards = self._refresh_and_collect_boards()
+                get_unassigned = getattr(self.board_manager, "get_unassigned_devices", None)
+                last_unassigned = get_unassigned() if callable(get_unassigned) else []
                 ws.send_json(
                     {
                         "type": "register",
@@ -587,9 +618,10 @@ class GatewayRemoteClient:
                         "capabilities": {
                             "build_location": "host_pc_only",
                             "modes": ["sram"],
-                            "features": ["fifo_per_board", "job_cancel", "board_scan", "usb_selector"],
+                            "features": ["fifo_per_board", "job_cancel", "board_scan", "usb_selector", "slot_registry"],
                         },
                         "boards": boards,
+                        "unassigned_devices": last_unassigned,
                     }
                 )
 
@@ -600,6 +632,11 @@ class GatewayRemoteClient:
                         ws.send_json({"type": "heartbeat"})
                         for b in self._refresh_and_collect_boards():
                             ws.send_json({"type": "board_status", "board": b})
+                        if callable(get_unassigned):
+                            cur_unassigned = get_unassigned()
+                            if cur_unassigned != last_unassigned:
+                                last_unassigned = cur_unassigned
+                                ws.send_json({"type": "unassigned_devices", "devices": cur_unassigned})
                         last_hb = time.monotonic()
 
                     try:
@@ -615,6 +652,8 @@ class GatewayRemoteClient:
                         self._handle_job_cancel(msg)
                     elif mtype == "board_scan":
                         self._handle_board_scan(msg)
+                    elif mtype == "slot_registry_sync":
+                        self._handle_slot_registry_sync(msg)
             except (WebSocketError, OSError, urllib.error.URLError):
                 self.connected_event.clear()
             finally:

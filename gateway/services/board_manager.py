@@ -35,7 +35,12 @@ from gateway.hardware.detector import (
 from gateway.hardware.inventory import (
     BoardInstance,
     default_board_inventory,
+    list_unassigned_devices,
     load_board_inventory,
+    load_slot_registry_with_meta,
+    match_device_to_slot,
+    save_slot_registry_atomic,
+    validate_slot_entries,
     validate_usb_path,
 )
 
@@ -83,6 +88,25 @@ class BoardManager:
             self.inventory = load_board_inventory(self.config.boards_config_path)
         else:
             self.inventory = default_board_inventory()
+        # M19 slot registry path (persists serial-first/usb_path bindings across restarts).
+        self.slots_config_path = (
+            Path(self.config.slots_config_path)
+            if self.config.slots_config_path is not None
+            else (self.config.data_dir / "slots.json")
+        )
+        self._slot_managed_families: set[str] = {
+            inst.profile_id.lower()
+            for inst in self.inventory.values()
+            if inst.configuration_profile is not None
+        }
+        self._unassigned_devices: List[Dict[str, object]] = []
+        if board_inventory is None and self.slots_config_path.is_file():
+            loaded_slots, managed_fams = load_slot_registry_with_meta(self.slots_config_path)
+            managed = set(managed_fams)
+            for bid in [k for k, v in self.inventory.items() if v.profile_id.lower() in managed]:
+                self.inventory.pop(bid, None)
+            self.inventory.update(loaded_slots)
+            self._slot_managed_families.update(managed)
         # Only auto-discover multi-board USB ports when no explicit static inventory/config is provided.
         if auto_discover_usb is None:
             self.dynamic_discovery_enabled = (
@@ -139,14 +163,73 @@ class BoardManager:
             idx += 1
         return f"{profile.board_id}_slot{idx}", f"{profile.display_name} #{idx}"
 
+    def has_slot_registry(self) -> bool:
+        with self._lock:
+            return bool(self._slot_managed_families)
+
+    def get_unassigned_devices(self) -> List[Dict[str, object]]:
+        with self._lock:
+            return [dict(d) for d in self._unassigned_devices]
+
+    def apply_slot_registry(self, entries: List[Dict[str, object]]) -> Dict[str, object]:
+        """Validate, atomically persist ``slots.json``, and hot-swap idle managed slots."""
+        validated = validate_slot_entries(entries, source="slot_registry_sync")
+        now_s = _iso(_utc_now_dt())
+        with self._lock:
+            # Refuse removing or mutating a slot that is currently programming.
+            busy_rows = self._conn.execute(
+                "SELECT board_id FROM board_states WHERE programming_state = 'programming'"
+            ).fetchall()
+            busy_ids = {str(r["board_id"]) for r in busy_rows}
+            for bid in busy_ids:
+                if bid in self.inventory and self.inventory[bid].configuration_profile is not None:
+                    if bid not in validated or validated[bid] != self.inventory[bid]:
+                        raise BoardStateError("board_busy", f"Slot '{bid}' is actively programming; deferring registry sync")
+
+            new_managed = {
+                inst.profile_id.lower()
+                for inst in validated.values()
+                if inst.configuration_profile is not None
+            }
+            all_managed = self._slot_managed_families | new_managed
+            if not all_managed:
+                all_managed.add("lattice_ice40up5k_mdp")
+            # Persist slots.json atomically BEFORE mutating in-memory state.
+            save_slot_registry_atomic(self.slots_config_path, validated, managed_families=sorted(all_managed))
+            for bid in [k for k, v in self.inventory.items() if v.profile_id.lower() in all_managed]:
+                self.inventory.pop(bid, None)
+            self.inventory.update(validated)
+            self._slot_managed_families = all_managed
+            for bid, inst in validated.items():
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO board_states (board_id, updated_at)
+                    VALUES (?, ?)
+                    """,
+                    (bid, now_s),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE board_states
+                    SET ftdi_serial = ?, usb_path = ?, configuration_profile = ?, updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (inst.ftdi_serial, inst.usb_path, inst.configuration_profile, now_s, bid),
+                )
+            self._conn.commit()
+        return {"ok": True, "slots": [inst.to_slot_dict() for _, inst in sorted(validated.items())]}
+
     def discover_usb_boards(self) -> List[str]:
         """Auto-pin identical boards attached to distinct physical USB ports.
 
-        Runs only when ``dynamic_discovery_enabled`` is True (no static ``boards.json``).
-        Leaves unidentifiable/duplicate ``usb_path`` setups unpinned so refresh/program
-        still fail closed with ``ambiguous_usb_device``.
+        Runs dynamic auto-discovery only for non-slot-managed families when
+        ``dynamic_discovery_enabled`` is True. For families managed by M19's
+        ``slots.json`` registry, never guesses or auto-allocates slots; unmatched
+        or ambiguous live devices are placed in ``self._unassigned_devices``.
         """
-        if not self.dynamic_discovery_enabled:
+        with self._lock:
+            has_managed = bool(self._slot_managed_families)
+        if not self.dynamic_discovery_enabled and not has_managed:
             with self._lock:
                 return sorted(self.inventory.keys())
 
@@ -186,8 +269,22 @@ class BoardManager:
             }
             new_board_ids: List[str] = []
 
+            if self._slot_managed_families:
+                self._unassigned_devices = list_unassigned_devices(
+                    combined_devs,
+                    self.inventory,
+                    managed_families=sorted(self._slot_managed_families),
+                )
+            else:
+                self._unassigned_devices = []
+
             for profile_id, profile in sorted(SUPPORTED_BOARDS.items()):
                 if not profile.enabled:
+                    continue
+                if not self.dynamic_discovery_enabled:
+                    continue
+                if profile_id.lower() in self._slot_managed_families:
+                    # M19 strict slot-registry mode: never auto-allocate or reassign slots.
                     continue
                 pool = raw_cdc_devs if (profile.transport == "usb_cdc" and self._usb_detector is detect_usb) else combined_devs
                 profile_devs = [
@@ -345,6 +442,11 @@ class BoardManager:
                 );
                 """
             )
+            # Additive M19 migrations for slot-registry identity & last-seen diagnostics.
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(board_states)").fetchall()}
+            for col_name in ("ftdi_serial", "usb_path", "configuration_profile", "last_seen_busdev", "last_seen_usb_path"):
+                if col_name not in cols:
+                    self._conn.execute(f"ALTER TABLE board_states ADD COLUMN {col_name} TEXT;")
             self._conn.commit()
 
     def _sync_profiles(self) -> None:
@@ -365,6 +467,10 @@ class BoardManager:
             self._conn.close()
 
     def _compute_availability(self, row: Dict[str, object]) -> str:
+        if row.get("enabled") is False:
+            return "unavailable"
+        if row.get("programming_enabled") is False:
+            return "unavailable"
         if row["programming_state"] == "programming":
             return "busy"
         if not row.get("last_scan_at"):
@@ -416,7 +522,15 @@ class BoardManager:
         idcode_ok = (exp_idcode is None or detected_jtag_idcode is None or detected_jtag_idcode == exp_idcode)
         id_verified = bool(jtag_ok and det_model == exp_model and idcode_ok)
         live_detected = bool(has_scan and usb_ok and jtag_ok and hw_ok and id_verified)
-        if not has_scan:
+        if not inst.enabled:
+            display_status = "DISABLED"
+            status_reason = "Slot is disabled by administrator"
+            scan_state = "detected" if (usb_ok and jtag_ok and id_verified) else "not_detected"
+        elif not inst.programming_enabled:
+            display_status = "NOT IMPLEMENTED"
+            status_reason = inst.unavailable_reason or "Programming adapter not yet implemented"
+            scan_state = "detected" if usb_ok else "not_detected"
+        elif not has_scan:
             display_status = "UNKNOWN"
             status_reason = "No hardware scan completed yet"
             scan_state = "not_scanned"
@@ -491,9 +605,21 @@ class BoardManager:
             "detected_jtag_idcode": detected_jtag_idcode,
             "programming_interface": profile.programming_interface,
             "programming_mode": profile.programming_mode,
-            "allowed_extensions": list(profile.allowed_extensions),
+            "allowed_extensions": list(profile.allowed_extensions) if inst.programming_enabled else [],
             "toolchain_requirements": list(profile.toolchain_requirements),
             "pinned_usb_path": inst.usb_path,
+            "registered_ftdi_serial": inst.ftdi_serial,
+            "registered_usb_path": inst.usb_path,
+            "configuration_profile": inst.configuration_profile,
+            "supported_targets": list(inst.supported_targets),
+            "capabilities": list(inst.capabilities),
+            "supported_programming_methods": list(inst.supported_programming_methods),
+            "enabled": bool(inst.enabled),
+            "configuration_verified": bool(inst.configuration_verified),
+            "electronic_jumper_sense": False,
+            "programming_enabled": bool(inst.programming_enabled),
+            "last_seen_busdev": row["last_seen_busdev"] if "last_seen_busdev" in row.keys() else None,
+            "last_seen_usb_path": row["last_seen_usb_path"] if "last_seen_usb_path" in row.keys() else None,
             "configured": True,
             "detected": live_detected,
             "usb_detected": usb_ok,
@@ -597,25 +723,45 @@ class BoardManager:
         """Probe physical USB/JTAG for ``board_id`` and update detection/operational state."""
         inst = self._get_instance(board_id)
         profile = inst.profile
-        eff_usb_path = usb_path if usb_path is not None else inst.usb_path
         eff_serial = ftdi_serial if ftdi_serial is not None else inst.ftdi_serial
+        # M19 serial-first rule: when a slot has an assigned ftdi_serial, do NOT restrict
+        # USB scans by usb_path so the board moves freely across USB ports/hubs.
+        if inst.configuration_profile is not None and eff_serial and usb_path is None:
+            eff_usb_path = None
+        else:
+            eff_usb_path = usb_path if usb_path is not None else inst.usb_path
         self.expire_reservations()
-        scan = self._invoke_scanner(busdev_num=busdev_num, ftdi_serial=eff_serial, usb_path=eff_usb_path, profile=profile)
+        # M19 fail-closed guard: unpinned slot-managed boards never scan/match by enumeration order.
+        if (
+            inst.configuration_profile is not None
+            and not eff_serial
+            and not eff_usb_path
+            and not busdev_num
+        ):
+            scan = {"usb": {"detected": False, "devices": []}, "jtag": {"detected": False, "error": "Slot has no assigned ftdi_serial or usb_path"}}
+        else:
+            scan = self._invoke_scanner(busdev_num=busdev_num, ftdi_serial=eff_serial, usb_path=eff_usb_path, profile=profile)
         now_s = _iso(_utc_now_dt())
 
         usb = scan.get("usb") if isinstance(scan.get("usb"), dict) else {}
         jtag = scan.get("jtag") if isinstance(scan.get("jtag"), dict) else {}
 
         devices = usb.get("devices") if isinstance(usb.get("devices"), list) else []
-        matching_devices = [
-            d for d in devices
-            if device_matches_profile(d, profile)
-            and (not eff_usb_path or d.get("usb_path") == eff_usb_path)
-            and (not eff_serial or d.get("ftdi_serial") == eff_serial)
-            and (not busdev_num or d.get("busdev_num") == busdev_num)
-        ]
-        # Fail closed on ambiguous unpinned multi-board USB detection (shared 1234-tul serial).
-        ambiguous = len(matching_devices) > 1
+        if inst.configuration_profile is not None:
+            matching_devices, slot_match_err = match_device_to_slot(devices, inst)
+            if busdev_num:
+                matching_devices = [d for d in matching_devices if d.get("busdev_num") == busdev_num]
+            ambiguous = slot_match_err == "ambiguous_usb_device" or len(matching_devices) > 1
+        else:
+            matching_devices = [
+                d for d in devices
+                if device_matches_profile(d, profile)
+                and (not eff_usb_path or d.get("usb_path") == eff_usb_path)
+                and (not eff_serial or d.get("ftdi_serial") == eff_serial)
+                and (not busdev_num or d.get("busdev_num") == busdev_num)
+            ]
+            # Fail closed on ambiguous unpinned multi-board USB detection (shared 1234-tul serial).
+            ambiguous = len(matching_devices) > 1
         usb_ok = bool(usb.get("detected")) and len(matching_devices) == 1
         detected_model = (str(jtag.get("fpga_model") or "").strip().lower() or None) if usb_ok else None
         det_idcode = normalize_jtag_idcode(jtag.get("idcode")) if jtag.get("idcode") else None
@@ -627,11 +773,15 @@ class BoardManager:
             and detected_model == profile.jtag_model.lower()
             and idcode_ok
         )
-        hw_detected = usb_ok and jtag_ok
+        hw_detected = usb_ok and jtag_ok and bool(inst.enabled) and bool(inst.programming_enabled)
 
         jtag_record = dict(jtag)
+        seen_busdev = None
+        seen_usb_path = None
         if len(matching_devices) == 1:
             primary = matching_devices[0]
+            seen_busdev = str(primary.get("busdev_num") or "") or None
+            seen_usb_path = str(primary.get("usb_path") or "") or None
             jtag_record["_usb_identity"] = {
                 "busdev_num": primary.get("busdev_num"),
                 "usb_path": primary.get("usb_path"),
@@ -645,15 +795,18 @@ class BoardManager:
 
         with self._lock:
             row = self._conn.execute(
-                "SELECT error_code FROM board_states WHERE board_id = ?", (inst.board_id,)
+                "SELECT error_code, last_seen_busdev, last_seen_usb_path FROM board_states WHERE board_id = ?",
+                (inst.board_id,),
             ).fetchone()
             existing_err = row["error_code"] if row else None
+            eff_seen_bd = seen_busdev if seen_busdev is not None else (row["last_seen_busdev"] if row else None)
+            eff_seen_up = seen_usb_path if seen_usb_path is not None else (row["last_seen_usb_path"] if row else None)
             # Persist explicit ambiguity error; clear it automatically once disambiguated.
             if ambiguous:
                 err_code_out = "ambiguous_usb_device"
                 err_msg_out = (
                     f"{len(matching_devices)} matching USB devices ({profile.usb_vid}:{profile.usb_pid}) "
-                    "found without unique usb_path/serial pin; refusing to guess board."
+                    "found without unique serial/usb_path identity; refusing to guess board."
                 )
                 err_ts_out = now_s
                 op_status = "offline"
@@ -683,6 +836,8 @@ class BoardManager:
                         error_code = ?,
                         error_message = ?,
                         error_timestamp = ?,
+                        last_seen_busdev = ?,
+                        last_seen_usb_path = ?,
                         last_scan_at = ?,
                         updated_at = ?
                     WHERE board_id = ?
@@ -697,6 +852,8 @@ class BoardManager:
                         err_code_out,
                         err_msg_out,
                         err_ts_out,
+                        eff_seen_bd,
+                        eff_seen_up,
                         now_s,
                         now_s,
                         inst.board_id,
@@ -712,6 +869,8 @@ class BoardManager:
                         detected_fpga_model = ?,
                         detected_jtag_json = ?,
                         operational_status = ?,
+                        last_seen_busdev = ?,
+                        last_seen_usb_path = ?,
                         last_scan_at = ?,
                         updated_at = ?
                     WHERE board_id = ?
@@ -723,6 +882,8 @@ class BoardManager:
                         detected_model,
                         json.dumps(jtag_record),
                         op_status,
+                        eff_seen_bd,
+                        eff_seen_up,
                         now_s,
                         now_s,
                         inst.board_id,

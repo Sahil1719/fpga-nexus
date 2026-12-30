@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FPGA Nexus — Remote FPGA Laboratory</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261229.1">
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261230.3">
 </head>
 <body>
   <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
@@ -63,6 +63,100 @@
         <div class="modal-actions">
           <button id="maint-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
           <button id="maint-save" class="btn btn-primary btn-sm" type="submit">Enable Maintenance</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MDP Physical Slot Create / Edit / Assign Modal (Admin Portal) -->
+  <div id="slot-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="slot-modal-title">
+    <div class="modal-card modal-xl">
+      <div class="modal-head-row">
+        <div>
+          <h3 id="slot-modal-title">Create Physical MDP Slot</h3>
+          <p id="slot-modal-desc" class="muted small"></p>
+        </div>
+      </div>
+      <form id="slot-form" class="form-stack modal-scroll">
+        <input id="slot-mode" type="hidden" value="create">
+        <input id="slot-orig-id" type="hidden" value="">
+        <input id="slot-orig-cfg" type="hidden" value="">
+
+        <div id="slot-assign-diag" class="slot-preview-box hidden">
+          <div class="slot-preview-title">Selected Unassigned USB Device (Diagnostics)</div>
+          <div id="slot-assign-diag-grid" class="spec-grid"></div>
+          <p class="muted small mt-6">No electronic jumper sensor exists on MDP Rev D. Verify physical jumpers before attesting.</p>
+        </div>
+
+        <div id="slot-assign-mode-row" class="form-grid-2 hidden">
+          <label class="field">
+            <span>Assignment Target</span>
+            <select id="slot-assign-target">
+              <option value="new">Create a new physical slot</option>
+              <option value="existing">Assign to an existing slot</option>
+            </select>
+          </label>
+          <label id="slot-existing-wrap" class="field hidden">
+            <span>Existing Registered Slot</span>
+            <select id="slot-existing-select"></select>
+          </label>
+        </div>
+
+        <div class="form-grid-2">
+          <label id="slot-new-id-wrap" class="field">
+            <span>Slot ID</span>
+            <input id="slot-id" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="e.g. mdp-01" required>
+            <small class="field-hint">Letters, numbers, hyphen, or underscore. Lowercased on save.</small>
+          </label>
+          <label class="field">
+            <span>Gateway ID</span>
+            <select id="slot-gateway" required></select>
+          </label>
+          <label class="field">
+            <span>Display Name</span>
+            <input id="slot-display-name" type="text" maxlength="100" placeholder="e.g. MDP-02: RGB + LED">
+          </label>
+          <label class="field">
+            <span>Configuration Profile *</span>
+            <select id="slot-config-profile" required></select>
+          </label>
+        </div>
+
+        <div id="slot-config-preview" class="slot-preview-box hidden"></div>
+
+        <div class="form-grid-2">
+          <label class="field">
+            <span>FTDI Serial (Primary Identity)</span>
+            <input id="slot-ftdi-serial" type="text" maxlength="64" placeholder="Leave blank if EEPROM not programmed">
+            <small class="field-hint">Matched first across any USB port once assigned.</small>
+          </label>
+          <label class="field">
+            <span>Registered USB Path (Fallback)</span>
+            <input id="slot-usb-path" type="text" maxlength="128" placeholder="e.g. pci-0000:00:14.0-usb-0:8.1">
+            <small class="field-hint">Used only when FTDI serial is blank.</small>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Administrator Notes</span>
+          <input id="slot-notes" type="text" maxlength="500" placeholder="Optional physical label, rack location, or inspection note">
+        </label>
+
+        <div class="form-stack-tight">
+          <label class="checkbox-inline">
+            <input id="slot-enabled" type="checkbox" checked>
+            <span><strong>Slot Enabled</strong> — allow board discovery and (if supported) reservations</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="slot-cfg-verified" type="checkbox">
+            <span><strong>Manual Physical Verification</strong> — I physically inspected this board's jumpers/switches for the selected configuration profile</span>
+          </label>
+        </div>
+
+        <div id="slot-error" class="inline-alert hidden" role="alert"></div>
+        <div class="modal-actions">
+          <button id="slot-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+          <button id="slot-save" class="btn btn-primary btn-sm" type="submit">Save Slot</button>
         </div>
       </form>
     </div>
@@ -1148,6 +1242,56 @@
             <div id="a-boards-grid" class="board-grid"></div>
           </div>
 
+          <div id="a-slots-panel" class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>MDP Physical Slot Registry (M19)</h3>
+                <p>Serial-first identity with USB path fallback. Hardware provides no electronic jumper-state feedback.</p>
+              </div>
+              <button id="a-btn-create-slot" class="btn btn-primary btn-sm" type="button">+ Create Slot</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Slot ID &amp; Name</th>
+                    <th>Configuration &amp; Capabilities</th>
+                    <th>Identity (Serial / Reg USB Path)</th>
+                    <th>Last-Seen (USB Path / Bus:Dev)</th>
+                    <th>Methods</th>
+                    <th>Status &amp; Attestation</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="a-slots-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="a-unassigned-panel" class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Unassigned MDP USB Devices</h3>
+                <p>Live devices with unknown/duplicate serials or unregistered USB ports. Never auto-assigned or programmed.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Gateway</th>
+                    <th>FTDI Serial</th>
+                    <th>USB Path</th>
+                    <th>Bus:Dev</th>
+                    <th>Reason</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="a-unassigned-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
           <div id="gateways-panel" class="panel">
             <div class="panel-head">
               <div>
@@ -1533,8 +1677,8 @@
     </div>
   </div>
 
-  <script src="/static/js/api.js?v=20261229.1"></script>
-  <script src="/static/js/admin.js?v=20261229.1"></script>
-  <script src="/static/js/app.js?v=20261229.1"></script>
+  <script src="/static/js/api.js?v=20261230.3"></script>
+  <script src="/static/js/admin.js?v=20261230.3"></script>
+  <script src="/static/js/app.js?v=20261230.3"></script>
 </body>
 </html>

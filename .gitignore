@@ -30,3 +30,4 @@ data/server/project_artifacts/
 *.db-wal
 *.db-shm
 *.tmp
+data/slots.json

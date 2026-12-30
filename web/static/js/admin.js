@@ -31,6 +31,10 @@
     boards: [],
     gateways: [],
     profiles: [],
+    slots: [],
+    unassignedDevices: [],
+    mdpConfigs: [],
+    assignDevice: null,
     jobs: [],
     projectsData: null,
     audit: [],
@@ -709,6 +713,9 @@
     state.boards = bRes.boards || [];
     state.gateways = bRes.gateways || [];
     state.profiles = pRes.board_profiles || [];
+    state.slots = bRes.slots || [];
+    state.unassignedDevices = bRes.unassigned_devices || [];
+    state.mdpConfigs = bRes.mdp_configs || [];
     setTopStatus();
 
     const grid = $("a-boards-grid");
@@ -773,6 +780,14 @@
         addSpec("FPGA Identity", `${b.detected_fpga_model || "none"}${b.jtag_idcode ? ` / ${b.jtag_idcode}` : ""}${b.jtag_identity_verified ? " (verified)" : " (unverified)"}`);
         addSpec("Gateway Assignment", `${b.gateway_id} · ${hbAge}`, true);
         addSpec("USB Selector", b.detected && b.usb_identity && b.usb_identity.busdev_num ? b.usb_identity.busdev_num : "Not attached", true);
+        if (b.configuration_profile) {
+          addSpec("Config Profile", b.configuration_profile, true);
+          addSpec("Registered Serial", b.registered_ftdi_serial || "None (usb_path fallback)", true);
+          addSpec("Registered USB Path", b.registered_usb_path || "Unpinned", true);
+          addSpec("Capabilities", (b.capabilities || []).join(", ") || "-");
+          addSpec("Methods", (b.supported_programming_methods || []).join(", ") || "None (discovery-only)");
+          addSpec("Jumper Sensor", "None (manual attestation)");
+        }
         addSpec("Last Scan", b.last_scan_at ? state.helpers.fmtTime(b.last_scan_at) : "Never scanned");
         addSpec("Reservation", b.reservation ? `${b.reservation.username} (exp ${state.helpers.fmtShortTime(b.reservation.expires_at)})` : "Unreserved");
 
@@ -782,7 +797,9 @@
         reason.className = `board-reason${isMaint ? " maint-note" : blocked ? " blocked" : ""}`;
         reason.textContent = isMaint
           ? `Maintenance: ${b.maintenance_note || "Scheduled maintenance"}`
-          : (b.error_state ? `Error: ${b.error_state}` : (b.status_reason || ""));
+          : (b.error_state
+            ? `Error: ${typeof b.error_state === "object" ? (b.error_state.message || b.error_state.code || "Hardware error") : String(b.error_state)}`
+            : (b.status_reason || ""));
 
         const actions = document.createElement("div");
         actions.className = "board-actions";
@@ -873,7 +890,524 @@
       });
     }
 
+    // M19.1 MDP Physical Slots table (full admin visibility + Edit / Enable / Delete)
+    const slotBody = $("a-slots-tbody");
+    if (slotBody) {
+      slotBody.textContent = "";
+      if (!state.slots.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.className = "empty-cell";
+        td.textContent = "No physical MDP slots registered. Click '+ Create Slot' or assign an unambiguous unassigned device below.";
+        tr.appendChild(td);
+        slotBody.appendChild(tr);
+      } else {
+        state.slots.forEach((s) => {
+          const tr = document.createElement("tr");
+
+          const tdId = document.createElement("td");
+          const idMain = document.createElement("div");
+          idMain.className = "mono";
+          idMain.textContent = s.slot_id;
+          const idSub = document.createElement("div");
+          idSub.className = "slot-meta-sub";
+          idSub.textContent = `${s.display_name || s.slot_id} · ${s.gateway_id || "-"}`;
+          tdId.append(idMain, idSub);
+          tr.appendChild(tdId);
+
+          const tdCfg = document.createElement("td");
+          const cfgMain = document.createElement("div");
+          cfgMain.className = "mono small";
+          cfgMain.textContent = s.configuration_profile;
+          const cfgSub = document.createElement("div");
+          cfgSub.className = "slot-meta-sub";
+          const caps = (s.capabilities || []).join(", ") || "-";
+          const tgts = (s.supported_targets || []).join(", ") || "-";
+          cfgSub.textContent = `Targets: ${tgts} · Caps: ${caps}`;
+          tdCfg.append(cfgMain, cfgSub);
+          tr.appendChild(tdCfg);
+
+          const tdIdent = document.createElement("td");
+          const serEl = document.createElement("div");
+          serEl.className = "mono small";
+          serEl.textContent = `Serial: ${s.ftdi_serial || "(none)"}`;
+          const pathEl = document.createElement("div");
+          pathEl.className = "slot-meta-sub mono";
+          pathEl.textContent = `USB: ${s.usb_path || "(unpinned)"}`;
+          tdIdent.append(serEl, pathEl);
+          tr.appendChild(tdIdent);
+
+          const tdSeen = document.createElement("td");
+          const seenPath = document.createElement("div");
+          seenPath.className = "mono small";
+          seenPath.textContent = s.last_seen_usb_path || "(never seen)";
+          const seenBd = document.createElement("div");
+          seenBd.className = "slot-meta-sub mono";
+          seenBd.textContent = `Bus:Dev: ${s.last_seen_busdev || "-"}`;
+          tdSeen.append(seenPath, seenBd);
+          tr.appendChild(tdSeen);
+
+          const tdMeth = document.createElement("td");
+          tdMeth.className = "small";
+          tdMeth.textContent = (s.supported_programming_methods || []).join(", ") || "discovery-only";
+          tr.appendChild(tdMeth);
+
+          const tdSt = document.createElement("td");
+          const stack = document.createElement("div");
+          stack.className = "slot-badge-stack";
+          stack.appendChild(state.helpers.makeBadge(s.detected ? "online" : "offline"));
+          const enBadge = document.createElement("span");
+          enBadge.className = `badge ${s.enabled ? "badge-ok" : "badge-muted"}`;
+          enBadge.textContent = s.enabled ? "Enabled" : "Disabled";
+          const verBadge = document.createElement("span");
+          verBadge.className = `badge ${s.configuration_verified ? "badge-info" : "badge-warn"}`;
+          verBadge.textContent = s.configuration_verified ? "Manually Verified" : "Unverified";
+          stack.append(enBadge, verBadge);
+          tdSt.appendChild(stack);
+          tr.appendChild(tdSt);
+
+          const tdAct = document.createElement("td");
+          const actRow = document.createElement("div");
+          actRow.className = "slot-action-row";
+
+          const btnEdit = document.createElement("button");
+          btnEdit.type = "button";
+          btnEdit.className = "btn btn-secondary btn-xs";
+          btnEdit.textContent = "Edit";
+          btnEdit.addEventListener("click", () => openSlotModal("edit", { slot: s }));
+
+          const btnToggle = document.createElement("button");
+          btnToggle.type = "button";
+          btnToggle.className = "btn btn-secondary btn-xs";
+          btnToggle.textContent = s.enabled ? "Disable" : "Enable";
+          btnToggle.addEventListener("click", async () => {
+            try {
+              await state.api.adminUpdateSlot(s.slot_id, { enabled: !s.enabled });
+              state.helpers.toast(`Slot '${s.slot_id}' ${s.enabled ? "disabled" : "enabled"}`);
+              loadHardware();
+            } catch (err) {
+              state.helpers.toast(err.message, "error");
+            }
+          });
+
+          const btnDel = document.createElement("button");
+          btnDel.type = "button";
+          btnDel.className = "btn btn-danger btn-xs";
+          btnDel.textContent = "Delete";
+          btnDel.addEventListener("click", async () => {
+            const ok = await state.helpers.askConfirm(
+              "Delete Physical Slot",
+              `Delete slot '${s.slot_id}' (${s.configuration_profile}) from gateway '${s.gateway_id}'? Offline history/diagnostics for this slot will be removed.`,
+              "Delete Slot"
+            );
+            if (!ok) return;
+            try {
+              await state.api.adminDeleteSlot(s.slot_id);
+              state.helpers.toast(`Deleted slot '${s.slot_id}'`);
+              loadHardware();
+            } catch (err) {
+              state.helpers.toast(err.message, "error");
+            }
+          });
+
+          actRow.append(btnEdit, btnToggle, btnDel);
+          tdAct.appendChild(actRow);
+          tr.appendChild(tdAct);
+          slotBody.appendChild(tr);
+        });
+      }
+    }
+
+    // M19.1 Unassigned USB devices table (safe assignment workflow)
+    const AMBIGUOUS_REASONS = new Set(["duplicate_serial", "duplicate_usb_path", "missing_usb_path"]);
+    const unBody = $("a-unassigned-tbody");
+    if (unBody) {
+      unBody.textContent = "";
+      if (!state.unassignedDevices.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 6;
+        td.className = "empty-cell";
+        td.textContent = "No unassigned MDP USB devices detected.";
+        tr.appendChild(td);
+        unBody.appendChild(tr);
+      } else {
+        state.unassignedDevices.forEach((d) => {
+          const tr = document.createElement("tr");
+          [
+            [d.gateway_id || "-", "mono small"],
+            [d.ftdi_serial || "(empty)", "mono small"],
+            [d.usb_path || "(missing)", "mono small"],
+            [d.busdev_num || "-", "mono small"],
+            [d.reason || "unassigned", "small"],
+          ].forEach(([txt, cls]) => {
+            const td = document.createElement("td");
+            td.className = cls;
+            td.textContent = txt;
+            tr.appendChild(td);
+          });
+          const tdAct = document.createElement("td");
+          const isAmb = AMBIGUOUS_REASONS.has(String(d.reason || ""));
+          const btnAssign = document.createElement("button");
+          btnAssign.type = "button";
+          btnAssign.className = isAmb ? "btn btn-secondary btn-xs" : "btn btn-primary btn-xs";
+          btnAssign.disabled = isAmb;
+          btnAssign.textContent = isAmb ? "Ambiguous — blocked" : "Assign to Slot…";
+          if (!isAmb) {
+            btnAssign.addEventListener("click", () => openSlotModal("assign", { device: d }));
+          }
+          tdAct.appendChild(btnAssign);
+          tr.appendChild(tdAct);
+          unBody.appendChild(tr);
+        });
+      }
+    }
+
     renderProfilesTable($("a-profiles-tbody"), state.profiles);
+  }
+
+  const SLOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+  const SLOT_SERIAL_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+  const SLOT_USB_PATH_RE = /^pci-[0-9a-fA-F:.]+-usb-[0-9.:-]+$/;
+  const SLOT_AMBIGUOUS_REASONS = new Set(["duplicate_serial", "duplicate_usb_path", "missing_usb_path"]);
+
+  function showSlotError(msg) {
+    const el = $("slot-error");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function clearSlotError() {
+    const el = $("slot-error");
+    if (el) el.classList.add("hidden");
+  }
+
+  function populateSlotGatewayOptions(selectedGw) {
+    const sel = $("slot-gateway");
+    sel.textContent = "";
+    const gws = state.gateways || [];
+    if (!gws.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No registered gateways available";
+      sel.appendChild(opt);
+      return;
+    }
+    gws.forEach((gw) => {
+      const opt = document.createElement("option");
+      opt.value = gw.gateway_id;
+      opt.textContent = `${gw.gateway_id} (${gw.status || "unknown"})`;
+      sel.appendChild(opt);
+    });
+    if (selectedGw && gws.some((g) => g.gateway_id === selectedGw)) {
+      sel.value = selectedGw;
+    }
+  }
+
+  function populateSlotConfigOptions(selectedCfg) {
+    const sel = $("slot-config-profile");
+    sel.textContent = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "— Select configuration profile —";
+    sel.appendChild(placeholder);
+    (state.mdpConfigs || []).forEach((c) => {
+      const opt = document.createElement("option");
+      opt.value = c.config_id;
+      opt.textContent = `${c.display_name} (${c.programming_enabled ? "CRAM" : "discovery-only"})`;
+      sel.appendChild(opt);
+    });
+    sel.value = selectedCfg || "";
+    renderSlotConfigPreview();
+  }
+
+  function renderSlotConfigPreview() {
+    const box = $("slot-config-preview");
+    if (!box) return;
+    const cfgId = $("slot-config-profile").value;
+    const cfg = (state.mdpConfigs || []).find((c) => c.config_id === cfgId);
+    if (!cfg) {
+      box.textContent = "";
+      box.classList.add("hidden");
+      return;
+    }
+    box.textContent = "";
+    box.className = `slot-preview-box${cfg.programming_enabled ? "" : " warn"}`;
+    const title = document.createElement("div");
+    title.className = "slot-preview-title";
+    title.textContent = cfg.programming_enabled
+      ? "Selected Configuration Profile"
+      : "Discovery-Only Configuration (Programming Disabled)";
+    const meta = document.createElement("div");
+    meta.textContent = `Targets: ${(cfg.supported_targets || []).join(", ") || "-"} · Methods: ${(cfg.supported_programming_methods || []).join(", ") || "none"} · Caps: ${(cfg.capabilities || []).join(", ") || "-"}`;
+    const jmp = document.createElement("div");
+    jmp.className = "slot-meta-sub";
+    jmp.textContent = `Jumper status (${cfg.jumper_verification_status || "physical_verification_required"}): ${cfg.jumper_summary || "-"}`;
+    box.append(title, meta, jmp);
+    if (cfg.unavailable_reason) {
+      const warn = document.createElement("div");
+      warn.className = "slot-meta-sub";
+      warn.textContent = cfg.unavailable_reason;
+      box.appendChild(warn);
+    }
+  }
+
+  function syncAssignTargetFields() {
+    const mode = $("slot-mode").value;
+    if (mode !== "assign") {
+      $("slot-assign-mode-row").classList.add("hidden");
+      $("slot-existing-wrap").classList.add("hidden");
+      $("slot-new-id-wrap").classList.remove("hidden");
+      $("slot-id").required = true;
+      return;
+    }
+    $("slot-assign-mode-row").classList.remove("hidden");
+    const target = $("slot-assign-target").value;
+    if (target === "existing") {
+      $("slot-existing-wrap").classList.remove("hidden");
+      $("slot-new-id-wrap").classList.add("hidden");
+      $("slot-id").required = false;
+      const exId = $("slot-existing-select").value;
+      const exSlot = state.slots.find((s) => s.slot_id === exId);
+      const dev = state.assignDevice || {};
+      if (exSlot) {
+        $("slot-display-name").value = exSlot.display_name || exSlot.slot_id;
+        populateSlotConfigOptions(exSlot.configuration_profile);
+        $("slot-orig-cfg").value = exSlot.configuration_profile || "";
+        $("slot-ftdi-serial").value = dev.ftdi_serial || exSlot.ftdi_serial || "";
+        $("slot-usb-path").value = dev.usb_path || exSlot.usb_path || "";
+        $("slot-notes").value = exSlot.notes || "";
+        $("slot-enabled").checked = Boolean(exSlot.enabled);
+        $("slot-cfg-verified").checked = false;
+      }
+    } else {
+      $("slot-existing-wrap").classList.add("hidden");
+      $("slot-new-id-wrap").classList.remove("hidden");
+      $("slot-id").required = true;
+      const dev = state.assignDevice || {};
+      $("slot-ftdi-serial").value = dev.ftdi_serial || "";
+      $("slot-usb-path").value = dev.usb_path || "";
+      $("slot-orig-cfg").value = "";
+      populateSlotConfigOptions("");
+      $("slot-display-name").value = "";
+      $("slot-notes").value = "";
+      $("slot-enabled").checked = true;
+      $("slot-cfg-verified").checked = false;
+    }
+  }
+
+  function openSlotModal(mode, opts = {}) {
+    clearSlotError();
+    $("slot-mode").value = mode;
+    $("slot-assign-diag").classList.add("hidden");
+    $("slot-assign-mode-row").classList.add("hidden");
+    $("slot-existing-wrap").classList.add("hidden");
+    $("slot-new-id-wrap").classList.remove("hidden");
+    $("slot-id").disabled = false;
+    $("slot-id").required = true;
+    $("slot-gateway").disabled = false;
+    state.assignDevice = null;
+
+    if (mode === "create") {
+      $("slot-modal-title").textContent = "Create Physical MDP Slot";
+      $("slot-modal-desc").textContent = "Register a physical MDP slot explicitly. Never inferred from USB enumeration order.";
+      $("slot-save").textContent = "Create Slot";
+      $("slot-orig-id").value = "";
+      $("slot-orig-cfg").value = "";
+      $("slot-id").value = "";
+      populateSlotGatewayOptions(state.gateways[0] ? state.gateways[0].gateway_id : "");
+      $("slot-display-name").value = "";
+      populateSlotConfigOptions("");
+      $("slot-ftdi-serial").value = "";
+      $("slot-usb-path").value = "";
+      $("slot-notes").value = "";
+      $("slot-enabled").checked = true;
+      $("slot-cfg-verified").checked = false;
+    } else if (mode === "edit" && opts.slot) {
+      const s = opts.slot;
+      $("slot-modal-title").textContent = `Edit Slot '${s.slot_id}'`;
+      $("slot-modal-desc").textContent = "Changing configuration profile or USB identity requires the slot to be unreserved and idle.";
+      $("slot-save").textContent = "Save Changes";
+      $("slot-orig-id").value = s.slot_id;
+      $("slot-orig-cfg").value = s.configuration_profile || "";
+      $("slot-id").value = s.slot_id;
+      $("slot-id").disabled = true;
+      populateSlotGatewayOptions(s.gateway_id);
+      $("slot-gateway").disabled = true;
+      $("slot-display-name").value = s.display_name || "";
+      populateSlotConfigOptions(s.configuration_profile);
+      $("slot-ftdi-serial").value = s.ftdi_serial || "";
+      $("slot-usb-path").value = s.usb_path || "";
+      $("slot-notes").value = s.notes || "";
+      $("slot-enabled").checked = Boolean(s.enabled);
+      $("slot-cfg-verified").checked = Boolean(s.configuration_verified);
+    } else if (mode === "assign" && opts.device) {
+      const d = opts.device;
+      if (SLOT_AMBIGUOUS_REASONS.has(String(d.reason || ""))) {
+        state.helpers.toast("Ambiguous USB devices cannot be assigned.", "error");
+        return;
+      }
+      state.assignDevice = d;
+      $("slot-modal-title").textContent = "Assign Unassigned MDP Device";
+      $("slot-modal-desc").textContent = "Explicitly select a configuration profile and verify physical jumpers before attesting.";
+      $("slot-save").textContent = "Assign Device";
+      $("slot-orig-id").value = "";
+      $("slot-id").value = "";
+      populateSlotGatewayOptions(d.gateway_id);
+      $("slot-gateway").disabled = true;
+
+      const diagGrid = $("slot-assign-diag-grid");
+      diagGrid.textContent = "";
+      [
+        ["Gateway", d.gateway_id || "-"],
+        ["FTDI Serial", d.ftdi_serial || "(empty — usb_path fallback)"],
+        ["USB Path", d.usb_path || "(missing)"],
+        ["Bus:Dev", d.busdev_num || "-"],
+        ["Vendor / Model", `${d.vendor_string || "-"} / ${d.model_string || "-"}`],
+        ["Reason", d.reason || "unassigned"],
+      ].forEach(([k, v]) => {
+        const cell = document.createElement("div");
+        cell.className = "spec-cell";
+        const ks = document.createElement("span");
+        ks.textContent = k;
+        const vs = document.createElement("strong");
+        vs.className = "mono";
+        vs.textContent = v;
+        cell.append(ks, vs);
+        diagGrid.appendChild(cell);
+      });
+      $("slot-assign-diag").classList.remove("hidden");
+
+      const exSel = $("slot-existing-select");
+      exSel.textContent = "";
+      const sameGwSlots = state.slots.filter((s) => s.gateway_id === d.gateway_id);
+      const exOpt = $("slot-assign-target").querySelector('option[value="existing"]');
+      if (sameGwSlots.length) {
+        sameGwSlots.forEach((s) => {
+          const opt = document.createElement("option");
+          opt.value = s.slot_id;
+          opt.textContent = `${s.slot_id} — ${s.configuration_profile} (${s.ftdi_serial || s.usb_path || "unpinned"})`;
+          exSel.appendChild(opt);
+        });
+        if (exOpt) exOpt.disabled = false;
+      } else if (exOpt) {
+        exOpt.disabled = true;
+      }
+      $("slot-assign-target").value = "new";
+      syncAssignTargetFields();
+    }
+
+    $("slot-modal").classList.remove("hidden");
+  }
+
+  async function handleSlotSubmit(ev) {
+    ev.preventDefault();
+    clearSlotError();
+    const mode = $("slot-mode").value;
+    const targetMode = mode === "assign" ? $("slot-assign-target").value : mode;
+    const isUpdate = targetMode === "edit" || targetMode === "existing";
+    const slotId = (
+      targetMode === "edit"
+        ? $("slot-orig-id").value
+        : (targetMode === "existing" ? $("slot-existing-select").value : $("slot-id").value)
+    ).trim().toLowerCase();
+    const gatewayId = $("slot-gateway").value.trim();
+    const displayName = $("slot-display-name").value.trim();
+    const cfgProfile = $("slot-config-profile").value.trim().toLowerCase();
+    const ftdiSerial = $("slot-ftdi-serial").value.trim() || null;
+    const usbPath = $("slot-usb-path").value.trim() || null;
+    const notes = $("slot-notes").value.trim();
+    const enabled = $("slot-enabled").checked;
+    const cfgVerified = $("slot-cfg-verified").checked;
+
+    if (!slotId || !SLOT_ID_RE.test(slotId)) {
+      showSlotError("Enter a valid Slot ID (letters, numbers, hyphen, or underscore; e.g. mdp-01).");
+      return;
+    }
+    if (!isUpdate && !gatewayId) {
+      showSlotError("A registered gateway must be selected.");
+      return;
+    }
+    if (!cfgProfile) {
+      showSlotError("Explicitly select a configuration profile before saving.");
+      return;
+    }
+    if (ftdiSerial && !SLOT_SERIAL_RE.test(ftdiSerial)) {
+      showSlotError("FTDI serial format is invalid.");
+      return;
+    }
+    if (usbPath && !SLOT_USB_PATH_RE.test(usbPath)) {
+      showSlotError("USB path must look like pci-0000:00:14.0-usb-0:8.1.");
+      return;
+    }
+    if (mode === "assign" && state.assignDevice && SLOT_AMBIGUOUS_REASONS.has(String(state.assignDevice.reason || ""))) {
+      showSlotError("Ambiguous USB devices cannot be assigned.");
+      return;
+    }
+
+    // Immediate client-side duplicate detection (server unique indexes remain authoritative).
+    const dupSerial = ftdiSerial && state.slots.find(
+      (s) => s.slot_id !== slotId && s.gateway_id === gatewayId && s.ftdi_serial && s.ftdi_serial.toLowerCase() === ftdiSerial.toLowerCase()
+    );
+    if (dupSerial) {
+      showSlotError(`FTDI serial '${ftdiSerial}' is already assigned to slot '${dupSerial.slot_id}'.`);
+      return;
+    }
+    const dupPath = usbPath && state.slots.find(
+      (s) => s.slot_id !== slotId && s.gateway_id === gatewayId && s.usb_path && s.usb_path.toLowerCase() === usbPath.toLowerCase()
+    );
+    if (dupPath) {
+      showSlotError(`USB path '${usbPath}' is already assigned to slot '${dupPath.slot_id}'.`);
+      return;
+    }
+
+    const origCfg = ($("slot-orig-cfg").value || "").trim().toLowerCase();
+    if (isUpdate && origCfg && origCfg !== cfgProfile) {
+      const ok = await state.helpers.askConfirm(
+        "Change Configuration Profile",
+        `Change '${slotId}' from '${origCfg}' to '${cfgProfile}'? MDP Rev D has no electronic jumper sensor—confirm physical jumpers match the new profile.`,
+        "Change Profile"
+      );
+      if (!ok) return;
+    }
+
+    const btn = $("slot-save");
+    btn.disabled = true;
+    try {
+      if (isUpdate) {
+        const res = await state.api.adminUpdateSlot(slotId, {
+          display_name: displayName || undefined,
+          configuration_profile: cfgProfile,
+          ftdi_serial: ftdiSerial,
+          usb_path: usbPath,
+          notes,
+          enabled,
+          configuration_verified: cfgVerified,
+        });
+        state.helpers.toast(`Updated slot '${slotId}'${res.synced ? " (synced to gateway)" : " (saved; gateway offline)"}`);
+      } else {
+        const res = await state.api.adminCreateSlot({
+          slot_id: slotId,
+          gateway_id: gatewayId,
+          display_name: displayName || undefined,
+          configuration_profile: cfgProfile,
+          ftdi_serial: ftdiSerial,
+          usb_path: usbPath,
+          notes,
+          enabled,
+          configuration_verified: cfgVerified,
+        });
+        state.helpers.toast(`Created slot '${slotId}'${res.synced ? " (synced to gateway)" : " (saved; gateway offline)"}`);
+      }
+      $("slot-modal").classList.add("hidden");
+      loadHardware();
+    } catch (err) {
+      showSlotError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   function renderProfilesTable(tbody, profiles) {
@@ -1229,6 +1763,21 @@
     $("maint-modal").addEventListener("click", (ev) => {
       if (ev.target === $("maint-modal")) $("maint-modal").classList.add("hidden");
     });
+
+    const createSlotBtn = $("a-btn-create-slot");
+    if (createSlotBtn) createSlotBtn.addEventListener("click", () => openSlotModal("create"));
+    $("slot-cancel").addEventListener("click", () => $("slot-modal").classList.add("hidden"));
+    $("slot-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("slot-modal")) $("slot-modal").classList.add("hidden");
+    });
+    $("slot-assign-target").addEventListener("change", () => syncAssignTargetFields());
+    $("slot-existing-select").addEventListener("change", () => syncAssignTargetFields());
+    $("slot-config-profile").addEventListener("change", () => {
+      renderSlotConfigPreview();
+      // Always reset manual physical verification when configuration profile changes.
+      $("slot-cfg-verified").checked = false;
+    });
+    $("slot-form").addEventListener("submit", handleSlotSubmit);
     $("maint-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       $("maint-error").classList.add("hidden");
@@ -1339,6 +1888,7 @@
     $("admin-portal").classList.add("hidden");
     $("admin-user-modal").classList.add("hidden");
     $("maint-modal").classList.add("hidden");
+    $("slot-modal").classList.add("hidden");
     $("a-job-detail-panel").classList.add("hidden");
   }
 

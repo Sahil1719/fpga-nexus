@@ -394,6 +394,22 @@
       return this.request("GET", `/api/v1/admin/audit${this._qs(params)}`);
     }
 
+    adminListSlots() {
+      return this.request("GET", "/api/v1/admin/slots");
+    }
+
+    adminCreateSlot(payload) {
+      return this.request("POST", "/api/v1/admin/slots", payload);
+    }
+
+    adminUpdateSlot(slotId, patch) {
+      return this.request("PATCH", `/api/v1/admin/slots/${encodeURIComponent(slotId)}`, patch);
+    }
+
+    adminDeleteSlot(slotId) {
+      return this.request("DELETE", `/api/v1/admin/slots/${encodeURIComponent(slotId)}`);
+    }
+
     async adminDownloadCsv(kind) {
       const allowed = ["users", "jobs", "reservations", "audit"];
       if (!allowed.includes(kind)) {

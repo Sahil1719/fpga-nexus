@@ -1,0 +1,17 @@
+# Verified pin constraints for Lattice iCE40UP5K-MDP-EVN Rev D — U1 (Display FPGA)
+# Cross-checked against official Lattice Rev C/D schematic (Sheet 2).
+
+# Onboard 27.000 MHz oscillator (U14) via J23 pins 2-3 -> OSC_CLK_A
+set_io clk_27m      B3
+
+# MIPI DSI Low-Power pins (Bank 2, 30 ohm series resistors -> J2)
+set_io dsi_lp_clkp  E4
+set_io dsi_lp_clkn  D5
+set_io dsi_lp_d0p   F5
+set_io dsi_lp_d0n   E5
+
+# MIPI DSI High-Speed pins (Bank 1, 1 kOhm series resistors -> J2, held Hi-Z in LP mode)
+set_io dsi_hs_clkp  C3
+set_io dsi_hs_clkn  F4
+set_io dsi_hs_d0p   B1
+set_io dsi_hs_d0n   F2

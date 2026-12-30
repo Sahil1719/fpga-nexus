@@ -31,6 +31,7 @@ from common.bitstream import (
     validate_bitstream_for_board,
 )
 from common.boards import SUPPORTED_BOARDS, list_supported_boards
+from common.mdp_configs import list_mdp_configs
 from common.security import check_private_key_permissions
 from common.ws import WebSocketConnection, WebSocketError, compute_accept_key
 from server.db import CentralStore, ServerStoreError
@@ -271,6 +272,15 @@ class NexusServer(ThreadingHTTPServer):
             return False, gw_id
         outbox.put({"type": "board_scan", "board_id": board_id})
         return True, gw_id
+
+    def push_slot_registry_if_connected(self, gateway_id: str) -> bool:
+        with self._gw_lock:
+            outbox = self.gateway_outboxes.get(gateway_id)
+        if outbox is None:
+            return False
+        slots = self.store.export_slots_for_gateway(gateway_id)
+        outbox.put({"type": "slot_registry_sync", "slots": slots})
+        return True
 
     def connected_gateway_ids(self) -> set:
         with self._gw_lock:
@@ -629,7 +639,22 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 self._require_admin()
                 boards = self.server.store.list_boards()
                 gws = self.server.store.list_gateways(connected_ids=self.server.connected_gateway_ids())
-                self._send_json(200, {"boards": boards, "gateways": gws})
+                self._send_json(200, {
+                    "boards": boards,
+                    "gateways": gws,
+                    "slots": self.server.store.list_physical_slots(),
+                    "unassigned_devices": self.server.store.list_unassigned_devices(),
+                    "mdp_configs": list_mdp_configs(),
+                })
+                return
+
+            if path == "/api/v1/admin/slots":
+                self._require_admin()
+                self._send_json(200, {
+                    "slots": self.server.store.list_physical_slots(),
+                    "unassigned_devices": self.server.store.list_unassigned_devices(),
+                    "mdp_configs": list_mdp_configs(),
+                })
                 return
 
             if path == "/api/v1/admin/jobs":
@@ -879,6 +904,14 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"reservation": res_obj})
                 return
 
+            if path == "/api/v1/admin/slots":
+                admin = self._require_admin()
+                body = self._read_json()
+                slot = self.server.store.create_physical_slot(admin, body)
+                synced = self.server.push_slot_registry_if_connected(str(slot["gateway_id"]))
+                self._send_json(201, {"slot": slot, "synced": synced})
+                return
+
             m_adm_bmaint = re.fullmatch(r"/api/v1/admin/boards/([A-Za-z0-9_-]{1,64})/maintenance", path)
             if m_adm_bmaint:
                 admin = self._require_admin()
@@ -939,6 +972,15 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"project": proj})
                 return
 
+            m_adm_slot = re.fullmatch(r"/api/v1/admin/slots/([A-Za-z0-9_-]{1,64})", path)
+            if m_adm_slot:
+                admin = self._require_admin()
+                body = self._read_json()
+                slot = self.server.store.update_physical_slot(admin, m_adm_slot.group(1), body)
+                synced = self.server.push_slot_registry_if_connected(str(slot["gateway_id"]))
+                self._send_json(200, {"slot": slot, "synced": synced})
+                return
+
             if path == "/api/v1/admin/settings":
                 admin = self._require_admin()
                 body = self._read_json()
@@ -961,6 +1003,14 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            m_adm_slot_del = re.fullmatch(r"/api/v1/admin/slots/([A-Za-z0-9_-]{1,64})", path)
+            if m_adm_slot_del:
+                admin = self._require_admin()
+                gw_id = self.server.store.delete_physical_slot(admin, m_adm_slot_del.group(1))
+                synced = self.server.push_slot_registry_if_connected(gw_id)
+                self._send_json(200, {"status": "deleted", "slot_id": m_adm_slot_del.group(1), "synced": synced})
+                return
+
             m_proj_art_del = re.fullmatch(r"/api/v1/projects/([A-Za-z0-9_-]{1,64})/artifacts/([A-Za-z0-9_-]{1,64})", path)
             if m_proj_art_del:
                 user = self._require_user()
@@ -1032,6 +1082,17 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
         if res["user_id"] != user["user_id"]:
             self.server.store.audit("user", user["user_id"], "job_submit", "denied", resource_type="board", resource_id=board_id)
             raise ServerStoreError(403, "not_reservation_owner", f"Board '{board_id}' is reserved by another user")
+        req_cfg = (self.headers.get("X-Required-Configuration") or "").strip().lower() or None
+        if req_cfg and str(board.get("configuration_profile") or "").lower() != req_cfg:
+            raise ServerStoreError(
+                400,
+                "configuration_mismatch",
+                f"Board '{board_id}' has configuration '{board.get('configuration_profile') or 'none'}', not '{req_cfg}'",
+            )
+        if not board.get("enabled", True):
+            raise ServerStoreError(409, "slot_disabled", f"Slot '{board_id}' is disabled by administrator")
+        if not board.get("programming_enabled", True):
+            raise ServerStoreError(409, "programming_method_unavailable", str(board.get("status_reason") or "Programming not implemented for this configuration"))
         if not board.get("gateway_healthy") or not board.get("detected") or board.get("availability") not in ("reserved", "busy"):
             err_code = "board_offline" if board.get("availability") == "offline" else "board_unavailable"
             raise ServerStoreError(
@@ -1256,6 +1317,17 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
         if res["user_id"] != user["user_id"]:
             self.server.store.audit("user", user["user_id"], "job_submit", "denied", resource_type="board", resource_id=board_id)
             raise ServerStoreError(403, "not_reservation_owner", f"Board '{board_id}' is reserved by another user")
+        req_cfg = (self.headers.get("X-Required-Configuration") or "").strip().lower() or None
+        if req_cfg and str(board.get("configuration_profile") or "").lower() != req_cfg:
+            raise ServerStoreError(
+                400,
+                "configuration_mismatch",
+                f"Board '{board_id}' has configuration '{board.get('configuration_profile') or 'none'}', not '{req_cfg}'",
+            )
+        if not board.get("enabled", True):
+            raise ServerStoreError(409, "slot_disabled", f"Slot '{board_id}' is disabled by administrator")
+        if not board.get("programming_enabled", True):
+            raise ServerStoreError(409, "programming_method_unavailable", str(board.get("status_reason") or "Programming not implemented for this configuration"))
         if not board.get("gateway_healthy") or not board.get("detected") or board.get("availability") not in ("reserved", "busy"):
             err_code = "board_offline" if board.get("availability") == "offline" else "board_unavailable"
             raise ServerStoreError(
@@ -1391,7 +1463,13 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     for b in msg.get("boards") or []:
                         if isinstance(b, dict):
                             self.server.store.upsert_board_status(gw_id, b)
+                    if "unassigned_devices" in msg:
+                        self.server.store.set_unassigned_devices(gw_id, msg.get("unassigned_devices"))
                     ws.send_json({"type": "registered", "gateway_id": gw_id})
+                    # Sync authoritative slot registry (if any) back to gateway on connect.
+                    slots_for_gw = self.server.store.export_slots_for_gateway(gw_id)
+                    if slots_for_gw:
+                        ws.send_json({"type": "slot_registry_sync", "slots": slots_for_gw})
                     self.server.dispatch_queued_for_gateway(gw_id)
                 elif mtype == "heartbeat":
                     self.server.store.record_gateway_heartbeat(gw_id)
@@ -1400,6 +1478,16 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     board = msg.get("board")
                     if isinstance(board, dict):
                         self.server.store.upsert_board_status(gw_id, board)
+                elif mtype == "unassigned_devices":
+                    self.server.store.set_unassigned_devices(gw_id, msg.get("devices"))
+                elif mtype == "slot_registry_ack":
+                    self.server.store.audit(
+                        "gateway",
+                        gw_id,
+                        "slot_registry_sync",
+                        "ok" if msg.get("ok") else "error",
+                        details={"slot_count": msg.get("slot_count"), "error": msg.get("error")},
+                    )
                 elif mtype == "job_update":
                     jid = str(msg.get("job_id") or "")
                     st = str(msg.get("status") or "")
@@ -1434,6 +1522,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             pass
         finally:
             self.server.unregister_gateway_socket(gw_id, ws)
+            self.server.store.set_unassigned_devices(gw_id, [])
             self.server.store.audit("gateway", gw_id, "ws_disconnect", "ok")
             ws.close()
 

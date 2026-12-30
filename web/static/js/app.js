@@ -970,7 +970,18 @@
       addSpec("Gateway", b.gateway_status === "online" ? "Online" : "Offline");
       addSpec("Hardware State", b.detected ? "Online" : "Offline");
       addSpec("Programming State", b.programming_state || "idle");
-      addSpec("Programming Mode", (b.access_modes || ["jtag_sram"]).join(", "));
+      if (b.configuration_profile) {
+        addSpec("Configuration", b.configuration_profile);
+        addSpec("Targets", (b.supported_targets || []).join(", ") || "-");
+        addSpec("Capabilities", (b.capabilities || []).join(", ") || "-");
+        addSpec("Methods", (b.supported_programming_methods || []).join(", ") || "None (not implemented)");
+        addSpec(
+          "Config Attestation",
+          b.configuration_verified ? "Manually attested (no jumper sensor)" : "Unverified (no jumper sensor)"
+        );
+      } else {
+        addSpec("Programming Mode", (b.access_modes || ["jtag_sram"]).join(", "));
+      }
       const mine = isBoardMine(b);
       if (b.reservation) {
         const pill = document.createElement("span");
@@ -990,7 +1001,7 @@
 
       const actions = document.createElement("div");
       actions.className = "board-actions";
-      if (b.availability === "available" && !globalMaint) {
+      if (b.availability === "available" && b.programming_enabled !== false && !globalMaint) {
         const btn = document.createElement("button");
         btn.className = "btn btn-primary btn-sm";
         btn.type = "button";
@@ -1043,25 +1054,34 @@
     return exts.some((e) => nm.endsWith(e));
   }
 
-  // ---- My Projects: Queued Create Files & Persistent Bitstream Library ----
-  function addQueuedCreateFiles(fileList) {
+  function revalidateQueuedCreateFiles() {
     const selBoard = $("proj-board") ? $("proj-board").value : "";
     const exts = allowedExtsForBoardModel(selBoard);
-    const incoming = Array.from(fileList || []);
-    incoming.forEach((f) => {
-      const extOk = hasAllowedExt(f.name, exts);
-      const valid = extOk && f.size > 0;
-      state.queuedCreateFiles.push({
-        file: f,
+    const inp = $("proj-create-files");
+    if (inp) inp.accept = exts.join(",");
+    state.queuedCreateFiles = state.queuedCreateFiles.map((item) => {
+      const extOk = hasAllowedExt(item.file.name, exts);
+      const valid = extOk && item.file.size > 0;
+      return {
+        file: item.file,
         valid,
         reason: !extOk
           ? `Only ${exts.join(" / ")} files are accepted for this board`
-          : f.size <= 0
+          : item.file.size <= 0
             ? "Empty file (0 bytes)"
             : "",
-      });
+      };
     });
     renderQueuedCreateFiles();
+  }
+
+  // ---- My Projects: Queued Create Files & Persistent Bitstream Library ----
+  function addQueuedCreateFiles(fileList) {
+    const incoming = Array.from(fileList || []);
+    incoming.forEach((f) => {
+      state.queuedCreateFiles.push({ file: f, valid: false, reason: "" });
+    });
+    revalidateQueuedCreateFiles();
   }
 
   function renderQueuedCreateFiles() {
@@ -1470,6 +1490,7 @@
     }));
     syncSelect($("proj-board"), profileOpts, "No supported board models");
     syncSelect($("edit-proj-board"), profileOpts, "No supported board models");
+    revalidateQueuedCreateFiles();
 
     // Step 1: physical boards (prefer user's ready reserved board, then available boards)
     const boardItems = state.boards.map((b) => {
@@ -2129,6 +2150,9 @@
   }
 
   bindDropzone("proj-create-dropzone", "proj-create-files", (files) => addQueuedCreateFiles(files));
+  if ($("proj-board")) {
+    $("proj-board").addEventListener("change", () => revalidateQueuedCreateFiles());
+  }
   bindDropzone("proj-add-dropzone", "proj-add-files", async (files) => {
     if (!state.activeProjectId || state.isUploadingProjectFiles) return;
     state.isUploadingProjectFiles = true;

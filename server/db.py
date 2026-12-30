@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from common.boards import SUPPORTED_BOARDS
+from common.mdp_configs import get_mdp_config, list_mdp_configs
 from common.security import (
     dummy_verify_password,
     generate_token,
@@ -97,6 +98,8 @@ ALLOWED_GATEWAY_JOB_STATUSES = frozenset({"validating", "programming", "programm
 ALLOWED_HW_TEST_STATUSES = frozenset({"not_run", "requires_user_confirmation", "hardware_test_failed", "passed_user_visual_confirmation"})
 ALLOWED_BOARD_OPS = frozenset({"operational", "offline", "fault"})
 ALLOWED_BOARD_PROG = frozenset({"idle", "programming"})
+SAFE_USB_PATH_RE = re.compile(r"^pci-[0-9a-fA-F:.]+-usb-[0-9.:-]+$")
+SAFE_FTDI_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _tighten_mode(path: Path, mode: int) -> None:
@@ -129,6 +132,7 @@ class CentralStore:
         _tighten_mode(self.bitstreams_dir, 0o700)
         _tighten_mode(self.project_artifacts_dir, 0o700)
         self._lock = threading.RLock()
+        self._unassigned_by_gw: Dict[str, List[Dict[str, object]]] = {}
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -315,6 +319,43 @@ class CentralStore:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN maintenance_mode INTEGER NOT NULL DEFAULT 0;")
             if "maintenance_note" not in bcols:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN maintenance_note TEXT;")
+            if "configuration_profile" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN configuration_profile TEXT;")
+            if "slot_meta_json" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN slot_meta_json TEXT;")
+            # Additive M19 administrator-managed physical slot registry (serial-first, usb_path fallback).
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS physical_slots (
+                    slot_id TEXT PRIMARY KEY,
+                    gateway_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    board_family TEXT NOT NULL,
+                    configuration_profile TEXT NOT NULL,
+                    ftdi_serial TEXT,
+                    usb_path TEXT,
+                    supported_targets_json TEXT NOT NULL,
+                    capabilities_json TEXT NOT NULL,
+                    supported_programming_methods_json TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    configuration_verified INTEGER NOT NULL DEFAULT 0,
+                    electronic_jumper_sense INTEGER NOT NULL DEFAULT 0,
+                    programming_enabled INTEGER NOT NULL DEFAULT 0,
+                    last_seen_busdev TEXT,
+                    last_seen_usb_path TEXT,
+                    last_seen_at TEXT,
+                    notes TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (gateway_id) REFERENCES gateways(gateway_id) ON DELETE CASCADE
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_physical_slots_gw_serial
+                    ON physical_slots(gateway_id, LOWER(ftdi_serial))
+                    WHERE ftdi_serial IS NOT NULL;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_physical_slots_gw_usb_path
+                    ON physical_slots(gateway_id, LOWER(usb_path))
+                    WHERE usb_path IS NOT NULL;
+                """
+            )
             # Additive, non-destructive column migrations for user profile & lifecycle status.
             ucols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()}
             if "full_name" not in ucols:
@@ -896,8 +937,26 @@ class CentralStore:
             prog_st = "idle"
         now = _iso(_now_dt())
         err = payload.get("error_state")
-        usb_id = payload.get("usb_identity") if isinstance(payload.get("usb_identity"), dict) else None
+        usb_ok_in = bool(payload.get("usb_detected"))
+        usb_id = (payload.get("usb_identity") if isinstance(payload.get("usb_identity"), dict) else None) if usb_ok_in else None
         detected_model = str(payload.get("detected_fpga_model") or "").strip().lower() or None
+        cfg_prof = str(payload.get("configuration_profile") or "").strip().lower() or None
+        slot_meta = {
+            k: payload[k]
+            for k in (
+                "supported_targets",
+                "capabilities",
+                "supported_programming_methods",
+                "enabled",
+                "configuration_verified",
+                "electronic_jumper_sense",
+                "programming_enabled",
+                "last_seen_busdev",
+                "last_seen_usb_path",
+            )
+            if k in payload
+        }
+        slot_meta_json = json.dumps(slot_meta) if slot_meta else None
         with self._lock:
             existing = self._conn.execute(
                 "SELECT b.gateway_id, g.status AS gw_status FROM boards b LEFT JOIN gateways g ON g.gateway_id = b.gateway_id WHERE b.board_id = ?",
@@ -920,8 +979,9 @@ class CentralStore:
                     board_id, gateway_id, display_name, fpga_part,
                     usb_detected, jtag_detected, hardware_detected,
                     detected_fpga_model, operational_status, programming_state,
-                    error_json, usb_identity_json, last_scan_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_json, usb_identity_json, configuration_profile, slot_meta_json,
+                    last_scan_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(board_id) DO UPDATE SET
                     gateway_id = excluded.gateway_id,
                     display_name = excluded.display_name,
@@ -933,7 +993,9 @@ class CentralStore:
                     operational_status = excluded.operational_status,
                     programming_state = excluded.programming_state,
                     error_json = excluded.error_json,
-                    usb_identity_json = COALESCE(excluded.usb_identity_json, boards.usb_identity_json),
+                    usb_identity_json = excluded.usb_identity_json,
+                    configuration_profile = COALESCE(excluded.configuration_profile, boards.configuration_profile),
+                    slot_meta_json = COALESCE(excluded.slot_meta_json, boards.slot_meta_json),
                     last_scan_at = excluded.last_scan_at,
                     updated_at = excluded.updated_at
                 """,
@@ -942,7 +1004,7 @@ class CentralStore:
                     gateway_id,
                     _strip_ctrl(str(payload.get("display_name") or board_id), 100),
                     _strip_ctrl(fpga_part, 64),
-                    1 if payload.get("usb_detected") else 0,
+                    1 if usb_ok_in else 0,
                     1 if payload.get("jtag_detected") else 0,
                     1 if payload.get("hardware_detected") else 0,
                     detected_model[:64] if detected_model else None,
@@ -950,11 +1012,323 @@ class CentralStore:
                     prog_st,
                     json.dumps(err) if err else None,
                     json.dumps(usb_id) if usb_id else None,
+                    cfg_prof,
+                    slot_meta_json,
                     payload.get("last_scan_at"),
                     now,
                 ),
             )
+            if usb_ok_in and isinstance(usb_id, dict):
+                self._conn.execute(
+                    """
+                    UPDATE physical_slots
+                    SET last_seen_busdev = COALESCE(?, last_seen_busdev),
+                        last_seen_usb_path = COALESCE(?, last_seen_usb_path),
+                        last_seen_at = ?,
+                        updated_at = ?
+                    WHERE slot_id = ? AND gateway_id = ?
+                    """,
+                    (
+                        str(usb_id.get("busdev_num") or "") or None,
+                        str(usb_id.get("usb_path") or "") or None,
+                        payload.get("last_scan_at") or now,
+                        now,
+                        board_id,
+                        gateway_id,
+                    ),
+                )
             self._conn.commit()
+
+    # ---- M19 Unassigned Devices & Admin-Managed Physical Slot Registry ----
+    def set_unassigned_devices(self, gateway_id: str, devices: object) -> None:
+        cleaned: List[Dict[str, object]] = []
+        if isinstance(devices, list):
+            for d in devices[:64]:
+                if not isinstance(d, dict):
+                    continue
+                cleaned.append({
+                    "gateway_id": gateway_id,
+                    "board_family": _strip_ctrl(str(d.get("board_family") or ""), 64),
+                    "vendor_id": _strip_ctrl(str(d.get("vendor_id") or ""), 8),
+                    "product_id": _strip_ctrl(str(d.get("product_id") or ""), 8),
+                    "busdev_num": _strip_ctrl(str(d.get("busdev_num") or ""), 16) or None,
+                    "usb_path": _strip_ctrl(str(d.get("usb_path") or ""), 128) or None,
+                    "ftdi_serial": _strip_ctrl(str(d.get("ftdi_serial") or ""), 64) or None,
+                    "vendor_string": _strip_ctrl(str(d.get("vendor_string") or ""), 64) or None,
+                    "model_string": _strip_ctrl(str(d.get("model_string") or ""), 64) or None,
+                    "reason": _strip_ctrl(str(d.get("reason") or "unassigned"), 64),
+                })
+        with self._lock:
+            self._unassigned_by_gw[gateway_id] = cleaned
+
+    def list_unassigned_devices(self, *, gateway_id: Optional[str] = None) -> List[Dict[str, object]]:
+        with self._lock:
+            if gateway_id:
+                return [dict(d) for d in self._unassigned_by_gw.get(gateway_id, ())]
+            out: List[Dict[str, object]] = []
+            for gid in sorted(self._unassigned_by_gw):
+                out.extend(dict(d) for d in self._unassigned_by_gw[gid])
+            return out
+
+    def _slot_row_to_dict(self, row: sqlite3.Row) -> Dict[str, object]:
+        board_row = self._conn.execute(
+            "SELECT usb_detected, jtag_detected, hardware_detected, operational_status, last_scan_at FROM boards WHERE board_id = ?",
+            (row["slot_id"],),
+        ).fetchone()
+        gw_row = self._conn.execute(
+            "SELECT status, last_heartbeat_at FROM gateways WHERE gateway_id = ?",
+            (row["gateway_id"],),
+        ).fetchone()
+        gw_healthy = False
+        if gw_row is not None:
+            gw_healthy, _, _ = self._gateway_heartbeat_health(gw_row["status"], gw_row["last_heartbeat_at"])
+        detected = bool(gw_healthy and board_row is not None and board_row["usb_detected"])
+        return {
+            "slot_id": row["slot_id"],
+            "gateway_id": row["gateway_id"],
+            "display_name": row["display_name"],
+            "board_family": row["board_family"],
+            "configuration_profile": row["configuration_profile"],
+            "ftdi_serial": row["ftdi_serial"],
+            "usb_path": row["usb_path"],
+            "supported_targets": json.loads(row["supported_targets_json"]),
+            "capabilities": json.loads(row["capabilities_json"]),
+            "supported_programming_methods": json.loads(row["supported_programming_methods_json"]),
+            "enabled": bool(row["enabled"]),
+            "detected": detected,
+            "configuration_verified": bool(row["configuration_verified"]),
+            "electronic_jumper_sense": False,
+            "programming_enabled": bool(row["programming_enabled"]),
+            "last_seen_busdev": row["last_seen_busdev"],
+            "last_seen_usb_path": row["last_seen_usb_path"],
+            "last_seen_at": row["last_seen_at"],
+            "notes": row["notes"],
+            "updated_at": row["updated_at"],
+        }
+
+    def export_slots_for_gateway(self, gateway_id: str) -> List[Dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM physical_slots WHERE gateway_id = ? ORDER BY slot_id ASC",
+                (gateway_id,),
+            ).fetchall()
+            return [self._slot_row_to_dict(r) for r in rows]
+
+    def list_physical_slots(self, *, gateway_id: Optional[str] = None) -> List[Dict[str, object]]:
+        with self._lock:
+            if gateway_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM physical_slots WHERE gateway_id = ? ORDER BY slot_id ASC",
+                    (gateway_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM physical_slots ORDER BY slot_id ASC").fetchall()
+            return [self._slot_row_to_dict(r) for r in rows]
+
+    def _validate_slot_identity_fields(self, raw_serial: object, raw_usb_path: object) -> Tuple[Optional[str], Optional[str]]:
+        ser = str(raw_serial).strip() if raw_serial is not None and str(raw_serial).strip() else None
+        if ser is not None and not SAFE_FTDI_SERIAL_RE.match(ser):
+            raise ServerStoreError(400, "invalid_serial", f"Invalid ftdi_serial '{ser}'")
+        up = str(raw_usb_path).strip() if raw_usb_path is not None and str(raw_usb_path).strip() else None
+        if up is not None and not SAFE_USB_PATH_RE.match(up):
+            raise ServerStoreError(400, "invalid_usb_path", f"Invalid usb_path '{up}'")
+        return ser, up
+
+    def create_physical_slot(self, admin: Dict[str, object], payload: Dict[str, object]) -> Dict[str, object]:
+        slot_id = str(payload.get("slot_id") or "").strip().lower()
+        if not slot_id or not SAFE_ID_RE.match(slot_id):
+            raise ServerStoreError(400, "invalid_slot_id", "A valid slot_id (e.g. mdp-01) is required")
+        gateway_id = str(payload.get("gateway_id") or "").strip()
+        if not gateway_id:
+            raise ServerStoreError(400, "invalid_gateway_id", "gateway_id is required")
+        cfg_id = str(payload.get("configuration_profile") or "").strip().lower()
+        try:
+            cfg = get_mdp_config(cfg_id)
+        except ValueError as exc:
+            raise ServerStoreError(400, "invalid_configuration_profile", str(exc)) from exc
+        board_family = str(payload.get("board_family") or cfg.board_family).strip().lower()
+        if board_family != cfg.board_family:
+            raise ServerStoreError(400, "configuration_family_mismatch", f"'{cfg_id}' requires board_family '{cfg.board_family}'")
+        ser, up = self._validate_slot_identity_fields(payload.get("ftdi_serial"), payload.get("usb_path"))
+        display_name = _strip_ctrl(str(payload.get("display_name") or cfg.display_name), 100)
+        enabled = 1 if payload.get("enabled", True) else 0
+        cfg_verified = 1 if payload.get("configuration_verified", False) else 0
+        notes = _strip_ctrl(str(payload.get("notes") or ""), 500)
+        now = _iso(_now_dt())
+        prof = SUPPORTED_BOARDS.get(board_family)
+        fpga_part = prof.fpga_part if prof is not None else "iCE40UP5K-UWG30"
+        with self._lock:
+            gw = self._conn.execute("SELECT 1 FROM gateways WHERE gateway_id = ?", (gateway_id,)).fetchone()
+            if gw is None:
+                raise ServerStoreError(404, "gateway_not_found", f"Gateway '{gateway_id}' not found")
+            if self._conn.execute("SELECT 1 FROM physical_slots WHERE slot_id = ?", (slot_id,)).fetchone():
+                raise ServerStoreError(409, "duplicate_slot_id", f"Slot '{slot_id}' already exists")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO physical_slots (
+                        slot_id, gateway_id, display_name, board_family, configuration_profile,
+                        ftdi_serial, usb_path, supported_targets_json, capabilities_json,
+                        supported_programming_methods_json, enabled, configuration_verified,
+                        electronic_jumper_sense, programming_enabled, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        slot_id,
+                        gateway_id,
+                        display_name,
+                        board_family,
+                        cfg.config_id,
+                        ser,
+                        up,
+                        json.dumps(list(cfg.supported_targets)),
+                        json.dumps(list(cfg.capabilities)),
+                        json.dumps(list(cfg.supported_programming_methods)),
+                        enabled,
+                        cfg_verified,
+                        1 if cfg.programming_enabled else 0,
+                        notes,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                msg = str(exc).lower()
+                if "serial" in msg:
+                    raise ServerStoreError(409, "duplicate_serial", f"FTDI serial '{ser}' is already assigned to another slot") from exc
+                if "usb_path" in msg:
+                    raise ServerStoreError(409, "duplicate_usb_path", f"USB path '{up}' is already assigned to another slot") from exc
+                raise ServerStoreError(409, "slot_conflict", str(exc)) from exc
+            self._conn.execute(
+                """
+                INSERT INTO boards (
+                    board_id, gateway_id, display_name, fpga_part,
+                    operational_status, programming_state, configuration_profile, updated_at
+                ) VALUES (?, ?, ?, ?, 'offline', 'idle', ?, ?)
+                ON CONFLICT(board_id) DO UPDATE SET
+                    gateway_id = excluded.gateway_id,
+                    display_name = excluded.display_name,
+                    fpga_part = excluded.fpga_part,
+                    configuration_profile = excluded.configuration_profile,
+                    updated_at = excluded.updated_at
+                """,
+                (slot_id, gateway_id, display_name, fpga_part, cfg.config_id, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM physical_slots WHERE slot_id = ?", (slot_id,)).fetchone()
+            out = self._slot_row_to_dict(row)
+        self.audit("admin", admin["user_id"], "slot_create", "ok", resource_type="slot", resource_id=slot_id, details={"configuration_profile": cfg.config_id, "ftdi_serial": ser, "usb_path": up})
+        return out
+
+    def update_physical_slot(self, admin: Dict[str, object], slot_id: str, payload: Dict[str, object]) -> Dict[str, object]:
+        sid = (slot_id or "").strip().lower()
+        now = _iso(_now_dt())
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM physical_slots WHERE slot_id = ?", (sid,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "slot_not_found", f"Slot '{sid}' not found")
+            cfg_id = str(payload.get("configuration_profile") if "configuration_profile" in payload else row["configuration_profile"]).strip().lower()
+            try:
+                cfg = get_mdp_config(cfg_id)
+            except ValueError as exc:
+                raise ServerStoreError(400, "invalid_configuration_profile", str(exc)) from exc
+            if cfg.board_family != row["board_family"]:
+                raise ServerStoreError(400, "configuration_family_mismatch", f"'{cfg_id}' does not match '{row['board_family']}'")
+            raw_ser = payload["ftdi_serial"] if "ftdi_serial" in payload else row["ftdi_serial"]
+            raw_up = payload["usb_path"] if "usb_path" in payload else row["usb_path"]
+            ser, up = self._validate_slot_identity_fields(raw_ser, raw_up)
+            display_name = _strip_ctrl(str(payload.get("display_name") if "display_name" in payload else row["display_name"]), 100)
+            enabled = (1 if payload["enabled"] else 0) if "enabled" in payload else int(row["enabled"])
+            cfg_verified = (1 if payload["configuration_verified"] else 0) if "configuration_verified" in payload else int(row["configuration_verified"])
+            notes = _strip_ctrl(str(payload.get("notes") if "notes" in payload else row["notes"]), 500)
+            identity_or_cfg_changed = (
+                cfg.config_id != str(row["configuration_profile"]).lower()
+                or (ser or None) != (row["ftdi_serial"] or None)
+                or (up or None) != (row["usb_path"] or None)
+            )
+            disabling = bool(row["enabled"]) and not bool(enabled)
+            if identity_or_cfg_changed or disabling:
+                if self._conn.execute(
+                    "SELECT 1 FROM remote_jobs WHERE board_id = ? AND status IN ('queued','dispatched','validating','programming')",
+                    (sid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_busy", f"Cannot modify slot '{sid}' while a programming job is active")
+            if identity_or_cfg_changed:
+                if self._conn.execute(
+                    "SELECT 1 FROM reservations WHERE board_id = ? AND status = 'active'",
+                    (sid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_reserved", f"Release reservation on '{sid}' before changing configuration or USB identity")
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE physical_slots
+                    SET display_name = ?,
+                        configuration_profile = ?,
+                        ftdi_serial = ?,
+                        usb_path = ?,
+                        supported_targets_json = ?,
+                        capabilities_json = ?,
+                        supported_programming_methods_json = ?,
+                        enabled = ?,
+                        configuration_verified = ?,
+                        electronic_jumper_sense = 0,
+                        programming_enabled = ?,
+                        notes = ?,
+                        updated_at = ?
+                    WHERE slot_id = ?
+                    """,
+                    (
+                        display_name,
+                        cfg.config_id,
+                        ser,
+                        up,
+                        json.dumps(list(cfg.supported_targets)),
+                        json.dumps(list(cfg.capabilities)),
+                        json.dumps(list(cfg.supported_programming_methods)),
+                        enabled,
+                        cfg_verified,
+                        1 if cfg.programming_enabled else 0,
+                        notes,
+                        now,
+                        sid,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                msg = str(exc).lower()
+                if "serial" in msg:
+                    raise ServerStoreError(409, "duplicate_serial", f"FTDI serial '{ser}' is already assigned to another slot") from exc
+                if "usb_path" in msg:
+                    raise ServerStoreError(409, "duplicate_usb_path", f"USB path '{up}' is already assigned to another slot") from exc
+                raise ServerStoreError(409, "slot_conflict", str(exc)) from exc
+            self._conn.execute(
+                "UPDATE boards SET display_name = ?, configuration_profile = ?, updated_at = ? WHERE board_id = ?",
+                (display_name, cfg.config_id, now, sid),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM physical_slots WHERE slot_id = ?", (sid,)).fetchone()
+            out = self._slot_row_to_dict(updated)
+        self.audit("admin", admin["user_id"], "slot_update", "ok", resource_type="slot", resource_id=sid, details={"configuration_profile": cfg.config_id, "ftdi_serial": ser, "usb_path": up, "enabled": bool(enabled), "configuration_verified": bool(cfg_verified)})
+        return out
+
+    def delete_physical_slot(self, admin: Dict[str, object], slot_id: str) -> str:
+        sid = (slot_id or "").strip().lower()
+        with self._lock:
+            row = self._conn.execute("SELECT gateway_id FROM physical_slots WHERE slot_id = ?", (sid,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "slot_not_found", f"Slot '{sid}' not found")
+            gw_id = str(row["gateway_id"])
+            if self._conn.execute("SELECT 1 FROM reservations WHERE board_id = ? AND status = 'active'", (sid,)).fetchone():
+                raise ServerStoreError(409, "board_reserved", f"Release reservation on '{sid}' before deleting slot")
+            if self._conn.execute(
+                "SELECT 1 FROM remote_jobs WHERE board_id = ? AND status IN ('queued','dispatched','validating','programming')",
+                (sid,),
+            ).fetchone():
+                raise ServerStoreError(409, "board_busy", f"Cannot delete slot '{sid}' while a job is active")
+            self._conn.execute("DELETE FROM physical_slots WHERE slot_id = ?", (sid,))
+            self._conn.execute("DELETE FROM boards WHERE board_id = ?", (sid,))
+            self._conn.commit()
+        self.audit("admin", admin["user_id"], "slot_delete", "ok", resource_type="slot", resource_id=sid)
+        return gw_id
 
     def list_gateways(self, *, connected_ids: Optional[set] = None) -> List[Dict[str, object]]:
         """List registered gateways with safe health metadata (never returns token hashes)."""
@@ -1258,14 +1632,55 @@ class CentralStore:
         profile = SUPPORTED_BOARDS.get(str(row["board_id"]).lower())
         if profile is not None and not profile.enabled:
             profile = None
+        slot_row = self._conn.execute(
+            "SELECT * FROM physical_slots WHERE slot_id = ?",
+            (row["board_id"],),
+        ).fetchone()
         err = json.loads(row["error_json"]) if row["error_json"] else None
+        if profile is None and slot_row is not None:
+            cand = SUPPORTED_BOARDS.get(str(slot_row["board_family"]).lower())
+            if cand is not None and cand.enabled:
+                profile = cand
         if profile is None:
             # Support multi-board instance IDs (e.g. pynq_z2_slot1) by matching fpga_part.
             part_l = str(row["fpga_part"] or "").lower()
             profile = next((p for p in SUPPORTED_BOARDS.values() if p.enabled and p.fpga_part.lower() == part_l), None)
 
-        expected_jtag = profile.jtag_model.lower() if profile is not None else None
         row_keys = set(row.keys())
+        cfg_prof_id = (
+            str(slot_row["configuration_profile"]).lower()
+            if slot_row is not None
+            else (str(row["configuration_profile"]).lower() if ("configuration_profile" in row_keys and row["configuration_profile"]) else None)
+        )
+        cfg_obj = None
+        if cfg_prof_id:
+            try:
+                cfg_obj = get_mdp_config(cfg_prof_id)
+            except ValueError:
+                cfg_obj = None
+        slot_enabled = bool(slot_row["enabled"]) if slot_row is not None else True
+        prog_enabled = (
+            bool(slot_row["programming_enabled"])
+            if slot_row is not None
+            else (bool(cfg_obj.programming_enabled) if cfg_obj is not None else True)
+        )
+        supported_targets = (
+            json.loads(slot_row["supported_targets_json"])
+            if slot_row is not None
+            else (list(cfg_obj.supported_targets) if cfg_obj is not None else [])
+        )
+        capabilities = (
+            json.loads(slot_row["capabilities_json"])
+            if slot_row is not None
+            else (list(cfg_obj.capabilities) if cfg_obj is not None else [])
+        )
+        supported_methods = (
+            json.loads(slot_row["supported_programming_methods_json"])
+            if slot_row is not None
+            else (list(cfg_obj.supported_programming_methods) if cfg_obj is not None else [])
+        )
+        cfg_verified = bool(slot_row["configuration_verified"]) if slot_row is not None else False
+        expected_jtag = profile.jtag_model.lower() if profile is not None else None
         raw_det_model = (
             str(row["detected_fpga_model"] or "").strip().lower() or None
             if "detected_fpga_model" in row_keys
@@ -1278,7 +1693,11 @@ class CentralStore:
         jtag_identity_verified = bool(
             jtag_ok and (raw_det_model == expected_jtag if expected_jtag else bool(raw_det_model))
         )
-        live_detected = bool(gw_healthy and has_scan and usb_ok and jtag_ok and hw_ok and jtag_identity_verified)
+        live_detected = bool(
+            gw_healthy and has_scan and usb_ok and (
+                (not prog_enabled) or (jtag_ok and hw_ok and jtag_identity_verified)
+            )
+        )
         op_status = str(row["operational_status"] or "offline") if gw_healthy else "offline"
 
         maint_mode = bool(row["maintenance_mode"]) if "maintenance_mode" in row_keys else False
@@ -1289,6 +1708,20 @@ class CentralStore:
             scan_state = "maintenance"
             display_status = "MAINTENANCE"
             status_reason = maint_note or "Board is under administrator maintenance"
+        elif not slot_enabled:
+            avail = "unavailable"
+            scan_state = "disabled"
+            display_status = "DISABLED"
+            status_reason = "Slot is disabled by administrator"
+        elif not prog_enabled:
+            avail = "unavailable"
+            scan_state = "detected" if (gw_healthy and usb_ok) else "not_detected"
+            display_status = "NOT IMPLEMENTED"
+            status_reason = (
+                cfg_obj.unavailable_reason
+                if cfg_obj is not None and cfg_obj.unavailable_reason
+                else "Programming adapter for this configuration is not yet implemented"
+            )
         elif not gw_healthy:
             avail = "offline"
             scan_state = "gateway_offline"
@@ -1377,8 +1810,21 @@ class CentralStore:
             "fpga_part": row["fpga_part"],
             "jtag_idcode": profile.jtag_idcode if profile is not None else None,
             "programming_interface": profile.programming_interface if profile is not None else "FTDI USB-JTAG",
-            "allowed_extensions": list(profile.allowed_extensions) if profile is not None else [".bit"],
+            "allowed_extensions": (list(profile.allowed_extensions) if profile is not None else [".bit"]) if prog_enabled else [],
             "toolchain_requirements": list(profile.toolchain_requirements) if profile is not None else [],
+            "configuration_profile": cfg_prof_id,
+            "supported_targets": supported_targets,
+            "capabilities": capabilities,
+            "supported_programming_methods": supported_methods,
+            "enabled": slot_enabled,
+            "configuration_verified": cfg_verified,
+            "electronic_jumper_sense": False,
+            "programming_enabled": prog_enabled,
+            "registered_ftdi_serial": slot_row["ftdi_serial"] if slot_row is not None else None,
+            "registered_usb_path": slot_row["usb_path"] if slot_row is not None else None,
+            "last_seen_busdev": slot_row["last_seen_busdev"] if slot_row is not None else None,
+            "last_seen_usb_path": slot_row["last_seen_usb_path"] if slot_row is not None else None,
+            "last_seen_at": slot_row["last_seen_at"] if slot_row is not None else None,
             "configured": True,
             "detected": live_detected,
             "usb_detected": usb_ok,
@@ -1434,6 +1880,10 @@ class CentralStore:
         av = view.get("availability")
         if av == "maintenance":
             user_reason = view.get("maintenance_note") or "Temporarily unavailable for maintenance."
+        elif not view.get("enabled", True):
+            user_reason = "This slot is currently disabled."
+        elif not view.get("programming_enabled", True):
+            user_reason = str(view.get("status_reason") or "Programming adapter is not yet implemented for this configuration.")
         elif av == "available":
             user_reason = "Ready to reserve."
         elif av == "reserved":
@@ -1457,7 +1907,15 @@ class CentralStore:
             "fpga_part": view["fpga_part"],
             "jtag_idcode": view.get("jtag_idcode"),
             "programming_interface": view.get("programming_interface") or "FTDI USB-JTAG",
-            "allowed_extensions": view.get("allowed_extensions") or [".bit"],
+            "allowed_extensions": view.get("allowed_extensions") if view.get("allowed_extensions") is not None else ([".bit"] if view.get("programming_enabled", True) else []),
+            "configuration_profile": view.get("configuration_profile"),
+            "supported_targets": view.get("supported_targets") or [],
+            "capabilities": view.get("capabilities") or [],
+            "supported_programming_methods": view.get("supported_programming_methods") or [],
+            "enabled": bool(view.get("enabled", True)),
+            "configuration_verified": bool(view.get("configuration_verified", False)),
+            "electronic_jumper_sense": False,
+            "programming_enabled": bool(view.get("programming_enabled", True)),
             "gateway_status": view["gateway_status"],
             "configured": view["configured"],
             "detected": view["detected"],
@@ -1534,6 +1992,10 @@ class CentralStore:
             view = self._board_view(row)
             if view["availability"] == "maintenance":
                 raise ServerStoreError(409, "board_maintenance", f"Board '{board_id}' is under maintenance: {view['status_reason']}")
+            if not view.get("enabled", True):
+                raise ServerStoreError(409, "slot_disabled", f"Slot '{board_id}' is disabled by administrator")
+            if not view.get("programming_enabled", True):
+                raise ServerStoreError(409, "programming_method_unavailable", str(view["status_reason"]))
             if view["availability"] == "reserved":
                 owner = view["reservation"]["username"]
                 raise ServerStoreError(409, "already_reserved", f"Board '{board_id}' is reserved by '{owner}'")
@@ -1648,6 +2110,10 @@ class CentralStore:
                 raise ServerStoreError(503, "platform_maintenance", "The platform is in maintenance mode. Job submissions are paused.")
             if view["availability"] == "maintenance":
                 raise ServerStoreError(409, "board_maintenance", f"Board '{board_id}' is under maintenance.")
+            if not view.get("enabled", True):
+                raise ServerStoreError(409, "slot_disabled", f"Slot '{board_id}' is disabled by administrator")
+            if not view.get("programming_enabled", True):
+                raise ServerStoreError(409, "programming_method_unavailable", str(view["status_reason"]))
             if not view["gateway_healthy"] or not view["detected"] or view["availability"] not in ("reserved", "busy"):
                 err_code = "board_offline" if view["availability"] == "offline" else "board_unavailable"
                 raise ServerStoreError(

@@ -57,6 +57,7 @@ from gateway.hardware.inventory import (
     BoardInstance,
     default_board_inventory,
     load_board_inventory,
+    match_device_to_slot,
     validate_usb_path,
 )
 
@@ -65,6 +66,8 @@ APPLICATION_NAME = "FPGA Nexus Gateway Agent"
 # User/request errors that MUST NOT poison board operational_status into 'fault'.
 NON_FAULT_ERROR_CODES = frozenset({
     "unsupported_board",
+    "slot_disabled",
+    "programming_method_unavailable",
     "invalid_timeout",
     "invalid_usb_selector",
     "invalid_extension",
@@ -605,15 +608,19 @@ class FPGAProgrammer:
             # Do not mask primary programming outcome if log sink is unavailable.
             pass
 
-    def _resolve_board(self, board_id: str) -> Tuple[str, BoardProfile, Optional[str], Optional[str]]:
+    def _resolve_board_instance(self, board_id: str) -> Tuple[str, BoardProfile, Optional[str], Optional[str], Optional[BoardInstance]]:
         key = (board_id or "").strip().lower()
         inst = self._board_resolver(key) if self._board_resolver is not None else None
         if inst is None:
             inst = self.inventory.get(key)
         if inst is not None:
-            return inst.board_id, inst.profile, inst.usb_path, inst.ftdi_serial
+            return inst.board_id, inst.profile, inst.usb_path, inst.ftdi_serial, inst
         prof = get_board_profile(board_id)
-        return prof.board_id, prof, None, None
+        return prof.board_id, prof, None, None, None
+
+    def _resolve_board(self, board_id: str) -> Tuple[str, BoardProfile, Optional[str], Optional[str]]:
+        bid, prof, upath, ser, _inst = self._resolve_board_instance(board_id)
+        return bid, prof, upath, ser
 
     def _check_hardware_compatibility(
         self,
@@ -624,6 +631,7 @@ class FPGAProgrammer:
         ftdi_serial: Optional[str] = None,
         usb_path: Optional[str] = None,
         board_id_label: Optional[str] = None,
+        slot_inst: Optional[BoardInstance] = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         label = board_id_label or profile.board_id
         usb = scan_result.get("usb") if isinstance(scan_result.get("usb"), dict) else {}
@@ -637,13 +645,24 @@ class FPGAProgrammer:
             )
 
         devices = usb.get("devices") if isinstance(usb.get("devices"), list) else []
-        matching_usb = [
-            d for d in devices
-            if device_matches_profile(d, profile)
-            and (not usb_path or d.get("usb_path") == usb_path)
-            and (not ftdi_serial or d.get("ftdi_serial") == ftdi_serial)
-            and (not busdev_num or d.get("busdev_num") == busdev_num)
-        ]
+        if slot_inst is not None and slot_inst.configuration_profile is not None:
+            matching_usb, slot_err = match_device_to_slot(devices, slot_inst)
+            if busdev_num:
+                matching_usb = [d for d in matching_usb if d.get("busdev_num") == busdev_num]
+            if slot_err == "ambiguous_usb_device" or len(matching_usb) > 1:
+                return (
+                    False,
+                    "ambiguous_usb_device",
+                    f"Found {len(matching_usb)} matching USB devices for slot '{label}'; refusing to guess",
+                )
+        else:
+            matching_usb = [
+                d for d in devices
+                if device_matches_profile(d, profile)
+                and (not usb_path or d.get("usb_path") == usb_path)
+                and (not ftdi_serial or d.get("ftdi_serial") == ftdi_serial)
+                and (not busdev_num or d.get("busdev_num") == busdev_num)
+            ]
         if not matching_usb:
             return (
                 False,
@@ -764,10 +783,10 @@ class FPGAProgrammer:
             self._write_audit_log(response)
             return response
 
-        # 1. Board profile validation (instance inventory + model allowlist).
+        # 1. Board profile & slot capability validation (instance inventory + model allowlist).
         record_state(JobStatus.VALIDATING, "Validating board profile and bitstream")
         try:
-            resolved_bid, profile, inst_usb_path, inst_serial = self._resolve_board(request.board_id)
+            resolved_bid, profile, inst_usb_path, inst_serial, slot_inst = self._resolve_board_instance(request.board_id)
         except UnsupportedBoardError as exc:
             return finalize(JobStatus.FAILED, "unsupported_board", str(exc))
 
@@ -775,6 +794,20 @@ class FPGAProgrammer:
         response["fpga_part"] = profile.fpga_part
         response["programming_mode"] = profile.programming_mode
         response["verification_scope"] = _verification_scope_for_profile(profile)
+        if slot_inst is not None and slot_inst.configuration_profile is not None:
+            response["configuration_profile"] = slot_inst.configuration_profile
+            if not slot_inst.enabled:
+                return finalize(JobStatus.FAILED, "slot_disabled", f"Slot '{resolved_bid}' is disabled")
+            if not slot_inst.programming_enabled or (
+                profile.programmer_kind == "ice40_iceprog"
+                and "iceprog_cram_s" not in slot_inst.supported_programming_methods
+            ):
+                return finalize(
+                    JobStatus.FAILED,
+                    "programming_method_unavailable",
+                    slot_inst.unavailable_reason
+                    or f"Programming is not enabled for configuration '{slot_inst.configuration_profile}'",
+                )
 
         # 2. Timeout sanity check.
         timeout = (
@@ -807,8 +840,27 @@ class FPGAProgrammer:
         # 3b. Validate optional USB device selector before locking/probing.
         try:
             sel_busdev = validate_busdev_num(request.busdev_num)
+            if (
+                slot_inst is not None
+                and slot_inst.configuration_profile is not None
+                and inst_serial
+                and request.ftdi_serial is not None
+                and str(request.ftdi_serial).strip().lower() != inst_serial.lower()
+            ):
+                raise ValueError(
+                    f"Requested ftdi_serial '{request.ftdi_serial}' conflicts with slot '{resolved_bid}' registered serial '{inst_serial}'"
+                )
             sel_serial = validate_ftdi_serial(request.ftdi_serial if request.ftdi_serial is not None else inst_serial)
-            sel_usb_path = validate_usb_path(request.usb_path if request.usb_path is not None else inst_usb_path)
+            # M19 serial-first rule: ignore registered usb_path pin when ftdi_serial is assigned.
+            if (
+                slot_inst is not None
+                and slot_inst.configuration_profile is not None
+                and sel_serial
+                and request.usb_path is None
+            ):
+                sel_usb_path = None
+            else:
+                sel_usb_path = validate_usb_path(request.usb_path if request.usb_path is not None else inst_usb_path)
         except ValueError as exc:
             return finalize(JobStatus.FAILED, "invalid_usb_selector", str(exc))
 
@@ -847,6 +899,7 @@ class FPGAProgrammer:
                     ftdi_serial=sel_serial,
                     usb_path=sel_usb_path,
                     board_id_label=resolved_bid,
+                    slot_inst=slot_inst,
                 )
                 if not hw_ok:
                     return finalize(JobStatus.FAILED, hw_code, hw_msg)
@@ -856,13 +909,18 @@ class FPGAProgrammer:
                 prog_serial_port: Optional[str] = None
                 usb_devs = (scan_result.get("usb") or {}).get("devices") if isinstance(scan_result.get("usb"), dict) else []
                 if isinstance(usb_devs, list):
-                    matched = [
-                        d for d in usb_devs
-                        if device_matches_profile(d, profile)
-                        and (not sel_usb_path or d.get("usb_path") == sel_usb_path)
-                        and (not sel_serial or d.get("ftdi_serial") == sel_serial)
-                        and (not sel_busdev or d.get("busdev_num") == sel_busdev)
-                    ]
+                    if slot_inst is not None and slot_inst.configuration_profile is not None:
+                        matched, _m_err = match_device_to_slot(usb_devs, slot_inst)
+                        if sel_busdev:
+                            matched = [d for d in matched if d.get("busdev_num") == sel_busdev]
+                    else:
+                        matched = [
+                            d for d in usb_devs
+                            if device_matches_profile(d, profile)
+                            and (not sel_usb_path or d.get("usb_path") == sel_usb_path)
+                            and (not sel_serial or d.get("ftdi_serial") == sel_serial)
+                            and (not sel_busdev or d.get("busdev_num") == sel_busdev)
+                        ]
                     if len(matched) == 1:
                         if not prog_busdev and matched[0].get("busdev_num"):
                             prog_busdev = str(matched[0]["busdev_num"])
@@ -877,9 +935,11 @@ class FPGAProgrammer:
                         serial_port=prog_serial_port, timeout=timeout,
                     )
                 elif profile.programmer_kind == "ice40_iceprog":
+                    # Prefer serial selector (s:0x0403:0x6010:<serial>) when slot carries a unique ftdi_serial.
+                    ice_busdev = None if (slot_inst is not None and slot_inst.ftdi_serial and not sel_busdev) else prog_busdev
                     proc_result, adapter_meta = _ICE40_ADAPTER.execute(
                         self, executable, profile, bit_meta.path,
-                        prog_busdev=prog_busdev, sel_serial=sel_serial, timeout=timeout,
+                        prog_busdev=ice_busdev, sel_serial=sel_serial, timeout=timeout,
                     )
                 elif profile.family.lower() == "ecp5":
                     proc_result, adapter_meta = _ECP5_ADAPTER.execute(

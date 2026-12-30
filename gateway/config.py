@@ -33,6 +33,7 @@ class GatewayConfig:
     gateway_id: str = "gw-local-01"
     cleanup_job_artifacts: bool = True
     boards_config_path: Optional[Path] = None
+    slots_config_path: Optional[Path] = None
 
     @classmethod
     def from_data_dir(
@@ -40,6 +41,7 @@ class GatewayConfig:
         data_dir: Optional[str | Path] = None,
         *,
         boards_config_path: Optional[str | Path] = None,
+        slots_config_path: Optional[str | Path] = None,
         gateway_id: str = "gw-local-01",
         include_projects_dir: bool = False,
     ) -> "GatewayConfig":
@@ -50,9 +52,15 @@ class GatewayConfig:
             if boards_config_path is not None
             else os.environ.get("FPGA_NEXUS_BOARDS_CONFIG")
         )
+        raw_slots = (
+            slots_config_path
+            if slots_config_path is not None
+            else os.environ.get("FPGA_NEXUS_SLOTS_CONFIG")
+        )
         b_cfg = Path(raw_boards) if raw_boards else None
+        s_cfg = Path(raw_slots) if raw_slots else None
         if not raw_dir:
-            return cls(gateway_id=gateway_id, boards_config_path=b_cfg)
+            return cls(gateway_id=gateway_id, boards_config_path=b_cfg, slots_config_path=s_cfg)
         d = Path(raw_dir)
         allowed: Tuple[Path, ...] = (REPO_ROOT / "projects", d / "jobs") if include_projects_dir else (d / "jobs",)
         return cls(
@@ -65,6 +73,7 @@ class GatewayConfig:
             allowed_bitstream_dirs=allowed,
             gateway_id=gateway_id,
             boards_config_path=b_cfg,
+            slots_config_path=s_cfg,
         )
 
     def ensure_dirs(self) -> None:
