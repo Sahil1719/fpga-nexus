@@ -22,7 +22,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from common.baselines import (
     DEFAULT_DISCONNECT_CLEANUP_GRACE_SECONDS,
@@ -66,6 +66,8 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SAFE_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
 CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
+DEFAULT_STARTUP_RECONCILE_TIMEOUT_SECONDS = 30
+
 DEFAULT_PLATFORM_SETTINGS: Dict[str, object] = {
     "min_reservation_ttl_seconds": 60,
     "max_reservation_ttl_seconds": 3600,
@@ -77,6 +79,7 @@ DEFAULT_PLATFORM_SETTINGS: Dict[str, object] = {
     "disconnect_cleanup_grace_seconds": DEFAULT_DISCONNECT_CLEANUP_GRACE_SECONDS,
     "dispatch_ack_timeout_seconds": DEFAULT_DISPATCH_ACK_TIMEOUT_SECONDS,
     "mock_cleanup_timeout_seconds": DEFAULT_MOCK_CLEANUP_TIMEOUT_SECONDS,
+    "startup_reconcile_timeout_seconds": DEFAULT_STARTUP_RECONCILE_TIMEOUT_SECONDS,
     # Explicit Phase 1/2 progressive gate: global enforce_dirty_state stays False until
     # every reservable board completes physical validation or approved manual checklist.
     "enforce_dirty_state": False,
@@ -172,6 +175,7 @@ ALLOWED_BOARD_OPS = frozenset({"operational", "offline", "fault"})
 ALLOWED_BOARD_PROG = frozenset({"idle", "programming"})
 SAFE_USB_PATH_RE = re.compile(r"^pci-[0-9a-fA-F:.]+-usb-[0-9.:-]+$")
 SAFE_FTDI_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SAFE_BOOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 
 
 def _sql_in(values) -> str:
@@ -206,6 +210,7 @@ class CentralStore:
         self._baseline_registry = baseline_registry
         self._pending_cleanup_jobs: List[Dict[str, object]] = []
         self._pending_program_cancels: List[Tuple[str, str]] = []
+        self._is_reconciling_fn: Optional[Callable[[], bool]] = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.bitstreams_dir.mkdir(parents=True, exist_ok=True)
         self.project_artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -416,6 +421,19 @@ class CentralStore:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN cleanup_error_json TEXT;")
             if "cleanup_cycle_id" not in bcols:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN cleanup_cycle_id TEXT;")
+            # Additive M24 P2.3a startup recovery & continuity columns (Option B: recovery_blocked).
+            if "recovery_blocked" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN recovery_blocked INTEGER NOT NULL DEFAULT 0;")
+            if "recovery_reason" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN recovery_reason TEXT;")
+            if "last_clean_boot_id" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN last_clean_boot_id TEXT;")
+            if "last_clean_serial" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN last_clean_serial TEXT;")
+            if "last_clean_usb_path" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN last_clean_usb_path TEXT;")
+            if "reconciliation_state" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN reconciliation_state TEXT NOT NULL DEFAULT 'done';")
             # Ensure every board row has a unique non-empty cleanup_cycle_id for cycle-bound evidence.
             missing_cycles = self._conn.execute(
                 "SELECT board_id FROM boards WHERE cleanup_cycle_id IS NULL OR TRIM(cleanup_cycle_id) = ''"
@@ -737,6 +755,10 @@ class CentralStore:
             elif k == "mock_cleanup_timeout_seconds":
                 if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 600:
                     raise ServerStoreError(400, "invalid_setting", "mock_cleanup_timeout_seconds must be an integer between 1 and 600")
+                updated[k] = v
+            elif k == "startup_reconcile_timeout_seconds":
+                if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 300:
+                    raise ServerStoreError(400, "invalid_setting", "startup_reconcile_timeout_seconds must be an integer between 1 and 300")
                 updated[k] = v
         if int(updated["min_reservation_ttl_seconds"]) > int(updated["max_reservation_ttl_seconds"]):
             raise ServerStoreError(400, "invalid_setting", "min_reservation_ttl_seconds cannot exceed max_reservation_ttl_seconds")
@@ -1074,6 +1096,17 @@ class CentralStore:
             (final_st, now_s, rrow["reservation_id"]),
         )
 
+    def set_reconciling_checker(self, fn: Optional[Callable[[], bool]]) -> None:
+        """Attach server-level reconciliation gate predicate for startup isolation (F3)."""
+        self._is_reconciling_fn = fn
+
+    def is_startup_reconciling(self) -> bool:
+        """Return True while server gate is active or any board has ``reconciliation_state='pending'``."""
+        fn = self._is_reconciling_fn
+        if fn is not None and bool(fn()):
+            return True
+        return self.count_pending_reconciliation_boards() > 0
+
     def _quarantine_board_locked(
         self,
         board_id: str,
@@ -1082,27 +1115,133 @@ class CentralStore:
         error_message: str,
         now_s: str,
         close_reservation: bool = True,
+        set_reconciled_done: bool = False,
     ) -> None:
         clean_code = _strip_ctrl(error_code, 64)
         clean_msg = _strip_ctrl(error_message, 250)
         err_json = json.dumps({"code": clean_code, "message": clean_msg})
-        self._conn.execute(
-            """
-            UPDATE boards
-            SET cleanup_state = ?,
-                dirty_flag = 1,
-                maintenance_mode = 1,
-                maintenance_note = ?,
-                cleanup_error_json = ?,
-                last_cleaned_at = NULL,
-                last_cleanup_job_id = NULL,
-                updated_at = ?
-            WHERE board_id = ?
-            """,
-            (CleanupState.QUARANTINED.value, clean_msg[:200], err_json, now_s, board_id),
-        )
+        # F2: always rotate cleanup_cycle_id on quarantine so any outstanding cleanup result is invalidated.
+        new_cycle_id = uuid.uuid4().hex
+        if set_reconciled_done:
+            self._conn.execute(
+                """
+                UPDATE boards
+                SET cleanup_state = ?,
+                    dirty_flag = 1,
+                    cleanup_cycle_id = ?,
+                    maintenance_mode = 1,
+                    maintenance_note = ?,
+                    cleanup_error_json = ?,
+                    last_cleaned_at = NULL,
+                    last_cleanup_job_id = NULL,
+                    last_clean_boot_id = NULL,
+                    last_clean_serial = NULL,
+                    last_clean_usb_path = NULL,
+                    reconciliation_state = 'done',
+                    updated_at = ?
+                WHERE board_id = ?
+                """,
+                (CleanupState.QUARANTINED.value, new_cycle_id, clean_msg[:200], err_json, now_s, board_id),
+            )
+        else:
+            self._conn.execute(
+                """
+                UPDATE boards
+                SET cleanup_state = ?,
+                    dirty_flag = 1,
+                    cleanup_cycle_id = ?,
+                    maintenance_mode = 1,
+                    maintenance_note = ?,
+                    cleanup_error_json = ?,
+                    last_cleaned_at = NULL,
+                    last_cleanup_job_id = NULL,
+                    last_clean_boot_id = NULL,
+                    last_clean_serial = NULL,
+                    last_clean_usb_path = NULL,
+                    updated_at = ?
+                WHERE board_id = ?
+                """,
+                (CleanupState.QUARANTINED.value, new_cycle_id, clean_msg[:200], err_json, now_s, board_id),
+            )
         if close_reservation:
             self._close_releasing_reservation_locked(board_id, now_s)
+
+    def _is_spi_flash_board_locked(self, board_row: sqlite3.Row) -> bool:
+        bid = str(board_row["board_id"])
+        slot_row = self._conn.execute(
+            "SELECT board_family, configuration_profile FROM physical_slots WHERE slot_id = ?",
+            (bid,),
+        ).fetchone()
+        bkeys = set(board_row.keys())
+        cfg_prof = (
+            str(slot_row["configuration_profile"]).lower()
+            if slot_row is not None and slot_row["configuration_profile"]
+            else (str(board_row["configuration_profile"]).lower() if ("configuration_profile" in bkeys and board_row["configuration_profile"]) else None)
+        )
+        if cfg_prof == "mdp_spi_flash":
+            return True
+        profile = SUPPORTED_BOARDS.get(bid.lower())
+        if profile is None and slot_row is not None:
+            cand = SUPPORTED_BOARDS.get(str(slot_row["board_family"]).lower())
+            if cand is not None and cand.enabled:
+                profile = cand
+        if profile is None:
+            part_l = str(board_row["fpga_part"] or "").lower()
+            profile = next((p for p in SUPPORTED_BOARDS.values() if p.enabled and p.fpga_part.lower() == part_l), None)
+        if profile is None:
+            return False
+        bl = self._resolve_baseline_for_board(profile.board_id, cfg_prof)
+        return bool(bl is not None and bl.cleanup_strategy.value == "flash_erase_range")
+
+    def _mark_recovery_blocked_locked(
+        self,
+        board_id: str,
+        *,
+        reason: str,
+        now_s: str,
+        set_done: bool = True,
+    ) -> None:
+        clean_reason = _strip_ctrl(reason, 200)
+        new_cycle_id = uuid.uuid4().hex
+        if set_done:
+            self._conn.execute(
+                """
+                UPDATE boards
+                SET dirty_flag = 1,
+                    cleanup_state = ?,
+                    cleanup_cycle_id = ?,
+                    recovery_blocked = 1,
+                    recovery_reason = ?,
+                    last_cleaned_at = NULL,
+                    last_cleanup_job_id = NULL,
+                    last_clean_boot_id = NULL,
+                    last_clean_serial = NULL,
+                    last_clean_usb_path = NULL,
+                    reconciliation_state = 'done',
+                    updated_at = ?
+                WHERE board_id = ?
+                """,
+                (CleanupState.UNKNOWN_DIRTY.value, new_cycle_id, clean_reason, now_s, board_id),
+            )
+        else:
+            self._conn.execute(
+                """
+                UPDATE boards
+                SET dirty_flag = 1,
+                    cleanup_state = ?,
+                    cleanup_cycle_id = ?,
+                    recovery_blocked = 1,
+                    recovery_reason = ?,
+                    last_cleaned_at = NULL,
+                    last_cleanup_job_id = NULL,
+                    last_clean_boot_id = NULL,
+                    last_clean_serial = NULL,
+                    last_clean_usb_path = NULL,
+                    updated_at = ?
+                WHERE board_id = ?
+                """,
+                (CleanupState.UNKNOWN_DIRTY.value, new_cycle_id, clean_reason, now_s, board_id),
+            )
 
     def _can_skip_cleanup_locked(self, board_row: sqlite3.Row) -> bool:
         keys = set(board_row.keys())
@@ -1173,6 +1312,18 @@ class CentralStore:
                 "idempotent": True,
                 "waiting_for_program_job": False,
                 "reservation_status": "releasing",
+            }
+
+        # S3: never create another cleanup job or close a releasing reservation on quarantined/cleanup_failed boards.
+        cur_cstate = str(board["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+        if cur_cstate in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value):
+            return {
+                "cleanup_required": True,
+                "cleanup_job": None,
+                "idempotent": True,
+                "waiting_for_program_job": False,
+                "reservation_status": str(res_row["status"]),
+                "quarantined": True,
             }
 
         # Check active programming jobs — NEVER run cleanup concurrently with programming!
@@ -1399,6 +1550,7 @@ class CentralStore:
         """Single-session explicit logout: revokes only caller's session and releases only its bound reservations."""
         th = hash_token(token)
         now_s = _iso(_now_dt())
+        reconciling = self.is_startup_reconciling()
         releasing_boards: List[str] = []
         cleanup_jobs: List[Dict[str, object]] = []
         untouched_other: List[str] = []
@@ -1411,7 +1563,7 @@ class CentralStore:
                     (th,),
                 ).fetchone()
                 if srow is None or int(srow["revoked"] or 0) == 1:
-                    return {"status": "logged_out", "releasing_boards": [], "cleanup_jobs": [], "untouched_other_session_boards": []}
+                    return {"status": "logged_out", "releasing_boards": [], "cleanup_jobs": [], "untouched_other_session_boards": [], "reconciling_deferred": False}
                 uid = str(srow["user_id"])
                 sid = str(srow["session_id"]).strip() if srow["session_id"] else ""
                 self._conn.execute("UPDATE sessions SET revoked = 1 WHERE token_hash = ?", (th,))
@@ -1419,26 +1571,30 @@ class CentralStore:
                     "SELECT * FROM reservations WHERE user_id = ? AND status = 'active'",
                     (uid,),
                 ).fetchall()
-                for r in active_res:
-                    owner_sid = str(r["owner_session_id"]).strip() if r["owner_session_id"] else ""
-                    # Legacy NULL session ownership and other active sessions MUST remain untouched!
-                    if not sid or not owner_sid or owner_sid != sid:
-                        untouched_other.append(str(r["board_id"]))
-                        continue
-                    res_out = self._initiate_cleanup_for_reservation_locked(
-                        r,
-                        close_status="released",
-                        trigger="logout",
-                        actor_id=uid,
-                        now_s=now_s,
-                        reject_active_program=False,
-                        pending_cleanups=p_cln,
-                        pending_cancels=p_can,
-                    )
-                    if not res_out.get("idempotent"):
-                        releasing_boards.append(str(r["board_id"]))
-                        if res_out.get("cleanup_job") and res_out["cleanup_job"]["status"] == "queued":
-                            cleanup_jobs.append(res_out["cleanup_job"])  # type: ignore[arg-type]
+                if reconciling:
+                    # F3: revoke authentication session cleanly, but defer reservation/cleanup mutations during startup recovery.
+                    untouched_other.extend(str(r["board_id"]) for r in active_res)
+                else:
+                    for r in active_res:
+                        owner_sid = str(r["owner_session_id"]).strip() if r["owner_session_id"] else ""
+                        # Legacy NULL session ownership and other active sessions MUST remain untouched!
+                        if not sid or not owner_sid or owner_sid != sid:
+                            untouched_other.append(str(r["board_id"]))
+                            continue
+                        res_out = self._initiate_cleanup_for_reservation_locked(
+                            r,
+                            close_status="released",
+                            trigger="logout",
+                            actor_id=uid,
+                            now_s=now_s,
+                            reject_active_program=False,
+                            pending_cleanups=p_cln,
+                            pending_cancels=p_can,
+                        )
+                        if not res_out.get("idempotent"):
+                            releasing_boards.append(str(r["board_id"]))
+                            if res_out.get("cleanup_job") and res_out["cleanup_job"]["status"] == "queued":
+                                cleanup_jobs.append(res_out["cleanup_job"])  # type: ignore[arg-type]
                 self._conn.commit()
                 self._publish_pending_locked(p_cln, p_can)
             except Exception:
@@ -1451,11 +1607,13 @@ class CentralStore:
             "releasing_boards": releasing_boards,
             "cleanup_jobs": cleanup_jobs,
             "untouched_other_session_boards": untouched_other,
+            "reconciling_deferred": reconciling,
         }
 
     def logout_all(self, user_id: str) -> Dict[str, object]:
         """Global explicit logout: revokes all user sessions and releases all reservations incl. legacy NULL rows."""
         now_s = _iso(_now_dt())
+        reconciling = self.is_startup_reconciling()
         releasing_boards: List[str] = []
         cleanup_jobs: List[Dict[str, object]] = []
         p_cln: List[Dict[str, object]] = []
@@ -1467,36 +1625,38 @@ class CentralStore:
                     (user_id,),
                 )
                 revoked_cnt = int(cur.rowcount)
-                active_res = self._conn.execute(
-                    "SELECT * FROM reservations WHERE user_id = ? AND status = 'active'",
-                    (user_id,),
-                ).fetchall()
-                for r in active_res:
-                    res_out = self._initiate_cleanup_for_reservation_locked(
-                        r,
-                        close_status="released",
-                        trigger="logout_all",
-                        actor_id=user_id,
-                        now_s=now_s,
-                        reject_active_program=False,
-                        pending_cleanups=p_cln,
-                        pending_cancels=p_can,
-                    )
-                    if not res_out.get("idempotent"):
-                        releasing_boards.append(str(r["board_id"]))
-                        if res_out.get("cleanup_job") and res_out["cleanup_job"]["status"] == "queued":
-                            cleanup_jobs.append(res_out["cleanup_job"])  # type: ignore[arg-type]
+                if not reconciling:
+                    active_res = self._conn.execute(
+                        "SELECT * FROM reservations WHERE user_id = ? AND status = 'active'",
+                        (user_id,),
+                    ).fetchall()
+                    for r in active_res:
+                        res_out = self._initiate_cleanup_for_reservation_locked(
+                            r,
+                            close_status="released",
+                            trigger="logout_all",
+                            actor_id=user_id,
+                            now_s=now_s,
+                            reject_active_program=False,
+                            pending_cleanups=p_cln,
+                            pending_cancels=p_can,
+                        )
+                        if not res_out.get("idempotent"):
+                            releasing_boards.append(str(r["board_id"]))
+                            if res_out.get("cleanup_job") and res_out["cleanup_job"]["status"] == "queued":
+                                cleanup_jobs.append(res_out["cleanup_job"])  # type: ignore[arg-type]
                 self._conn.commit()
                 self._publish_pending_locked(p_cln, p_can)
             except Exception:
                 self._conn.rollback()
                 raise
-        self.audit("user", user_id, "logout_all", "ok", details={"revoked_sessions": revoked_cnt, "releasing_boards": releasing_boards})
+        self.audit("user", user_id, "logout_all", "ok", details={"revoked_sessions": revoked_cnt, "releasing_boards": releasing_boards, "reconciling_deferred": reconciling})
         return {
             "status": "logged_out_all",
             "revoked_sessions": revoked_cnt,
             "releasing_boards": releasing_boards,
             "cleanup_jobs": cleanup_jobs,
+            "reconciling_deferred": reconciling,
         }
 
     def cleanup_expired_sessions(self) -> int:
@@ -1594,7 +1754,18 @@ class CentralStore:
         gateway_boot_id: Optional[str] = None,
     ) -> None:
         now = _iso(_now_dt())
-        clean_boot = _strip_ctrl(str(gateway_boot_id), 64) if gateway_boot_id else None
+        clean_boot: Optional[str] = None
+        if gateway_boot_id is not None:
+            # S6: validate raw input before any normalization (reject trailing \n/\r/\t, spaces, null/ctrl chars).
+            if (
+                not isinstance(gateway_boot_id, str)
+                or not gateway_boot_id
+                or gateway_boot_id != gateway_boot_id.strip()
+                or CTRL_CHARS_RE.search(gateway_boot_id)
+                or not SAFE_BOOT_ID_RE.match(gateway_boot_id)
+            ):
+                raise ServerStoreError(400, "invalid_gateway_boot_id", "gateway_boot_id contains invalid characters or length")
+            clean_boot = gateway_boot_id
         with self._lock:
             self._conn.execute(
                 """
@@ -1607,6 +1778,14 @@ class CentralStore:
                 (json.dumps(capabilities) if capabilities else None, clean_boot, now, now, now, gateway_id),
             )
             self._conn.commit()
+
+    def get_gateway_active_boot_id(self, gateway_id: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT active_boot_id FROM gateways WHERE gateway_id = ?",
+                (gateway_id,),
+            ).fetchone()
+            return str(row["active_boot_id"]) if row is not None and row["active_boot_id"] else None
 
     def record_gateway_heartbeat(self, gateway_id: str) -> None:
         now = _iso(_now_dt())
@@ -1839,7 +2018,17 @@ class CentralStore:
                 "SELECT b.gateway_id, g.status AS gw_status FROM boards b LEFT JOIN gateways g ON g.gateway_id = b.gateway_id WHERE b.board_id = ?",
                 (board_id,),
             ).fetchone()
-            if existing is not None and existing["gateway_id"] != gateway_id and existing["gw_status"] == "online":
+            slot_owner = self._conn.execute(
+                "SELECT gateway_id FROM physical_slots WHERE slot_id = ?",
+                (board_id,),
+            ).fetchone()
+            owner_gw = (
+                str(existing["gateway_id"])
+                if existing is not None
+                else (str(slot_owner["gateway_id"]) if slot_owner is not None else None)
+            )
+            if owner_gw is not None and owner_gw != gateway_id:
+                # F5: never allow cross-gateway ownership takeover implicitly (even when owning gateway is offline/reconciling).
                 self.audit(
                     "gateway",
                     gateway_id,
@@ -1847,7 +2036,10 @@ class CentralStore:
                     "denied",
                     resource_type="board",
                     resource_id=board_id,
-                    details={"owning_gateway": existing["gateway_id"]},
+                    details={
+                        "owning_gateway": owner_gw,
+                        "owning_gateway_status": str(existing["gw_status"]) if existing is not None and existing["gw_status"] else "offline",
+                    },
                 )
                 return
             self._conn.execute(
@@ -2042,6 +2234,14 @@ class CentralStore:
                 raise ServerStoreError(404, "gateway_not_found", f"Gateway '{gateway_id}' not found")
             if self._conn.execute("SELECT 1 FROM physical_slots WHERE slot_id = ?", (slot_id,)).fetchone():
                 raise ServerStoreError(409, "duplicate_slot_id", f"Slot '{slot_id}' already exists")
+            # S5: never allow slot creation to silently re-point an existing board's gateway ownership.
+            existing_board = self._conn.execute("SELECT gateway_id FROM boards WHERE board_id = ?", (slot_id,)).fetchone()
+            if existing_board is not None and str(existing_board["gateway_id"]) != gateway_id:
+                raise ServerStoreError(
+                    409,
+                    "board_gateway_mismatch",
+                    f"Board '{slot_id}' is already owned by gateway '{existing_board['gateway_id']}'; use explicit admin reassignment",
+                )
             try:
                 self._conn.execute(
                     """
@@ -2215,7 +2415,8 @@ class CentralStore:
 
     def list_gateways(self, *, connected_ids: Optional[set] = None) -> List[Dict[str, object]]:
         """List registered gateways with safe health metadata (never returns token hashes)."""
-        self.expire_stale_gateways()
+        if not self.is_startup_reconciling():
+            self.expire_stale_gateways()
         now_dt = _now_dt()
         conn_set = connected_ids or set()
         with self._lock:
@@ -2256,6 +2457,96 @@ class CentralStore:
                 "board_ids": b_ids,
             })
         return out
+
+    def admin_reassign_board_gateway(
+        self,
+        admin_user: Dict[str, object],
+        board_id: str,
+        new_gateway_id: str,
+        *,
+        reason: str = "",
+    ) -> Dict[str, object]:
+        """Explicit authorized board-to-gateway ownership reassignment (F5)."""
+        if str(admin_user.get("role") or "") != "admin":
+            raise ServerStoreError(403, "admin_required", "Admin privileges required to reassign board ownership")
+        if self.is_startup_reconciling():
+            raise ServerStoreError(503, "startup_reconciling", "Server is completing startup reconciliation. Please retry shortly.")
+        bid = (board_id or "").strip()
+        target_gw = (new_gateway_id or "").strip()
+        now_s = _iso(_now_dt())
+        with self._lock:
+            try:
+                board = self._conn.execute("SELECT board_id, gateway_id, cleanup_state FROM boards WHERE board_id = ?", (bid,)).fetchone()
+                if board is None:
+                    raise ServerStoreError(404, "board_not_found", f"Board '{bid}' not found")
+                gw = self._conn.execute("SELECT gateway_id FROM gateways WHERE gateway_id = ?", (target_gw,)).fetchone()
+                if gw is None:
+                    raise ServerStoreError(404, "gateway_not_found", f"Gateway '{target_gw}' not found")
+                if self._conn.execute(
+                    "SELECT 1 FROM reservations WHERE board_id = ? AND status IN ('active', 'releasing')",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_reserved", f"Release reservation on '{bid}' before reassigning gateway")
+                active_sql = _sql_in(ALL_ACTIVE_JOB_STATUSES)
+                if self._conn.execute(
+                    f"SELECT 1 FROM remote_jobs WHERE board_id = ? AND status IN ({active_sql})",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_busy", f"Cannot reassign '{bid}' while a job is active")
+                old_gw = str(board["gateway_id"])
+                b_cstate = str(board["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                self._conn.execute(
+                    "UPDATE boards SET gateway_id = ?, operational_status = 'offline', updated_at = ? WHERE board_id = ?",
+                    (target_gw, now_s, bid),
+                )
+                self._conn.execute(
+                    "UPDATE physical_slots SET gateway_id = ?, updated_at = ? WHERE slot_id = ?",
+                    (target_gw, now_s, bid),
+                )
+                if b_cstate in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value):
+                    # S2: preserve quarantined/cleanup_failed status, maintenance, and recovery_blocked while rotating cycle.
+                    self._conn.execute(
+                        """
+                        UPDATE boards
+                        SET dirty_flag = 1,
+                            cleanup_cycle_id = ?,
+                            recovery_blocked = 1,
+                            recovery_reason = ?,
+                            last_cleaned_at = NULL,
+                            last_cleanup_job_id = NULL,
+                            last_clean_boot_id = NULL,
+                            last_clean_serial = NULL,
+                            last_clean_usb_path = NULL,
+                            reconciliation_state = 'done',
+                            updated_at = ?
+                        WHERE board_id = ?
+                        """,
+                        (uuid.uuid4().hex, "Board reassigned to a different gateway; quarantine preserved", now_s, bid),
+                    )
+                else:
+                    self._mark_recovery_blocked_locked(
+                        bid,
+                        reason="Board reassigned to a different gateway; verified cleanup required",
+                        now_s=now_s,
+                        set_done=True,
+                    )
+                self._conn.commit()
+            except ServerStoreError:
+                self._conn.rollback()
+                raise
+            except Exception:
+                self._conn.rollback()
+                raise
+        self.audit(
+            "admin",
+            str(admin_user["user_id"]),
+            "board_gateway_reassigned",
+            "ok",
+            resource_type="board",
+            resource_id=bid,
+            details={"old_gateway_id": old_gw, "new_gateway_id": target_gw, "reason": _strip_ctrl(reason, 200)},
+        )
+        return self.get_board(bid)
 
     def revoke_gateway(self, gateway_id: str) -> None:
         """Immediately revoke a gateway token (sets unmatchable token_hash & marks offline)."""
@@ -2731,10 +3022,25 @@ class CentralStore:
             and bool(last_cleaned_at)
             and bool(last_cleanup_job_id)
         )
+        recovery_blocked = bool(row["recovery_blocked"]) if "recovery_blocked" in row_keys else False
+        recovery_reason = (row["recovery_reason"] if "recovery_reason" in row_keys else None) or None
+        reconciliation_state = (
+            str(row["reconciliation_state"] or "done").strip().lower()
+            if "reconciliation_state" in row_keys
+            else "done"
+        )
+        last_clean_boot_id = row["last_clean_boot_id"] if "last_clean_boot_id" in row_keys else None
+        last_clean_serial = row["last_clean_serial"] if "last_clean_serial" in row_keys else None
+        last_clean_usb_path = row["last_clean_usb_path"] if "last_clean_usb_path" in row_keys else None
         res_releasing = bool(res_row is not None and str(res_row["res_status"]) == "releasing")
         res_waiting_prog = bool(res_releasing and int(res_row["res_pending_cleanup"] or 0) == 1)
 
-        if cleanup_state in (CleanupState.CLEANUP_FAILED.value, CleanupState.QUARANTINED.value):
+        if reconciliation_state == "pending":
+            avail = "unavailable"
+            scan_state = "reconciling"
+            display_status = "RECONCILING"
+            status_reason = "Server startup reconciliation is in progress"
+        elif cleanup_state in (CleanupState.CLEANUP_FAILED.value, CleanupState.QUARANTINED.value):
             avail = "maintenance"
             scan_state = "quarantined"
             display_status = "QUARANTINED"
@@ -2743,6 +3049,11 @@ class CentralStore:
                 if isinstance(cleanup_error, dict) and cleanup_error.get("message")
                 else "Board cleanup failed and requires administrator maintenance"
             )
+        elif maint_mode:
+            avail = "maintenance"
+            scan_state = "maintenance"
+            display_status = "MAINTENANCE"
+            status_reason = maint_note or "Board is under administrator maintenance"
         elif res_waiting_prog and row["programming_state"] == "programming":
             avail = "busy"
             scan_state = "detected"
@@ -2762,11 +3073,17 @@ class CentralStore:
             scan_state = cleanup_state
             display_status = "VERIFYING CLEAN" if cleanup_state == CleanupState.VERIFYING_CLEAN.value else "CLEANING"
             status_reason = "Automatic board cleanup is in progress"
-        elif maint_mode:
-            avail = "maintenance"
-            scan_state = "maintenance"
-            display_status = "MAINTENANCE"
-            status_reason = maint_note or "Board is under administrator maintenance"
+        elif recovery_blocked:
+            if not baseline_auto_cleanup:
+                avail = "maintenance"
+                scan_state = "dirty_manual_required"
+                display_status = "MAINTENANCE"
+                status_reason = recovery_reason or "Board requires verified cleanup after server restart"
+            else:
+                avail = "unavailable"
+                scan_state = "recovery_blocked"
+                display_status = "CLEANUP REQUIRED"
+                status_reason = recovery_reason or "Board requires verified cleanup after server restart"
         elif not slot_enabled:
             avail = "unavailable"
             scan_state = "disabled"
@@ -2908,8 +3225,14 @@ class CentralStore:
             "maintenance_note": maint_note,
             "cleanup_state": cleanup_state,
             "dirty_flag": dirty_flag,
+            "recovery_blocked": recovery_blocked,
+            "recovery_reason": recovery_reason,
+            "reconciliation_state": reconciliation_state,
             "last_cleaned_at": last_cleaned_at,
             "last_cleanup_job_id": last_cleanup_job_id,
+            "last_clean_boot_id": last_clean_boot_id,
+            "last_clean_serial": last_clean_serial,
+            "last_clean_usb_path": last_clean_usb_path,
             "cleanup_cycle_id": cleanup_cycle_id,
             "cleanup_error": cleanup_error,
             "baseline_id": baseline_id,
@@ -2957,7 +3280,9 @@ class CentralStore:
         # Map internal reasons to clean user-facing explanations without exposing gateway/USB topology.
         av = view.get("availability")
         ds = view.get("display_status")
-        if ds == "QUARANTINED":
+        if ds == "RECONCILING":
+            user_reason = "Server startup reconciliation is in progress. Please retry shortly."
+        elif ds == "QUARANTINED":
             user_reason = "Board is quarantined pending administrator investigation."
         elif av == "cleaning":
             user_reason = "Automatic cleanup is in progress. Please check back shortly."
@@ -2966,6 +3291,8 @@ class CentralStore:
                 user_reason = "Board requires manual maintenance before it can be reserved."
             else:
                 user_reason = view.get("maintenance_note") or "Temporarily unavailable for maintenance."
+        elif view.get("recovery_blocked"):
+            user_reason = "Board requires cleanup verification after server restart."
         elif ds == "CLEANUP REQUIRED":
             user_reason = "Board requires cleanup verification before reservation."
         elif not view.get("enabled", True):
@@ -3011,6 +3338,9 @@ class CentralStore:
             "maintenance_note": None if ds == "QUARANTINED" else view["maintenance_note"],
             "cleanup_state": view.get("cleanup_state") or CleanupState.UNKNOWN_DIRTY.value,
             "dirty_flag": bool(view.get("dirty_flag", True)),
+            "recovery_blocked": bool(view.get("recovery_blocked", False)),
+            "recovery_reason": "Board requires cleanup verification after server restart." if view.get("recovery_blocked") else None,
+            "reconciliation_state": view.get("reconciliation_state") or "done",
             "last_cleaned_at": view.get("last_cleaned_at"),
             "auto_cleanup_supported": bool(view.get("auto_cleanup_supported", False)),
             "operational_status": view["operational_status"],
@@ -3028,13 +3358,45 @@ class CentralStore:
         clean_note = _strip_ctrl(note or "", 200) if enabled else None
         now = _iso(_now_dt())
         with self._lock:
-            row = self._conn.execute("SELECT board_id FROM boards WHERE board_id = ?", (board_id,)).fetchone()
+            row = self._conn.execute("SELECT board_id, cleanup_state FROM boards WHERE board_id = ?", (board_id,)).fetchone()
             if row is None:
                 raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
             self._conn.execute(
                 "UPDATE boards SET maintenance_mode = ?, maintenance_note = ?, updated_at = ? WHERE board_id = ?",
                 (1 if enabled else 0, clean_note, now, board_id),
             )
+            if not enabled:
+                # S4: reconcile stale release_requested/cleaning/verifying_clean & orphaned releasing rows
+                # when maintenance is lifted with no active cleanup job; fail closed (never make board available).
+                b_cs = str(row["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                active_cln = self._conn.execute(
+                    """
+                    SELECT 1 FROM remote_jobs
+                    WHERE board_id = ? AND job_type = 'cleanup'
+                      AND status IN ('queued', 'dispatched', 'acknowledged', 'cleaning', 'verifying_clean')
+                    LIMIT 1
+                    """,
+                    (board_id,),
+                ).fetchone()
+                if active_cln is None and b_cs in (
+                    CleanupState.RELEASE_REQUESTED.value,
+                    CleanupState.CLEANING.value,
+                    CleanupState.VERIFYING_CLEAN.value,
+                ):
+                    self._mark_recovery_blocked_locked(
+                        board_id,
+                        reason="Maintenance lifted after cleanup did not complete; verified cleanup required",
+                        now_s=now,
+                        set_done=False,
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE reservations
+                        SET status = 'cancelled', released_at = ?, pending_cleanup_after_job = 0
+                        WHERE board_id = ? AND status = 'releasing' AND pending_cleanup_after_job = 0
+                        """,
+                        (now, board_id),
+                    )
             self._conn.commit()
         self.audit(
             "admin",
@@ -3068,6 +3430,9 @@ class CentralStore:
                     cleanup_cycle_id = ?,
                     last_cleaned_at = NULL,
                     last_cleanup_job_id = NULL,
+                    last_clean_boot_id = NULL,
+                    last_clean_serial = NULL,
+                    last_clean_usb_path = NULL,
                     updated_at = ?
                 WHERE board_id = ?
                 """,
@@ -3117,11 +3482,17 @@ class CentralStore:
 
         with self._lock:
             row = self._conn.execute(
-                "SELECT board_id, cleanup_state, dirty_flag, cleanup_cycle_id, maintenance_mode, maintenance_note FROM boards WHERE board_id = ?",
+                "SELECT board_id, cleanup_state, dirty_flag, cleanup_cycle_id, recovery_blocked, maintenance_mode, maintenance_note FROM boards WHERE board_id = ?",
                 (board_id,),
             ).fetchone()
             if row is None:
                 raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+            if target == CleanupState.IDLE and bool(row["recovery_blocked"]):
+                raise ServerStoreError(
+                    409,
+                    "recovery_blocked",
+                    f"Board '{board_id}' is recovery-blocked; verified identity-bound cleanup job completion required before returning to idle",
+                )
 
             raw_cur = str(row["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
             try:
@@ -3265,15 +3636,17 @@ class CentralStore:
         return self.get_board(board_id)
 
     def list_boards(self) -> List[Dict[str, object]]:
-        self.expire_stale_gateways()
-        self.expire_reservations()
+        if not self.is_startup_reconciling():
+            self.expire_stale_gateways()
+            self.expire_reservations()
         with self._lock:
             rows = self._conn.execute("SELECT * FROM boards ORDER BY board_id ASC").fetchall()
             return [self._board_view(r) for r in rows]
 
     def get_board(self, board_id: str) -> Dict[str, object]:
-        self.expire_stale_gateways()
-        self.expire_reservations()
+        if not self.is_startup_reconciling():
+            self.expire_stale_gateways()
+            self.expire_reservations()
         with self._lock:
             row = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (board_id,)).fetchone()
             if row is None:
@@ -3296,8 +3669,9 @@ class CentralStore:
         max_conc = int(settings["max_concurrent_reservations_per_user"])
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < min_ttl or ttl_seconds > max_ttl:
             raise ServerStoreError(400, "invalid_ttl", f"ttl_seconds must be between {min_ttl} and {max_ttl}")
-        self.expire_stale_gateways()
-        self.expire_reservations()
+        if not self.is_startup_reconciling():
+            self.expire_stale_gateways()
+            self.expire_reservations()
         now_dt = _now_dt()
         exp_dt = now_dt + timedelta(seconds=ttl_seconds)
         rid = str(uuid.uuid4())
@@ -3312,6 +3686,8 @@ class CentralStore:
                 profile_id=str(view.get("profile_id") or board_id),
                 family=str(view.get("family") or ""),
             )
+            if view.get("reconciliation_state") == "pending":
+                raise ServerStoreError(503, "startup_reconciling", "Server is completing startup reconciliation. Please retry shortly.")
             if view.get("cleanup_state") in (CleanupState.CLEANUP_FAILED.value, CleanupState.QUARANTINED.value) or view.get("display_status") == "QUARANTINED":
                 raise ServerStoreError(409, "board_quarantined", "Board is quarantined pending administrator investigation.")
             if view["availability"] == "cleaning" or view.get("cleanup_state") in (
@@ -3322,6 +3698,8 @@ class CentralStore:
                 raise ServerStoreError(409, "board_cleaning", "Automatic cleanup is in progress. Please check back shortly.")
             if view["availability"] == "maintenance":
                 raise ServerStoreError(409, "board_maintenance", "Board requires manual maintenance before it can be reserved.")
+            if bool(view.get("recovery_blocked", False)):
+                raise ServerStoreError(409, "board_dirty", "Board requires cleanup verification after server restart.")
             if view["availability"] == "reserved":
                 owner = view["reservation"]["username"]
                 raise ServerStoreError(409, "already_reserved", f"Board '{board_id}' is reserved by '{owner}'")
@@ -3371,7 +3749,8 @@ class CentralStore:
 
     def release_board_with_cleanup(self, board_id: str, user: Dict[str, object]) -> Dict[str, object]:
         """Idempotent release integrating M24 P2.2 cleanup lifecycle and returning HTTP status intent."""
-        self.expire_reservations()
+        if not self.is_startup_reconciling():
+            self.expire_reservations()
         now_s = _iso(_now_dt())
         p_cln: List[Dict[str, object]] = []
         p_can: List[Tuple[str, str]] = []
@@ -3436,8 +3815,9 @@ class CentralStore:
         project_id: Optional[str] = None,
         artifact_id: Optional[str] = None,
     ) -> Dict[str, object]:
-        self.expire_stale_gateways()
-        self.expire_reservations()
+        if not self.is_startup_reconciling():
+            self.expire_stale_gateways()
+            self.expire_reservations()
         now = _iso(_now_dt())
         with self._lock:
             board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (board_id,)).fetchone()
@@ -3467,6 +3847,8 @@ class CentralStore:
                 self.audit("user", user["user_id"], "job_submit", "denied", resource_type="board", resource_id=board_id)
                 raise ServerStoreError(403, "not_reservation_owner", f"Board '{board_id}' is reserved by another user")
             view = self._board_view(board)
+            if view.get("reconciliation_state") == "pending":
+                raise ServerStoreError(503, "startup_reconciling", "Server is completing startup reconciliation. Please retry shortly.")
             if bool(self.get_platform_settings()["maintenance_mode"]) and user.get("role") != "admin":
                 raise ServerStoreError(503, "platform_maintenance", "The platform is in maintenance mode. Job submissions are paused.")
             if view["availability"] == "cleaning" or view.get("cleanup_state") in (
@@ -3479,6 +3861,8 @@ class CentralStore:
                 if view.get("display_status") == "QUARANTINED":
                     raise ServerStoreError(409, "board_quarantined", "Board is quarantined pending administrator investigation.")
                 raise ServerStoreError(409, "board_maintenance", f"Board '{board_id}' is under maintenance.")
+            if bool(view.get("recovery_blocked", False)):
+                raise ServerStoreError(409, "board_dirty", "Board requires cleanup verification after server restart.")
             if not view.get("enabled", True):
                 raise ServerStoreError(409, "slot_disabled", f"Slot '{board_id}' is disabled by administrator")
             if not view.get("programming_enabled", True):
@@ -3534,6 +3918,9 @@ class CentralStore:
                         cleanup_cycle_id = ?,
                         last_cleaned_at = NULL,
                         last_cleanup_job_id = NULL,
+                        last_clean_boot_id = NULL,
+                        last_clean_serial = NULL,
+                        last_clean_usb_path = NULL,
                         cleanup_error_json = NULL,
                         updated_at = ?
                     WHERE board_id = ?
@@ -3860,12 +4247,27 @@ class CentralStore:
                     "status": cur_st,
                     "job": self._job_dict(row),
                 }
+            # F7: DB-layer guard preventing dispatch while startup-reconciling or (for program jobs) recovery-blocked.
+            brow = self._conn.execute(
+                "SELECT cleanup_cycle_id, reconciliation_state, recovery_blocked FROM boards WHERE board_id = ?",
+                (row["board_id"],),
+            ).fetchone()
+            if brow is not None and str(brow["reconciliation_state"] or "done").strip().lower() == "pending":
+                return {
+                    "transitioned": False,
+                    "reason": "startup_reconciling",
+                    "status": cur_st,
+                    "job": self._job_dict(row),
+                }
+            if jt == JobType.PROGRAM.value and brow is not None and bool(brow["recovery_blocked"]):
+                return {
+                    "transitioned": False,
+                    "reason": "recovery_blocked",
+                    "status": cur_st,
+                    "job": self._job_dict(row),
+                }
             # Ensure cleanup job still matches its board's active cleanup_cycle_id before dispatch.
             if jt == JobType.CLEANUP.value:
-                brow = self._conn.execute(
-                    "SELECT cleanup_cycle_id FROM boards WHERE board_id = ?",
-                    (row["board_id"],),
-                ).fetchone()
                 b_cyc = str(brow["cleanup_cycle_id"] or "").strip() if brow else ""
                 j_cyc = str(row["cleanup_cycle_id"] or "").strip()
                 if not b_cyc or not j_cyc or b_cyc != j_cyc:
@@ -4074,68 +4476,234 @@ class CentralStore:
         return expired_ids
 
     def recover_interrupted_jobs_on_startup(self) -> Dict[str, object]:
-        """Central-server startup recovery: fail-closed on pending/in-flight jobs (no blind redispatch)."""
+        """Atomic M24 P2.3a central-server startup recovery (fail-closed, zero dispatch)."""
         now = _iso(_now_dt())
         inflight_sql = _sql_in(ALL_INFLIGHT_JOB_STATUSES)
         cancelled_queued: List[str] = []
         failed_queued_cleanup: List[str] = []
+        anomalous_queued: List[str] = []
         interrupted_jobs: List[str] = []
+        quarantined_boards: List[str] = []
+        pending_boards: List[str] = []
+        done_boards: List[str] = []
+        recovery_blocked_boards: List[str] = []
+        orphan_programming_boards: List[str] = []
         with self._lock:
-            q_rows = self._conn.execute(
-                "SELECT job_id, job_type FROM remote_jobs WHERE status = 'queued' AND dispatched_at IS NULL"
-            ).fetchall()
-            for r in q_rows:
-                jid = str(r["job_id"])
-                jt = str(r["job_type"] or JobType.PROGRAM.value)
-                if jt == JobType.CLEANUP.value:
-                    self._conn.execute(
-                        """
-                        UPDATE remote_jobs
-                        SET status = 'failed', error_code = 'server_restarted_before_dispatch',
-                            error_message = 'Server restarted before cleanup job was dispatched',
-                            finished_at = ?, updated_at = ?
-                        WHERE job_id = ?
-                        """,
-                        (now, now, jid),
-                    )
-                    failed_queued_cleanup.append(jid)
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE remote_jobs
-                        SET status = 'cancelled', error_code = 'server_restarted_before_dispatch',
-                            error_message = 'Server restarted before job was dispatched',
-                            finished_at = ?, updated_at = ?
-                        WHERE job_id = ?
-                        """,
-                        (now, now, jid),
-                    )
-                    cancelled_queued.append(jid)
-            inf_rows = self._conn.execute(
-                f"SELECT job_id, board_id, job_type FROM remote_jobs WHERE status IN ({inflight_sql})"
-            ).fetchall()
-            for r in inf_rows:
-                jid = str(r["job_id"])
-                jt = str(r["job_type"] or JobType.PROGRAM.value)
-                self._conn.execute(
+            try:
+                q_rows = self._conn.execute(
+                    "SELECT job_id, board_id, job_type FROM remote_jobs WHERE status = 'queued' AND dispatched_at IS NULL"
+                ).fetchall()
+                for r in q_rows:
+                    jid = str(r["job_id"])
+                    bid = str(r["board_id"])
+                    jt = str(r["job_type"] or JobType.PROGRAM.value)
+                    if jt == JobType.CLEANUP.value:
+                        self._conn.execute(
+                            """
+                            UPDATE remote_jobs
+                            SET status = 'failed', error_code = 'server_restarted_before_dispatch',
+                                error_message = 'Server restarted before cleanup job was dispatched',
+                                finished_at = ?, updated_at = ?
+                            WHERE job_id = ?
+                            """,
+                            (now, now, jid),
+                        )
+                        self._quarantine_board_locked(
+                            bid,
+                            error_code="server_restarted_before_dispatch",
+                            error_message="Server restarted before cleanup job was dispatched",
+                            now_s=now,
+                            close_reservation=True,
+                            set_reconciled_done=True,
+                        )
+                        if bid not in quarantined_boards:
+                            quarantined_boards.append(bid)
+                        failed_queued_cleanup.append(jid)
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE remote_jobs
+                            SET status = 'cancelled', error_code = 'server_restarted_before_dispatch',
+                                error_message = 'Server restarted before job was dispatched',
+                                finished_at = ?, updated_at = ?
+                            WHERE job_id = ?
+                            """,
+                            (now, now, jid),
+                        )
+                        cancelled_queued.append(jid)
+
+                # F6: also interrupt anomalous status='queued' rows that already have dispatched_at set.
+                inf_rows = self._conn.execute(
+                    f"""
+                    SELECT job_id, board_id, job_type, status FROM remote_jobs
+                    WHERE status IN ({inflight_sql}) OR (status = 'queued' AND dispatched_at IS NOT NULL)
                     """
-                    UPDATE remote_jobs
-                    SET status = 'interrupted', error_code = 'server_restarted_uncertain',
-                        error_message = 'Server restarted while job was dispatched or executing; state uncertain',
-                        finished_at = ?, updated_at = ?
-                    WHERE job_id = ?
-                    """,
-                    (now, now, jid),
-                )
-                if jt == JobType.PROGRAM.value:
+                ).fetchall()
+                for r in inf_rows:
+                    jid = str(r["job_id"])
+                    bid = str(r["board_id"])
+                    jt = str(r["job_type"] or JobType.PROGRAM.value)
+                    is_anom_q = str(r["status"]) == "queued"
+                    if is_anom_q:
+                        err_code = "server_restarted_anomalous_queued"
+                        err_msg = "Server restarted with anomalous queued job that already had dispatched_at set"
+                        anomalous_queued.append(jid)
+                    elif jt == JobType.CLEANUP.value:
+                        err_code = "server_restarted_during_cleanup"
+                        err_msg = "Server restarted while job was dispatched or executing; state uncertain"
+                    else:
+                        err_code = "server_restarted_uncertain"
+                        err_msg = "Server restarted while job was dispatched or executing; state uncertain"
+                    self._conn.execute(
+                        """
+                        UPDATE remote_jobs
+                        SET status = 'interrupted', error_code = ?,
+                            error_message = ?,
+                            finished_at = ?, updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (err_code, err_msg, now, now, jid),
+                    )
+                    if jt == JobType.PROGRAM.value:
+                        self._conn.execute(
+                            "UPDATE boards SET programming_state = 'idle', updated_at = ? WHERE board_id = ?",
+                            (now, bid),
+                        )
+                        brow = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (bid,)).fetchone()
+                        rel_wait = self._conn.execute(
+                            "SELECT 1 FROM reservations WHERE board_id = ? AND status = 'releasing' AND pending_cleanup_after_job = 1",
+                            (bid,),
+                        ).fetchone()
+                        if brow is not None and (self._is_spi_flash_board_locked(brow) or rel_wait is not None):
+                            self._quarantine_board_locked(
+                                bid,
+                                error_code=err_code,
+                                error_message="Server restarted during non-volatile or deferred-cleanup programming job",
+                                now_s=now,
+                                close_reservation=True,
+                                set_reconciled_done=True,
+                            )
+                            if bid not in quarantined_boards:
+                                quarantined_boards.append(bid)
+                        elif brow is not None and str(brow["cleanup_state"] or "").lower() not in (
+                            CleanupState.QUARANTINED.value,
+                            CleanupState.CLEANUP_FAILED.value,
+                        ) and not bool(brow["maintenance_mode"]):
+                            self._mark_recovery_blocked_locked(
+                                bid,
+                                reason="Server restarted while programming job execution was uncertain",
+                                now_s=now,
+                                set_done=False,
+                            )
+                            if bid not in recovery_blocked_boards:
+                                recovery_blocked_boards.append(bid)
+                    else:
+                        self._quarantine_board_locked(
+                            bid,
+                            error_code=err_code,
+                            error_message="Server restarted while cleanup job was dispatched or executing",
+                            now_s=now,
+                            close_reservation=True,
+                            set_reconciled_done=True,
+                        )
+                        if bid not in quarantined_boards:
+                            quarantined_boards.append(bid)
+                    interrupted_jobs.append(jid)
+
+                # F6: clear and fail-close orphaned boards left with programming_state='programming'.
+                orphan_rows = self._conn.execute(
+                    "SELECT * FROM boards WHERE programming_state = 'programming'"
+                ).fetchall()
+                for ob in orphan_rows:
+                    bid = str(ob["board_id"])
                     self._conn.execute(
                         "UPDATE boards SET programming_state = 'idle', updated_at = ? WHERE board_id = ?",
-                        (now, r["board_id"]),
+                        (now, bid),
                     )
-                interrupted_jobs.append(jid)
-            self._conn.commit()
+                    rel_wait = self._conn.execute(
+                        "SELECT 1 FROM reservations WHERE board_id = ? AND status = 'releasing' AND pending_cleanup_after_job = 1",
+                        (bid,),
+                    ).fetchone()
+                    if self._is_spi_flash_board_locked(ob) or rel_wait is not None:
+                        self._quarantine_board_locked(
+                            bid,
+                            error_code="server_restarted_orphan_programming",
+                            error_message="Server restarted with orphaned programming_state='programming'",
+                            now_s=now,
+                            close_reservation=True,
+                            set_reconciled_done=True,
+                        )
+                        if bid not in quarantined_boards:
+                            quarantined_boards.append(bid)
+                    elif str(ob["cleanup_state"] or "").lower() not in (
+                        CleanupState.QUARANTINED.value,
+                        CleanupState.CLEANUP_FAILED.value,
+                    ) and not bool(ob["maintenance_mode"]):
+                        self._mark_recovery_blocked_locked(
+                            bid,
+                            reason="Server restarted with orphaned programming_state='programming'",
+                            now_s=now,
+                            set_done=False,
+                        )
+                        if bid not in recovery_blocked_boards:
+                            recovery_blocked_boards.append(bid)
+                    orphan_programming_boards.append(bid)
+
+                # Settle any remaining releasing reservations waiting on vanished/terminal jobs.
+                stale_rel = self._conn.execute(
+                    "SELECT board_id FROM reservations WHERE status = 'releasing' AND pending_cleanup_after_job = 1"
+                ).fetchall()
+                for sr in stale_rel:
+                    bid = str(sr["board_id"])
+                    self._quarantine_board_locked(
+                        bid,
+                        error_code="server_restarted_releasing",
+                        error_message="Server restarted while reservation awaited deferred cleanup",
+                        now_s=now,
+                        close_reservation=True,
+                        set_reconciled_done=True,
+                    )
+                    if bid not in quarantined_boards:
+                        quarantined_boards.append(bid)
+
+                # Immediate settlement of quarantined, failed, and maintenance-locked boards;
+                # only eligible boards enter reconciliation_state='pending'.
+                all_boards = self._conn.execute(
+                    "SELECT board_id, cleanup_state, maintenance_mode FROM boards"
+                ).fetchall()
+                for br in all_boards:
+                    bid = str(br["board_id"])
+                    cs = str(br["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                    mm = bool(br["maintenance_mode"])
+                    if cs in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value) or mm or bid in quarantined_boards:
+                        self._conn.execute(
+                            "UPDATE boards SET reconciliation_state = 'done', updated_at = ? WHERE board_id = ?",
+                            (now, bid),
+                        )
+                        done_boards.append(bid)
+                    else:
+                        self._conn.execute(
+                            "UPDATE boards SET reconciliation_state = 'pending', updated_at = ? WHERE board_id = ?",
+                            (now, bid),
+                        )
+                        pending_boards.append(bid)
+
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
         for jid in interrupted_jobs:
             self.record_job_event(jid, "system", "interrupted", "Server restarted while job execution was uncertain")
+            self.audit("system", "startup-recovery", "job_interrupted", "error", resource_type="job", resource_id=jid, details={"reason": "server_restarted"})
+        for jid in anomalous_queued:
+            self.audit("system", "startup-recovery", "job_anomalous_queued_interrupted", "error", resource_type="job", resource_id=jid)
+        for bid in orphan_programming_boards:
+            self.audit("system", "startup-recovery", "orphan_programming_state_recovered", "warn", resource_type="board", resource_id=bid)
+        for bid in quarantined_boards:
+            self.audit("system", "startup-recovery", "board_quarantined_on_startup", "error", resource_type="board", resource_id=bid)
+        for bid in recovery_blocked_boards:
+            self.audit("system", "startup-recovery", "board_marked_recovery_blocked", "warn", resource_type="board", resource_id=bid, details={"phase": "startup_recovery"})
         self.audit(
             "system",
             "startup-recovery",
@@ -4144,21 +4712,139 @@ class CentralStore:
             details={
                 "cancelled_queued": len(cancelled_queued),
                 "failed_queued_cleanup": len(failed_queued_cleanup),
+                "anomalous_queued": len(anomalous_queued),
+                "orphan_programming_boards": len(orphan_programming_boards),
                 "interrupted": len(interrupted_jobs),
+                "quarantined_boards": len(quarantined_boards),
+                "pending_boards": len(pending_boards),
+                "done_boards": len(done_boards),
             },
         )
         return {
             "cancelled_queued": cancelled_queued,
             "failed_queued_cleanup": failed_queued_cleanup,
+            "anomalous_queued": anomalous_queued,
+            "orphan_programming_boards": orphan_programming_boards,
             "interrupted": interrupted_jobs,
+            "quarantined_boards": quarantined_boards,
+            "pending_boards": pending_boards,
+            "done_boards": done_boards,
         }
+
+    def count_pending_reconciliation_boards(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM boards WHERE reconciliation_state = 'pending'"
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def reconcile_boards_for_gateway_p23a(self, gateway_id: str) -> Dict[str, object]:
+        """P2.3a idempotent CAS board settlement on gateway register.
+
+        Never preserves clean state in P2.3a (gateway continuity mirror is P2.3b).
+        """
+        now_s = _iso(_now_dt())
+        results: Dict[str, str] = {}
+        blocked_ids: List[str] = []
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT board_id, cleanup_state, maintenance_mode
+                    FROM boards
+                    WHERE gateway_id = ? AND reconciliation_state = 'pending'
+                    """,
+                    (gateway_id,),
+                ).fetchall()
+                for br in rows:
+                    bid = str(br["board_id"])
+                    cs = str(br["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                    mm = bool(br["maintenance_mode"])
+                    if cs in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value) or mm:
+                        self._conn.execute(
+                            "UPDATE boards SET reconciliation_state = 'done', updated_at = ? WHERE board_id = ? AND reconciliation_state = 'pending'",
+                            (now_s, bid),
+                        )
+                        results[bid] = "quarantined" if cs in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value) else "maintenance"
+                    else:
+                        self._mark_recovery_blocked_locked(
+                            bid,
+                            reason="Server restarted; continuity evidence requires P2.3b verification",
+                            now_s=now_s,
+                            set_done=True,
+                        )
+                        results[bid] = "marked_dirty"
+                        blocked_ids.append(bid)
+                if rows:
+                    self._conn.commit()
+                rem_row = self._conn.execute(
+                    "SELECT COUNT(*) FROM boards WHERE reconciliation_state = 'pending'"
+                ).fetchone()
+                pending_remaining = int(rem_row[0]) if rem_row else 0
+            except Exception:
+                self._conn.rollback()
+                raise
+        for bid in blocked_ids:
+            self.audit("system", "startup-recovery", "board_marked_recovery_blocked", "warn", resource_type="board", resource_id=bid, details={"phase": "gateway_register_p23a", "gateway_id": gateway_id})
+        return {"results": results, "pending_remaining": pending_remaining}
+
+    def finalize_timed_out_reconciliation(self) -> Dict[str, object]:
+        """Atomically settle all remaining ``pending`` boards to recovery-blocked UNKNOWN_DIRTY at timeout."""
+        now_s = _iso(_now_dt())
+        timed_out_boards: List[str] = []
+        preserved_locked: List[str] = []
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT board_id, cleanup_state, maintenance_mode FROM boards WHERE reconciliation_state = 'pending'"
+                ).fetchall()
+                for br in rows:
+                    bid = str(br["board_id"])
+                    cs = str(br["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                    mm = bool(br["maintenance_mode"])
+                    if cs in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value) or mm:
+                        self._conn.execute(
+                            "UPDATE boards SET reconciliation_state = 'done', updated_at = ? WHERE board_id = ? AND reconciliation_state = 'pending'",
+                            (now_s, bid),
+                        )
+                        preserved_locked.append(bid)
+                    else:
+                        self._mark_recovery_blocked_locked(
+                            bid,
+                            reason="Startup reconciliation timed out; board marked recovery-blocked",
+                            now_s=now_s,
+                            set_done=True,
+                        )
+                        timed_out_boards.append(bid)
+                if rows:
+                    self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        if timed_out_boards or preserved_locked:
+            self.audit(
+                "system",
+                "startup-recovery",
+                "startup_reconciliation_timeout",
+                "warn",
+                details={"timed_out_boards": timed_out_boards, "preserved_locked": preserved_locked},
+            )
+        return {"timed_out_boards": timed_out_boards, "preserved_locked": preserved_locked}
 
     def list_safe_queued_jobs_for_gateway(self, gateway_id: str) -> List[Dict[str, object]]:
         """Return ONLY provably-unsent ``queued`` jobs safe to dispatch on gateway reconnect."""
         with self._lock:
+            pend = self._conn.execute(
+                "SELECT 1 FROM boards WHERE reconciliation_state = 'pending' LIMIT 1"
+            ).fetchone()
+            if pend is not None:
+                return []
             rows = self._conn.execute(
                 """
-                SELECT j.*, b.cleanup_cycle_id AS board_cycle_id, b.cleanup_state AS board_cleanup_state
+                SELECT j.*, b.cleanup_cycle_id AS board_cycle_id,
+                       b.cleanup_state AS board_cleanup_state,
+                       b.recovery_blocked AS board_recovery_blocked,
+                       b.reconciliation_state AS board_reconciliation_state
                 FROM remote_jobs j
                 JOIN boards b ON b.board_id = j.board_id
                 WHERE j.gateway_id = ?
@@ -4172,13 +4858,17 @@ class CentralStore:
         for r in rows:
             jt = str(r["job_type"] or JobType.PROGRAM.value)
             b_state = str(r["board_cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+            b_rec = str(r["board_reconciliation_state"] or "done").strip().lower()
+            b_blk = bool(r["board_recovery_blocked"])
+            if b_rec == "pending":
+                continue
             if jt == JobType.CLEANUP.value:
                 j_cyc = str(r["cleanup_cycle_id"] or "").strip()
                 b_cyc = str(r["board_cycle_id"] or "").strip()
                 if not j_cyc or not b_cyc or j_cyc != b_cyc or b_state != CleanupState.RELEASE_REQUESTED.value:
                     continue
             else:
-                if b_state in (
+                if b_blk or b_state in (
                     CleanupState.RELEASE_REQUESTED.value,
                     CleanupState.CLEANING.value,
                     CleanupState.VERIFYING_CLEAN.value,
@@ -4245,6 +4935,39 @@ class CentralStore:
                 return "cleanup_cycle_mismatch"
         return None
 
+    def job_terminal_status_and_metadata(
+        self,
+        gateway_id: str,
+        job_id: str,
+        *,
+        idempotency_key: Optional[str] = None,
+        board_id: Optional[str] = None,
+        cleanup_cycle_id: Optional[str] = None,
+        expected_job_type: Optional[str] = None,
+    ) -> Tuple[bool, bool, Optional[str]]:
+        """Return ``(is_terminal_owned, metadata_matches, stored_status)`` for strict ``job_result_ack`` checks (F10)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT gateway_id, board_id, job_type, status, idempotency_key, cleanup_cycle_id FROM remote_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None or str(row["gateway_id"]) != str(gateway_id):
+                return False, False, None
+            jt = str(row["job_type"] or JobType.PROGRAM.value)
+            stored_st = str(row["status"])
+            term = is_terminal_job_status(jt, stored_st)
+            req_id = (jt == JobType.CLEANUP.value) or self._gateway_supports_idempotency(gateway_id)
+            err = self._validate_job_metadata(
+                row,
+                gateway_id=gateway_id,
+                idempotency_key=idempotency_key,
+                board_id=board_id,
+                cleanup_cycle_id=cleanup_cycle_id,
+                expected_job_type=expected_job_type,
+                require_identity=req_id,
+            )
+            return term, (err is None), stored_st
+
     def job_matches_immutable_metadata(
         self,
         gateway_id: str,
@@ -4256,26 +4979,15 @@ class CentralStore:
         expected_job_type: Optional[str] = None,
     ) -> Tuple[bool, bool]:
         """Return ``(is_terminal_owned, metadata_matches)`` for strict ``job_result_ack`` checks."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT gateway_id, board_id, job_type, status, idempotency_key, cleanup_cycle_id FROM remote_jobs WHERE job_id = ?",
-                (job_id,),
-            ).fetchone()
-            if row is None or str(row["gateway_id"]) != str(gateway_id):
-                return False, False
-            jt = str(row["job_type"] or JobType.PROGRAM.value)
-            term = is_terminal_job_status(jt, row["status"])
-            req_id = (jt == JobType.CLEANUP.value) or self._gateway_supports_idempotency(gateway_id)
-            err = self._validate_job_metadata(
-                row,
-                gateway_id=gateway_id,
-                idempotency_key=idempotency_key,
-                board_id=board_id,
-                cleanup_cycle_id=cleanup_cycle_id,
-                expected_job_type=expected_job_type,
-                require_identity=req_id,
-            )
-            return term, (err is None)
+        term, meta_ok, _ = self.job_terminal_status_and_metadata(
+            gateway_id,
+            job_id,
+            idempotency_key=idempotency_key,
+            board_id=board_id,
+            cleanup_cycle_id=cleanup_cycle_id,
+            expected_job_type=expected_job_type,
+        )
+        return term, meta_ok
 
     def reconcile_gateway_jobs(
         self,
@@ -4357,7 +5069,11 @@ class CentralStore:
             if applied:
                 replayed.append(jid)
             if jrow_after is not None and is_terminal_job_status(str(jrow_after["job_type"] or JobType.PROGRAM.value), jrow_after["status"]):
-                ack_job_ids.append(jid)
+                # F10: only ack when stored terminal outcome matches the reported status (do not ack rejected CLEANED as accepted).
+                if str(jrow_after["status"]) == raw_st:
+                    ack_job_ids.append(jid)
+                else:
+                    errors.append({"path": "unacked_results", "job_id": jid, "reason": "result_rejected_status_mismatch"})
 
         # 2. Mark jobs reported as interrupted during gateway restart (strict metadata check).
         for rec in recovered_jobs or []:
@@ -4504,11 +5220,14 @@ class CentralStore:
         p_cln: List[Dict[str, object]] = []
         p_can: List[Tuple[str, str]] = []
         stale_cycle_details: Optional[Dict[str, object]] = None
+        locked_board_details: Optional[Dict[str, object]] = None
+        missing_evidence_details: Optional[Dict[str, object]] = None
+        rejected_cleaned = False
         with self._lock:
             try:
                 row = self._conn.execute(
                     """
-                    SELECT gateway_id, board_id, job_type, status, idempotency_key, cleanup_cycle_id
+                    SELECT gateway_id, board_id, job_type, status, idempotency_key, cleanup_cycle_id, gateway_boot_id
                     FROM remote_jobs WHERE job_id = ?
                     """,
                     (job_id,),
@@ -4549,6 +5268,136 @@ class CentralStore:
                 if not is_valid_job_transition(jt, cur_st, target_status):
                     self.audit("gateway", gateway_id, "invalid_job_transition", "denied", resource_type="job", resource_id=job_id, details={"job_type": jt, "from": cur_st, "to": target_status})
                     return False
+
+                # F1 / F2 / F10: validate CLEANED cycle, quarantine/maintenance locks, and boot/identity evidence
+                # BEFORE persisting 'cleaned' or mutating the board row.
+                brow: Optional[sqlite3.Row] = None
+                same_cycle = False
+                cleaned_valid_boot: Optional[str] = None
+                cleaned_valid_ser: Optional[str] = None
+                cleaned_valid_path: Optional[str] = None
+                if jt == JobType.CLEANUP.value:
+                    brow = self._conn.execute(
+                        "SELECT cleanup_cycle_id, cleanup_state, maintenance_mode FROM boards WHERE board_id = ?",
+                        (row["board_id"],),
+                    ).fetchone()
+                    same_cycle = bool(
+                        brow is not None
+                        and str(brow["cleanup_cycle_id"] or "").strip()
+                        and str(brow["cleanup_cycle_id"] or "").strip() == str(row["cleanup_cycle_id"] or "").strip()
+                    )
+                    if target_status == CleanupJobStatus.CLEANED.value:
+                        if not same_cycle:
+                            rejected_cleaned = True
+                            target_status = CleanupJobStatus.FAILED.value
+                            error_code = "cleanup_cycle_mismatch"
+                            error_message = "Cleanup result rejected: cleanup_cycle_id does not match active board cycle"
+                            stale_cycle_details = {
+                                "board_id": row["board_id"],
+                                "job_cycle_id": row["cleanup_cycle_id"],
+                                "board_cycle_id": brow["cleanup_cycle_id"] if brow is not None else None,
+                                "status": CleanupJobStatus.CLEANED.value,
+                            }
+                        else:
+                            b_state_now = str(brow["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                            b_maint_now = bool(brow["maintenance_mode"])
+                            if b_state_now in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value) or b_maint_now:
+                                rejected_cleaned = True
+                                target_status = CleanupJobStatus.FAILED.value
+                                error_code = "cleanup_board_locked"
+                                error_message = "Cleanup result rejected: board is quarantined, cleanup-failed, or under maintenance"
+                                locked_board_details = {
+                                    "board_id": row["board_id"],
+                                    "cleanup_state": b_state_now,
+                                    "maintenance_mode": b_maint_now,
+                                }
+                            else:
+                                gw_row = self._conn.execute(
+                                    "SELECT active_boot_id FROM gateways WHERE gateway_id = ?",
+                                    (gateway_id,),
+                                ).fetchone()
+                                # S6: validate raw boot ID and identity inputs BEFORE any normalization.
+                                raw_gw_boot_val = gw_row["active_boot_id"] if gw_row is not None else None
+                                raw_job_boot_val = row["gateway_boot_id"]
+                                res_boot_val = result.get("gateway_boot_id") if isinstance(result, dict) else None
+                                gw_boot_ok = (
+                                    isinstance(raw_gw_boot_val, str)
+                                    and bool(raw_gw_boot_val)
+                                    and raw_gw_boot_val == raw_gw_boot_val.strip()
+                                    and not CTRL_CHARS_RE.search(raw_gw_boot_val)
+                                    and bool(SAFE_BOOT_ID_RE.match(raw_gw_boot_val))
+                                )
+                                job_boot_ok = (
+                                    isinstance(raw_job_boot_val, str)
+                                    and bool(raw_job_boot_val)
+                                    and raw_job_boot_val == raw_job_boot_val.strip()
+                                    and not CTRL_CHARS_RE.search(raw_job_boot_val)
+                                    and bool(SAFE_BOOT_ID_RE.match(raw_job_boot_val))
+                                )
+                                res_boot_ok = True
+                                if res_boot_val is not None:
+                                    res_boot_ok = (
+                                        isinstance(res_boot_val, str)
+                                        and bool(res_boot_val)
+                                        and res_boot_val == res_boot_val.strip()
+                                        and not CTRL_CHARS_RE.search(res_boot_val)
+                                        and bool(SAFE_BOOT_ID_RE.match(res_boot_val))
+                                        and res_boot_val == raw_job_boot_val
+                                    )
+                                boot_ok = bool(gw_boot_ok and job_boot_ok and raw_job_boot_val == raw_gw_boot_val and res_boot_ok)
+                                ident = result.get("board_identity") if isinstance(result, dict) else None
+                                raw_ser = ident.get("ftdi_serial") if isinstance(ident, dict) else None
+                                raw_path = ident.get("usb_path") if isinstance(ident, dict) else None
+
+                                def _valid_raw_id(val: object, max_len: int) -> Tuple[bool, str]:
+                                    if val is None or val == "":
+                                        return True, ""
+                                    if (
+                                        not isinstance(val, str)
+                                        or len(val) > max_len
+                                        or val != val.strip()
+                                        or CTRL_CHARS_RE.search(val)
+                                    ):
+                                        return False, ""
+                                    return True, val
+
+                                ser_valid, got_ser = _valid_raw_id(raw_ser, 128)
+                                path_valid, got_path = _valid_raw_id(raw_path, 256)
+                                ident_ok = bool(ser_valid and path_valid and (got_ser or got_path))
+                                slot_row = self._conn.execute(
+                                    "SELECT ftdi_serial, usb_path FROM physical_slots WHERE slot_id = ?",
+                                    (row["board_id"],),
+                                ).fetchone()
+                                pin_ok = True
+                                if slot_row is not None:
+                                    pin_ser = str(slot_row["ftdi_serial"] or "").strip()
+                                    pin_path = str(slot_row["usb_path"] or "").strip()
+                                    if pin_ser:
+                                        pin_ok = bool(got_ser and got_ser.lower() == pin_ser.lower())
+                                    elif pin_path:
+                                        pin_ok = bool(got_path and got_path.lower() == pin_path.lower())
+                                if boot_ok and ident_ok and pin_ok:
+                                    cleaned_valid_boot = str(raw_job_boot_val)
+                                    cleaned_valid_ser = got_ser or None
+                                    cleaned_valid_path = got_path or None
+                                else:
+                                    rejected_cleaned = True
+                                    target_status = CleanupJobStatus.FAILED.value
+                                    error_code = "cleanup_identity_invalid"
+                                    reason = (
+                                        "boot_id_invalid_or_stale"
+                                        if not boot_ok
+                                        else ("missing_board_identity" if not ident_ok else "pinned_identity_mismatch")
+                                    )
+                                    error_message = f"Cleanup completion rejected ({reason})"
+                                    missing_evidence_details = {
+                                        "board_id": row["board_id"],
+                                        "reason": reason,
+                                        "boot_ok": boot_ok,
+                                        "ident_ok": ident_ok,
+                                        "pin_ok": pin_ok,
+                                    }
+
                 terminal = is_terminal_job_status(jt, target_status)
                 mark_started = target_status in ("validating", "programming", "cleaning", "verifying_clean")
                 self._conn.execute(
@@ -4605,16 +5454,20 @@ class CentralStore:
                                 pending_cancels=p_can,
                             )
                 elif jt == JobType.CLEANUP.value:
-                    brow = self._conn.execute(
-                        "SELECT cleanup_cycle_id, cleanup_state FROM boards WHERE board_id = ?",
-                        (row["board_id"],),
-                    ).fetchone()
-                    same_cycle = bool(
-                        brow is not None
-                        and str(brow["cleanup_cycle_id"] or "").strip()
-                        and str(brow["cleanup_cycle_id"] or "").strip() == str(row["cleanup_cycle_id"] or "").strip()
-                    )
-                    if same_cycle:
+                    if missing_evidence_details is not None:
+                        # F1: fail closed — never set idle, never clear dirty_flag/recovery_blocked, never write last_clean_*,
+                        # never close the releasing reservation as cleaned. Quarantine board and rotate cycle.
+                        self._quarantine_board_locked(
+                            str(row["board_id"]),
+                            error_code="cleanup_identity_invalid",
+                            error_message=error_message or "Cleanup identity/boot validation failed",
+                            now_s=now,
+                            close_reservation=False,
+                        )
+                    elif locked_board_details is not None:
+                        # F2: leave quarantined/cleanup_failed/maintenance board and reservation untouched.
+                        pass
+                    elif same_cycle:
                         if target_status == CleanupJobStatus.CLEANING.value:
                             self._conn.execute(
                                 "UPDATE boards SET cleanup_state = ?, dirty_flag = 1, updated_at = ? WHERE board_id = ?",
@@ -4630,11 +5483,22 @@ class CentralStore:
                                 """
                                 UPDATE boards
                                 SET cleanup_state = ?, dirty_flag = 0, last_cleaned_at = ?,
-                                    last_cleanup_job_id = ?, cleanup_error_json = NULL,
-                                    updated_at = ?
+                                    last_cleanup_job_id = ?, last_clean_boot_id = ?,
+                                    last_clean_serial = ?, last_clean_usb_path = ?,
+                                    recovery_blocked = 0, recovery_reason = NULL,
+                                    cleanup_error_json = NULL, updated_at = ?
                                 WHERE board_id = ?
                                 """,
-                                (CleanupState.IDLE.value, now, job_id, now, row["board_id"]),
+                                (
+                                    CleanupState.IDLE.value,
+                                    now,
+                                    job_id,
+                                    cleaned_valid_boot,
+                                    cleaned_valid_ser,
+                                    cleaned_valid_path,
+                                    now,
+                                    row["board_id"],
+                                ),
                             )
                             self._close_releasing_reservation_locked(str(row["board_id"]), now)
                         elif target_status in (
@@ -4650,7 +5514,7 @@ class CentralStore:
                                 now_s=now,
                                 close_reservation=True,
                             )
-                    else:
+                    elif stale_cycle_details is None:
                         stale_cycle_details = {
                             "board_id": row["board_id"],
                             "job_cycle_id": row["cleanup_cycle_id"],
@@ -4664,13 +5528,17 @@ class CentralStore:
                 raise
         if stale_cycle_details is not None:
             self.audit("gateway", gateway_id, "cleanup_cycle_mismatch_ignored", "denied", resource_type="job", resource_id=job_id, details=stale_cycle_details)
+        if locked_board_details is not None:
+            self.audit("gateway", gateway_id, "cleanup_rejected_board_locked", "denied", resource_type="job", resource_id=job_id, details=locked_board_details)
+        if missing_evidence_details is not None:
+            self.audit("gateway", gateway_id, "cleanup_missing_identity_evidence", "denied", resource_type="job", resource_id=job_id, details=missing_evidence_details)
         ev_msg = _strip_ctrl(note, 300) if note else (
             f"Completed with status '{target_status}'" + (f" ({error_code})" if error_code else "") if terminal else f"Transitioned to {target_status}"
         )
         self.record_job_event(job_id, "gateway", target_status, ev_msg)
         if terminal:
             self.audit("gateway", gateway_id, "job_complete", target_status, resource_type="job", resource_id=job_id)
-        return True
+        return not rejected_cleaned
 
     # ---- Projects Metadata (Milestone 12 - no synthesis on server) ----
     def create_project(

@@ -198,17 +198,7 @@ class TestM24P21SafetyHardening(unittest.TestCase):
             client.stop(timeout=1.0)
 
     def test_4_5_server_crash_after_dispatched_and_queue_full(self) -> None:
-        # 4. Simulated crash after mark_job_dispatched() before outbox enqueue -> interrupted on startup recovery.
-        j_crash = self._new_prog("srv-crash-1")
-        tx = self.store.mark_job_dispatched("srv-crash-1", "gw-1", gateway_boot_id="boot-1")
-        self.assertTrue(tx["transitioned"])
-        self.assertEqual(self.outbox.qsize(), 0)
-        rec = self.store.recover_interrupted_jobs_on_startup()
-        self.assertIn("srv-crash-1", rec["interrupted"])
-        self.assertEqual(self.store.get_remote_job("srv-crash-1", viewer=self.user)["error_code"], "server_restarted_uncertain")
-        self.assertEqual(self.store.list_safe_queued_jobs_for_gateway("gw-1"), [])
-
-        # 5. Full outbox -> interrupted with dispatch_enqueue_failed.
+        # 5. Full outbox -> interrupted with dispatch_enqueue_failed (run before simulated startup crash).
         full_q: "queue.Queue[Dict[str, object]]" = queue.Queue(maxsize=1)
         full_q.put_nowait({"type": "heartbeat_ack"})
         with self.server._gw_lock:
@@ -218,6 +208,18 @@ class TestM24P21SafetyHardening(unittest.TestCase):
         row_full = self.store.get_remote_job("srv-full-1", viewer=self.user)
         self.assertEqual(row_full["status"], "interrupted")
         self.assertEqual(row_full["error_code"], "dispatch_enqueue_failed")
+
+        # 4. Simulated crash after mark_job_dispatched() before outbox enqueue -> interrupted on startup recovery.
+        with self.server._gw_lock:
+            self.server.gateway_outboxes["gw-1"] = self.outbox
+        j_crash = self._new_prog("srv-crash-1")
+        tx = self.store.mark_job_dispatched("srv-crash-1", "gw-1", gateway_boot_id="boot-1")
+        self.assertTrue(tx["transitioned"])
+        self.assertEqual(self.outbox.qsize(), 0)
+        rec = self.store.recover_interrupted_jobs_on_startup()
+        self.assertIn("srv-crash-1", rec["interrupted"])
+        self.assertEqual(self.store.get_remote_job("srv-crash-1", viewer=self.user)["error_code"], "server_restarted_uncertain")
+        self.assertEqual(self.store.list_safe_queued_jobs_for_gateway("gw-1"), [])
 
     def test_6_gateway_intake_failure_after_ack_never_sticks_acknowledged(self) -> None:
         client = self._client()

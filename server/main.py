@@ -190,7 +190,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bitstream_retention_hours=max(0.0, args.bitstream_retention_hours),
         bitstream_max_bytes_quota=max_quota,
         upload_temp_max_age_seconds=max(0.0, args.upload_temp_max_age_seconds),
+        startup_reconciling=True,
     )
+    try:
+        server.begin_startup_reconciliation()
+    except Exception as exc:
+        print(f"Error: startup reconciliation failed ({type(exc).__name__}: {exc}); aborting startup.", file=sys.stderr)
+        server.server_close()
+        store.close()
+        return 1
 
     def _on_signal(_signum, _frame) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()

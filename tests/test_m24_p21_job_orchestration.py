@@ -281,7 +281,7 @@ class TestM24P21JobOrchestration(unittest.TestCase):
                 "gw-1", "c-norm-1", status="cleaned",
                 idempotency_key=str(cj["idempotency_key"]), board_id="pynq_z2",
                 cleanup_cycle_id=cid, expected_job_type="cleanup",
-                result={"status": "cleaned", "verification": {"verified": True}},
+                result={"status": "cleaned", "gateway_boot_id": "boot-1", "verification": {"verified": True}, "board_identity": {"usb_path": "pci-0000:00:14.0-usb-0:1.1"}},
             )
         )
         self.assertEqual(self.store.get_remote_job("c-norm-1", viewer=self.user)["status"], "cleaned")

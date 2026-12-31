@@ -209,7 +209,7 @@ class TestM24P22CleanupLifecycle(unittest.TestCase):
                 board_id=bid,
                 cleanup_cycle_id=cid,
                 expected_job_type="cleanup",
-                result={"status": "cleaned", "verification": {"verified": verified}},
+                result={"status": "cleaned", "gateway_boot_id": "boot-p22", "verification": {"verified": verified}, "board_identity": {"usb_path": "pci-0000:00:14.0-usb-0:1.1"}},
             )
         return self.store.update_job_from_gateway(
             "gw-1",
@@ -414,14 +414,14 @@ class TestM24P22CleanupLifecycle(unittest.TestCase):
         self.assertTrue(
             self.store.update_job_from_gateway(
                 "gw-1", jid, status="cleaned", idempotency_key=ikey, board_id="pynq_z2", cleanup_cycle_id=cid,
-                expected_job_type="cleanup", result={"status": "cleaned", "verification": {"verified": True}},
+                expected_job_type="cleanup", result={"status": "cleaned", "gateway_boot_id": "boot-p22", "verification": {"verified": True}, "board_identity": {"usb_path": "pci-0000:00:14.0-usb-0:1.1"}},
             )
         )
         # Duplicate cleanup result is strictly idempotent.
         self.assertFalse(
             self.store.update_job_from_gateway(
                 "gw-1", jid, status="cleaned", idempotency_key=ikey, board_id="pynq_z2", cleanup_cycle_id=cid,
-                expected_job_type="cleanup", result={"status": "cleaned", "verification": {"verified": True}},
+                expected_job_type="cleanup", result={"status": "cleaned", "gateway_boot_id": "boot-p22", "verification": {"verified": True}, "board_identity": {"usb_path": "pci-0000:00:14.0-usb-0:1.1"}},
             )
         )
 
@@ -862,20 +862,31 @@ class TestM24P22CleanupLifecycle(unittest.TestCase):
             old_ts,
         )
 
-        # Maintenance lock preservation: CLEANED must NOT clear an explicit admin maintenance hold.
+        # Maintenance lock preservation (F2): CLEANED MUST be rejected while explicit admin maintenance hold is active.
         self._seed_verified_clean("lattice_ecp5_versa_01")
         self.store.reserve_board("lattice_ecp5_versa_01", self.user1)
         self._complete_prog(self._new_prog(self.user1, "mlock-p", board_id="lattice_ecp5_versa_01", part="LFE5UM5G-45F"))
         cln_m = self.store.release_board_with_cleanup("lattice_ecp5_versa_01", self.user1)["cleanup_job"]
         self.store.set_board_maintenance(self.admin, "lattice_ecp5_versa_01", enabled=True, note="Admin hold")
-        self.assertTrue(self._run_cleanup_to_status(cln_m, final_status="cleaned", verified=True))  # type: ignore[arg-type]
+        self.assertFalse(self._run_cleanup_to_status(cln_m, final_status="cleaned", verified=True))  # type: ignore[arg-type]
         bm = self.store.get_board("lattice_ecp5_versa_01")
         self.assertTrue(bm["maintenance_mode"])
+        self.assertTrue(bm["dirty_flag"])
         self.assertEqual(bm["maintenance_note"], "Admin hold")
         self.assertEqual(bm["display_status"], "MAINTENANCE")
+        self.assertEqual(self.store.get_remote_job(str(cln_m["job_id"]), viewer=self.admin)["error_code"], "cleanup_board_locked")  # type: ignore[index]
 
-        # L3 + stale cycle rejection: rotated cleanup_cycle_id leaves dirty_flag=1 and logs audit event.
+        # L3 + F10 stale cycle rejection: rotated cleanup_cycle_id rejects CLEANED (returns False, status='failed') and logs audit event.
         self.store.set_board_maintenance(self.admin, "lattice_ecp5_versa_01", enabled=False)
+        bm_after = self.store.get_board("lattice_ecp5_versa_01")
+        self.assertTrue(bm_after["dirty_flag"])
+        self.assertTrue(bm_after["recovery_blocked"])
+        self.assertEqual(bm_after["cleanup_state"], "unknown_dirty")
+        with self.store._lock:
+            self.store._conn.execute("UPDATE reservations SET status='released' WHERE board_id='lattice_ecp5_versa_01' AND status='releasing'")
+            self.store._conn.execute("UPDATE boards SET recovery_blocked=0, recovery_reason=NULL WHERE board_id='lattice_ecp5_versa_01'")
+            self.store._conn.commit()
+        self._seed_verified_clean("lattice_ecp5_versa_01")
         self.store.reserve_board("lattice_ecp5_versa_01", self.user1)
         self._complete_prog(self._new_prog(self.user1, "stcyc-p", board_id="lattice_ecp5_versa_01", part="LFE5UM5G-45F"))
         cln_old = self.store.release_board_with_cleanup("lattice_ecp5_versa_01", self.user1)["cleanup_job"]
@@ -887,13 +898,15 @@ class TestM24P22CleanupLifecycle(unittest.TestCase):
         self.assertTrue(self.store.update_job_from_gateway("gw-1", jid_old, status="cleaning", idempotency_key=ikey_old, board_id="lattice_ecp5_versa_01", cleanup_cycle_id=cid_old, expected_job_type="cleanup"))
         self.assertTrue(self.store.update_job_from_gateway("gw-1", jid_old, status="verifying_clean", idempotency_key=ikey_old, board_id="lattice_ecp5_versa_01", cleanup_cycle_id=cid_old, expected_job_type="cleanup"))
         self.store.mark_board_dirty("lattice_ecp5_versa_01", reason="rotated_cycle")
-        self.assertTrue(
+        self.assertFalse(
             self.store.update_job_from_gateway(
                 "gw-1", jid_old, status="cleaned", idempotency_key=ikey_old, board_id="lattice_ecp5_versa_01",
-                cleanup_cycle_id=cid_old, expected_job_type="cleanup", result={"status": "cleaned", "verification": {"verified": True}},
+                cleanup_cycle_id=cid_old, expected_job_type="cleanup", result={"status": "cleaned", "gateway_boot_id": "boot-p22", "verification": {"verified": True}, "board_identity": {"usb_path": "pci-0000:00:14.0-usb-0:1.1"}},
             )
         )
         self.assertTrue(self.store.get_board("lattice_ecp5_versa_01")["dirty_flag"])
+        self.assertEqual(self.store.get_remote_job(jid_old, viewer=self.admin)["status"], "failed")
+        self.assertEqual(self.store.get_remote_job(jid_old, viewer=self.admin)["error_code"], "cleanup_cycle_mismatch")
         aud = self.store._conn.execute(
             "SELECT action FROM audit_log WHERE action = 'cleanup_cycle_mismatch_ignored' AND resource_id = ?",
             (jid_old,),
