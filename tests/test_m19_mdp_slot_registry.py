@@ -964,6 +964,190 @@ class TestM19MdpSlotRegistry(unittest.TestCase):
         finally:
             bm.close()
 
+    def test_m22_simultaneous_swap_of_two_serialized_boards(self) -> None:
+        """M22: swapping MDP02RGB and MDP03DSP between USB ports preserves true slot identity."""
+        slots = [
+            {
+                "slot_id": "mdp-02",
+                "display_name": "MDP-02",
+                "board_family": "lattice_ice40up5k_mdp",
+                "configuration_profile": "mdp_u3_rgb_led",
+                "ftdi_serial": "MDP02RGB",
+                "usb_path": "pci-0000:00:14.0-usb-0:8.1",
+                "enabled": True,
+                "configuration_verified": False,
+            },
+            {
+                "slot_id": "mdp-03",
+                "display_name": "MDP-03",
+                "board_family": "lattice_ice40up5k_mdp",
+                "configuration_profile": "mdp_u1_display",
+                "ftdi_serial": "MDP03DSP",
+                "usb_path": "pci-0000:00:14.0-usb-0:10.1",
+                "enabled": True,
+                "configuration_verified": True,
+            },
+        ]
+        # Physically swapped: MDP02RGB now on 0:10.1, MDP03DSP now on 0:8.1.
+        swapped = [
+            _mdp_dev("001:050", "pci-0000:00:14.0-usb-0:10.1", "MDP02RGB"),
+            _mdp_dev("001:051", "pci-0000:00:14.0-usb-0:8.1", "MDP03DSP"),
+        ]
+        bm = BoardManager(
+            config=self.cfg,
+            hardware_scanner=_scan_from_devs(lambda: swapped),
+            usb_detector=lambda: {"detected": True, "devices": list(swapped)},
+        )
+        try:
+            bm.apply_slot_registry(slots)
+            bm.discover_usb_boards()
+            self.assertEqual(bm.get_unassigned_devices(), [])
+            s2 = bm.refresh_hardware("mdp-02")
+            s3 = bm.refresh_hardware("mdp-03")
+            self.assertEqual(s2["availability"], "available")
+            self.assertEqual(s2["last_seen_busdev"], "001:050")
+            self.assertEqual(s2["last_seen_usb_path"], "pci-0000:00:14.0-usb-0:10.1")
+            self.assertEqual(s2["usb_identity"]["ftdi_serial"], "MDP02RGB")
+            self.assertEqual(s3["availability"], "available")
+            self.assertEqual(s3["last_seen_busdev"], "001:051")
+            self.assertEqual(s3["last_seen_usb_path"], "pci-0000:00:14.0-usb-0:8.1")
+            self.assertEqual(s3["usb_identity"]["ftdi_serial"], "MDP03DSP")
+
+            called = []
+            prog = FPGAProgrammer(
+                config=self.cfg,
+                hardware_scanner=_scan_from_devs(lambda: swapped),
+                command_runner=lambda cmd, _t: (called.append(list(cmd)), CommandResult(0, "Bye.\n", ""))[1],
+                executable_finder=lambda name: f"/mock/{name}",
+                board_resolver=lambda bid: bm.inventory.get(bid),
+            )
+            u3_bin = REPO_ROOT / "projects" / "ice40up5k_mdp_blink" / "u3_led_blink.bin"
+            u3_sha = hashlib.sha256(u3_bin.read_bytes()).hexdigest()
+            u1_bin = REPO_ROOT / "projects" / "ice40up5k_mdp_blink" / "u1_dsi_hello.bin"
+            u1_sha = hashlib.sha256(u1_bin.read_bytes()).hexdigest()
+
+            r2 = prog.program(ProgrammingRequest(board_id="mdp-02", bitstream_path=str(u3_bin), expected_sha256=u3_sha, job_id="m22-swap-2"))
+            r3 = prog.program(ProgrammingRequest(board_id="mdp-03", bitstream_path=str(u1_bin), expected_sha256=u1_sha, job_id="m22-swap-3"))
+            self.assertEqual(r2["status"], "programmed")
+            self.assertEqual(r3["status"], "programmed")
+            self.assertEqual(called[0], ["/mock/iceprog", "-d", "s:0x0403:0x6010:MDP02RGB", "-I", "A", "-S", str(u3_bin)])
+            self.assertEqual(called[1], ["/mock/iceprog", "-d", "s:0x0403:0x6010:MDP03DSP", "-I", "A", "-S", str(u1_bin)])
+        finally:
+            bm.close()
+
+    def test_m22_conflicting_ftdi_serial_and_usb_path_mappings(self) -> None:
+        """M22: serial wins over stale usb_path; conflicting explicit overrides fail closed."""
+        slots = [
+            {
+                "slot_id": "mdp-02",
+                "display_name": "MDP-02",
+                "board_family": "lattice_ice40up5k_mdp",
+                "configuration_profile": "mdp_u3_rgb_led",
+                "ftdi_serial": "MDP02RGB",
+                "usb_path": "pci-0000:00:14.0-usb-0:8.1",
+                "enabled": True,
+                "configuration_verified": False,
+            },
+        ]
+        devs = [
+            _mdp_dev("001:060", "pci-0000:00:14.0-usb-0:10.1", "MDP02RGB"),
+            _mdp_dev("001:061", "pci-0000:00:14.0-usb-0:8.1", "MDP99OTH"),
+        ]
+        bm = BoardManager(
+            config=self.cfg,
+            hardware_scanner=_scan_from_devs(lambda: devs),
+            usb_detector=lambda: {"detected": True, "devices": list(devs)},
+        )
+        try:
+            bm.apply_slot_registry(slots)
+            bm.discover_usb_boards()
+            s2 = bm.refresh_hardware("mdp-02")
+            self.assertEqual(s2["availability"], "available")
+            self.assertEqual(s2["last_seen_busdev"], "001:060")
+            self.assertEqual(s2["usb_identity"]["ftdi_serial"], "MDP02RGB")
+
+            # Unknown device occupying mdp-02's old usb_path must stay unassigned (never stolen).
+            un = bm.get_unassigned_devices()
+            self.assertEqual(len(un), 1)
+            self.assertEqual(un[0]["ftdi_serial"], "MDP99OTH")
+            self.assertEqual(un[0]["reason"], "unregistered_serial")
+
+            called = []
+            prog = FPGAProgrammer(
+                config=self.cfg,
+                hardware_scanner=_scan_from_devs(lambda: devs),
+                command_runner=lambda cmd, _t: (called.append(list(cmd)), CommandResult(0, "Bye.\n", ""))[1],
+                executable_finder=lambda name: f"/mock/{name}",
+                board_resolver=lambda bid: bm.inventory.get(bid),
+            )
+            u3_bin = REPO_ROOT / "projects" / "ice40up5k_mdp_blink" / "u3_led_blink.bin"
+            u3_sha = hashlib.sha256(u3_bin.read_bytes()).hexdigest()
+
+            # Explicit conflicting serial override rejected.
+            r_bad_ser = prog.program(ProgrammingRequest(
+                board_id="mdp-02", bitstream_path=str(u3_bin), expected_sha256=u3_sha,
+                ftdi_serial="MDP99OTH", job_id="m22-conf-ser",
+            ))
+            self.assertEqual(r_bad_ser["status"], "failed")
+            self.assertEqual(r_bad_ser["error"]["code"], "invalid_usb_selector")
+
+            # Explicit conflicting usb_path pointing at MDP99OTH's port must fail closed.
+            r_bad_path = prog.program(ProgrammingRequest(
+                board_id="mdp-02", bitstream_path=str(u3_bin), expected_sha256=u3_sha,
+                usb_path="pci-0000:00:14.0-usb-0:8.1", job_id="m22-conf-path",
+            ))
+            self.assertEqual(r_bad_path["status"], "failed")
+            self.assertEqual(r_bad_path["error"]["code"], "usb_mismatch")
+            self.assertEqual(called, [])
+        finally:
+            bm.close()
+
+    def test_m22_mdp01_remains_disabled_with_unique_serial(self) -> None:
+        """M22: recognizing MDP01SPI on any port must never enable programming for mdp-01."""
+        live = [_mdp_dev("001:070", "pci-0000:00:14.0-usb-0:9.4", "MDP01SPI")]
+        bm = BoardManager(
+            config=self.cfg,
+            hardware_scanner=_scan_from_devs(lambda: live),
+            usb_detector=lambda: {"detected": True, "devices": list(live)},
+        )
+        try:
+            for enabled_flag, expected_err in ((False, "slot_disabled"), (True, "programming_method_unavailable")):
+                bm.apply_slot_registry([{
+                    "slot_id": "mdp-01",
+                    "display_name": "MDP-01: SPI Flash (Discovery-Only)",
+                    "board_family": "lattice_ice40up5k_mdp",
+                    "configuration_profile": "mdp_spi_flash",
+                    "ftdi_serial": "MDP01SPI",
+                    "usb_path": "pci-0000:00:14.0-usb-0:8.3",
+                    "enabled": enabled_flag,
+                    "configuration_verified": False,
+                }])
+                bm.discover_usb_boards()
+                self.assertEqual(bm.get_unassigned_devices(), [])
+                s1 = bm.refresh_hardware("mdp-01")
+                self.assertEqual(s1["availability"], "unavailable")
+                self.assertFalse(s1["programming_enabled"])
+                self.assertEqual(s1["last_seen_busdev"], "001:070")
+
+                called = []
+                prog = FPGAProgrammer(
+                    config=self.cfg,
+                    hardware_scanner=_scan_from_devs(lambda: live),
+                    command_runner=lambda cmd, _t: (called.append(list(cmd)), CommandResult(0, "Bye.\n", ""))[1],
+                    executable_finder=lambda name: f"/mock/{name}",
+                    board_resolver=lambda bid: bm.inventory.get(bid),
+                )
+                u3_bin = REPO_ROOT / "projects" / "ice40up5k_mdp_blink" / "u3_led_blink.bin"
+                u3_sha = hashlib.sha256(u3_bin.read_bytes()).hexdigest()
+                res = prog.program(ProgrammingRequest(
+                    board_id="mdp-01", bitstream_path=str(u3_bin), expected_sha256=u3_sha, job_id=f"m22-01-{int(enabled_flag)}",
+                ))
+                self.assertEqual(res["status"], "failed")
+                self.assertEqual(res["error"]["code"], expected_err)
+                self.assertEqual(called, [])
+        finally:
+            bm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

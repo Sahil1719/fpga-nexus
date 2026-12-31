@@ -649,6 +649,8 @@ class FPGAProgrammer:
             matching_usb, slot_err = match_device_to_slot(devices, slot_inst)
             if busdev_num:
                 matching_usb = [d for d in matching_usb if d.get("busdev_num") == busdev_num]
+            if usb_path:
+                matching_usb = [d for d in matching_usb if d.get("usb_path") == usb_path]
             if slot_err == "ambiguous_usb_device" or len(matching_usb) > 1:
                 return (
                     False,
@@ -913,6 +915,8 @@ class FPGAProgrammer:
                         matched, _m_err = match_device_to_slot(usb_devs, slot_inst)
                         if sel_busdev:
                             matched = [d for d in matched if d.get("busdev_num") == sel_busdev]
+                        if sel_usb_path:
+                            matched = [d for d in matched if d.get("usb_path") == sel_usb_path]
                     else:
                         matched = [
                             d for d in usb_devs
