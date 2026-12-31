@@ -20,6 +20,12 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 from common.bitstream import BitstreamValidationError, validate_bitstream_for_board
 from common.boards import UnsupportedBoardError, get_board_profile
+from common.jobs import (
+    CleanupJobStatus,
+    JobType,
+    build_idempotency_key,
+    is_valid_job_transition,
+)
 from gateway.config import GatewayConfig
 from gateway.services.programmer import FPGAProgrammer, JobStatus, ProgrammingRequest
 
@@ -131,6 +137,38 @@ class GatewayJobManager:
                 CREATE INDEX IF NOT EXISTS idx_job_logs_job_id ON job_logs(job_id, id);
                 """
             )
+            # Additive M24 P2.1 durable ACK, deduplication, and reconciliation columns.
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "idempotency_key" not in cols:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT;")
+            if "job_type" not in cols:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN job_type TEXT NOT NULL DEFAULT 'program';")
+            if "cleanup_cycle_id" not in cols:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN cleanup_cycle_id TEXT;")
+            if "gateway_boot_id" not in cols:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN gateway_boot_id TEXT;")
+            if "result_acked" not in cols:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN result_acked INTEGER NOT NULL DEFAULT 0;")
+            missing = self._conn.execute(
+                "SELECT job_id, board_id, job_type, cleanup_cycle_id FROM jobs WHERE idempotency_key IS NULL OR TRIM(idempotency_key) = ''"
+            ).fetchall()
+            for mr in missing:
+                jt = str(mr["job_type"] or JobType.PROGRAM.value).strip().lower()
+                bid = str(mr["board_id"] or "").strip().lower()
+                jid = str(mr["job_id"] or "").strip()
+                if jt == JobType.CLEANUP.value:
+                    cid = str(mr["cleanup_cycle_id"] or "").strip() or jid
+                    ikey = f"cleanup:{bid}:{cid}"
+                else:
+                    ikey = f"prog:{bid}:{jid}"
+                self._conn.execute("UPDATE jobs SET idempotency_key = ? WHERE job_id = ?", (ikey, jid))
+            self._conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key
+                    ON jobs(idempotency_key)
+                    WHERE idempotency_key IS NOT NULL
+                """
+            )
             self._conn.commit()
 
     def close(self) -> None:
@@ -173,19 +211,29 @@ class GatewayJobManager:
         return d
 
     def recover_interrupted_jobs(self) -> int:
-        """Mark stale in-flight jobs left by an unexpected restart as ``failed``."""
+        """Mark stale in-flight jobs left by an unexpected restart as ``failed`` (``gateway_restarted``).
+
+        Also covers ``acknowledged``, ``cleaning``, and ``verifying_clean`` rows so
+        ``list_recovered_interrupted_jobs()`` reports them to the central server on reconnect.
+        """
         now = _utc_now()
         with self._db_lock:
             rows = self._conn.execute(
-                "SELECT job_id, status FROM jobs WHERE status IN (?, ?)",
-                (JobStatus.VALIDATING.value, JobStatus.PROGRAMMING.value),
+                "SELECT job_id, status FROM jobs WHERE status IN (?, ?, ?, ?, ?)",
+                (
+                    "acknowledged",
+                    JobStatus.VALIDATING.value,
+                    JobStatus.PROGRAMMING.value,
+                    CleanupJobStatus.CLEANING.value,
+                    CleanupJobStatus.VERIFYING_CLEAN.value,
+                ),
             ).fetchall()
             for row in rows:
                 self._conn.execute(
                     """
                     UPDATE jobs
                     SET status = ?, error_code = ?, error_message = ?,
-                        finished_at = ?, updated_at = ?
+                        result_acked = 0, finished_at = ?, updated_at = ?
                     WHERE job_id = ?
                     """,
                     (
@@ -207,6 +255,339 @@ class GatewayJobManager:
             )
         return len(rows)
 
+    @staticmethod
+    def _ack_row_matches_request(
+        row: sqlite3.Row,
+        *,
+        job_id: str,
+        idempotency_key: str,
+        board_id: str,
+        job_type: str,
+        cleanup_cycle_id: Optional[str],
+        expected_sha256: Optional[str],
+        baseline_id: Optional[str],
+        cleanup_strategy: Optional[str],
+    ) -> Optional[str]:
+        """Return conflict description if any immutable identity field differs, else ``None``."""
+        if str(row["job_id"]) != job_id:
+            return f"job_id mismatch ({row['job_id']} != {job_id})"
+        if str(row["idempotency_key"] or "") != idempotency_key:
+            return "idempotency_key mismatch"
+        if str(row["board_id"] or "").strip().lower() != str(board_id).strip().lower():
+            return f"board_id mismatch ({row['board_id']} != {board_id})"
+        stored_jt = str(row["job_type"] or JobType.PROGRAM.value).strip().lower()
+        if stored_jt != job_type:
+            return f"job_type mismatch ({stored_jt} != {job_type})"
+        raw_meta = row["metadata_json"]
+        try:
+            meta = json.loads(raw_meta) if raw_meta else {}
+        except (TypeError, json.JSONDecodeError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        if job_type == JobType.CLEANUP.value:
+            if str(row["cleanup_cycle_id"] or "") != str(cleanup_cycle_id or ""):
+                return "cleanup_cycle_id mismatch"
+            stored_bl = str(meta.get("baseline_id") or "").strip()
+            req_bl = str(baseline_id or "").strip()
+            if (stored_bl or req_bl) and stored_bl != req_bl:
+                return "baseline_id mismatch"
+            stored_strat = str(meta.get("cleanup_strategy") or "").strip()
+            req_strat = str(cleanup_strategy or "").strip()
+            if stored_strat and req_strat and stored_strat != req_strat:
+                return "cleanup_strategy mismatch"
+        else:
+            stored_sha = str(row["expected_sha256"] or "").strip().lower()
+            req_sha = str(expected_sha256 or "").strip().lower()
+            if (stored_sha or req_sha) and stored_sha != req_sha:
+                return "expected_sha256 mismatch"
+        return None
+
+    def record_remote_ack(
+        self,
+        *,
+        job_id: str,
+        idempotency_key: str,
+        board_id: str,
+        job_type: str = "program",
+        cleanup_cycle_id: Optional[str] = None,
+        gateway_boot_id: Optional[str] = None,
+        requested_by: str = "remote-server",
+        timeout_seconds: Optional[int] = None,
+        expected_sha256: Optional[str] = None,
+        baseline_id: Optional[str] = None,
+        metadata: Optional[Dict[str, object]] = None,
+    ) -> Dict[str, object]:
+        """Durably persist a remote job acknowledgement for idempotency & duplicate suppression.
+
+        Raises ``JobValidationError('idempotency_conflict', ...)`` when an existing row
+        matches by ``job_id`` or ``idempotency_key`` but any immutable field conflicts.
+        """
+        jid = (job_id or "").strip()
+        if not JOB_ID_PATTERN.match(jid):
+            raise JobValidationError("invalid_job_id", "Invalid job_id format")
+        jt = str(job_type or JobType.PROGRAM.value).strip().lower()
+        if jt not in (JobType.PROGRAM.value, JobType.CLEANUP.value):
+            raise JobValidationError("invalid_job_type", f"Unsupported job_type: {job_type!r}")
+        ikey = str(idempotency_key or "").strip()
+        if not ikey:
+            raise JobValidationError("missing_idempotency_key", "idempotency_key is required")
+        cid = str(cleanup_cycle_id or "").strip() or None
+        if jt == JobType.CLEANUP.value and not cid:
+            raise JobValidationError("missing_cleanup_cycle", "cleanup_cycle_id is required for cleanup jobs")
+        norm_sha = str(expected_sha256 or "").strip().lower() or None
+        meta_obj = dict(metadata or {})
+        eff_baseline = str(baseline_id if baseline_id is not None else meta_obj.get("baseline_id") or "").strip() or None
+        if jt == JobType.CLEANUP.value and eff_baseline is not None:
+            meta_obj["baseline_id"] = eff_baseline
+        eff_strategy = str(meta_obj.get("cleanup_strategy") or "").strip() or None
+        timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.programmer.default_timeout_seconds
+        )
+        now = _utc_now()
+        with self._db_lock:
+            existing = self._conn.execute(
+                "SELECT * FROM jobs WHERE idempotency_key = ? OR job_id = ?",
+                (ikey, jid),
+            ).fetchone()
+            if existing is not None:
+                conflict = self._ack_row_matches_request(
+                    existing,
+                    job_id=jid,
+                    idempotency_key=ikey,
+                    board_id=str(board_id),
+                    job_type=jt,
+                    cleanup_cycle_id=cid,
+                    expected_sha256=norm_sha,
+                    baseline_id=eff_baseline,
+                    cleanup_strategy=eff_strategy,
+                )
+                if conflict is not None:
+                    raise JobValidationError("idempotency_conflict", f"Conflicting duplicate job identity: {conflict}")
+                return {
+                    "accepted": True,
+                    "duplicate": True,
+                    "local_status": str(existing["status"]),
+                    "job_id": str(existing["job_id"]),
+                    "job": self._row_to_dict(existing),
+                }
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO jobs (
+                        job_id, board_id, bitstream_path, bitstream_filename,
+                        expected_sha256, requested_by, status, hardware_test_status,
+                        timeout_seconds, metadata_json, idempotency_key, job_type,
+                        cleanup_cycle_id, gateway_boot_id, result_acked, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'acknowledged', 'not_run', ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        jid,
+                        str(board_id),
+                        "cleanup" if jt == JobType.CLEANUP.value else "pending",
+                        "cleanup" if jt == JobType.CLEANUP.value else None,
+                        norm_sha if jt == JobType.PROGRAM.value else None,
+                        requested_by,
+                        int(timeout),
+                        json.dumps(meta_obj),
+                        ikey,
+                        jt,
+                        cid,
+                        gateway_boot_id,
+                        now,
+                        now,
+                    ),
+                )
+                self._conn.commit()
+            except sqlite3.IntegrityError:
+                existing = self._conn.execute(
+                    "SELECT * FROM jobs WHERE idempotency_key = ? OR job_id = ?",
+                    (ikey, jid),
+                ).fetchone()
+                if existing is None:
+                    raise JobValidationError("idempotency_conflict", "Concurrent duplicate job conflict")
+                conflict = self._ack_row_matches_request(
+                    existing,
+                    job_id=jid,
+                    idempotency_key=ikey,
+                    board_id=str(board_id),
+                    job_type=jt,
+                    cleanup_cycle_id=cid,
+                    expected_sha256=norm_sha,
+                    baseline_id=eff_baseline,
+                    cleanup_strategy=eff_strategy,
+                )
+                if conflict is not None:
+                    raise JobValidationError("idempotency_conflict", f"Conflicting duplicate job identity: {conflict}")
+                return {
+                    "accepted": True,
+                    "duplicate": True,
+                    "local_status": str(existing["status"]),
+                    "job_id": str(existing["job_id"]),
+                    "job": self._row_to_dict(existing),
+                }
+        self._log_event(jid, "INFO", "acknowledged", f"Durably acknowledged {jt} job (key={ikey})")
+        return {
+            "accepted": True,
+            "duplicate": False,
+            "local_status": "acknowledged",
+            "job_id": jid,
+            "job": self.get_job(jid),
+        }
+
+    def fail_acknowledged_job(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        error_message: str,
+        status: str = "interrupted",
+    ) -> bool:
+        """Deterministically terminate a stuck ``acknowledged`` job before execution starts."""
+        tgt = status if status in ("interrupted", "failed") else "interrupted"
+        now = _utc_now()
+        with self._db_lock:
+            row = self._conn.execute(
+                "SELECT job_id, board_id, job_type, idempotency_key, cleanup_cycle_id FROM jobs WHERE job_id = ? AND status = 'acknowledged'",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            res_obj = {
+                "job_id": str(row["job_id"]),
+                "board_id": str(row["board_id"]),
+                "job_type": str(row["job_type"] or JobType.PROGRAM.value),
+                "idempotency_key": row["idempotency_key"],
+                "cleanup_cycle_id": row["cleanup_cycle_id"],
+                "status": tgt,
+                "error": {"code": error_code, "message": error_message},
+            }
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, error_code = ?, error_message = ?,
+                    result_json = ?, finished_at = ?, result_acked = 0, updated_at = ?
+                WHERE job_id = ? AND status = 'acknowledged'
+                """,
+                (tgt, error_code, error_message, json.dumps(res_obj), now, now, job_id),
+            )
+            self._conn.commit()
+        if cur.rowcount == 1:
+            self._log_event(job_id, "ERROR", tgt, f"{error_code}: {error_message}")
+            return True
+        return False
+
+    def mark_result_acked(self, job_id: str) -> None:
+        with self._db_lock:
+            self._conn.execute(
+                "UPDATE jobs SET result_acked = 1, updated_at = ? WHERE job_id = ?",
+                (_utc_now(), job_id),
+            )
+            self._conn.commit()
+
+    def list_active_jobs_for_reconcile(self) -> List[Dict[str, object]]:
+        with self._db_lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status IN ('acknowledged', 'queued', 'validating', 'programming', 'cleaning', 'verifying_clean')
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_unacked_results(self) -> List[Dict[str, object]]:
+        with self._db_lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status IN ('programmed', 'failed', 'cancelled', 'cleaned', 'not_supported', 'quarantined', 'interrupted')
+                  AND result_acked = 0
+                  AND COALESCE(error_code, '') != 'gateway_restarted'
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_recovered_interrupted_jobs(self) -> List[Dict[str, object]]:
+        with self._db_lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE error_code = 'gateway_restarted' AND result_acked = 0
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def update_cleanup_job_status(self, job_id: str, status: str, note: str = "") -> bool:
+        now = _utc_now()
+        with self._db_lock:
+            row = self._conn.execute(
+                "SELECT job_type, status FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None or str(row["job_type"]) != JobType.CLEANUP.value:
+                return False
+            if not is_valid_job_transition(JobType.CLEANUP.value, row["status"], status):
+                return False
+            self._conn.execute(
+                "UPDATE jobs SET status = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE job_id = ?",
+                (status, now, now, job_id),
+            )
+            self._conn.commit()
+        self._log_event(job_id, "INFO", f"status:{status}", note or f"Transitioned to {status}")
+        return True
+
+    def record_cleanup_result(self, job_id: str, result: Dict[str, object]) -> Dict[str, object]:
+        """Persist terminal cleanup outcome enforcing literal ``verified is True`` for ``cleaned``."""
+        now = _utc_now()
+        status = str(result.get("status") or "failed").strip().lower()
+        ver = result.get("verification") if isinstance(result.get("verification"), dict) else None
+        raw_v = ver.get("verified") if isinstance(ver, dict) else None
+        err = result.get("error") if isinstance(result.get("error"), dict) else None
+        err_code = str(err.get("code") or "") if err else None
+        err_msg = str(err.get("message") or "") if err else None
+        if status == CleanupJobStatus.CLEANED.value and raw_v is not True:
+            status = CleanupJobStatus.FAILED.value
+            err_code = "cleanup_unverified"
+            err_msg = "Cleanup completion rejected: verification.verified is not literal True"
+        safe_result = dict(result)
+        safe_result["status"] = status
+        if err_code and not isinstance(safe_result.get("error"), dict):
+            safe_result["error"] = {"code": err_code, "message": err_msg or err_code}
+        with self._db_lock:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, error_code = ?, error_message = ?,
+                    result_json = ?, finished_at = ?, duration_ms = ?,
+                    result_acked = 0, updated_at = ?
+                WHERE job_id = ?
+                  AND job_type = 'cleanup'
+                  AND status IN ('acknowledged', 'cleaning', 'verifying_clean')
+                """,
+                (
+                    status,
+                    err_code,
+                    err_msg,
+                    json.dumps(safe_result),
+                    safe_result.get("finished_at") or now,
+                    safe_result.get("duration_ms"),
+                    now,
+                    job_id,
+                ),
+            )
+            self._conn.commit()
+        if cur.rowcount != 1:
+            self._log_event(job_id, "WARN", "ignored_cleanup_result", f"Ignored cleanup result '{status}' on terminal or non-cleanup job")
+            return self.get_job(job_id)
+        self._log_event(job_id, "INFO" if status == "cleaned" else "ERROR", "finished", f"Cleanup finished with status '{status}'")
+        job = self.get_job(job_id)
+        self._emit(job)
+        return job
+
     def submit_job(
         self,
         board_id: str,
@@ -219,6 +600,8 @@ class GatewayJobManager:
         metadata: Optional[Dict[str, object]] = None,
         validate_immediately: bool = True,
         record_rejected: bool = True,
+        idempotency_key: Optional[str] = None,
+        gateway_boot_id: Optional[str] = None,
     ) -> Dict[str, object]:
         """Validate and enqueue a programming job in FIFO order for ``board_id``."""
         jid = job_id.strip() if job_id else str(uuid.uuid4())
@@ -265,24 +648,42 @@ class GatewayJobManager:
         status = JobStatus.FAILED.value if err_code else JobStatus.QUEUED.value
         canonical_board = resolved_bid if resolved_bid is not None else str(board_id)
         canonical_path = bit_meta.path if bit_meta else str(bitstream_path)
+        ikey = (
+            str(idempotency_key).strip()
+            if idempotency_key and str(idempotency_key).strip()
+            else build_idempotency_key(JobType.PROGRAM.value, canonical_board, job_id=jid)
+        )
 
         if err_code and not record_rejected:
             raise JobValidationError(err_code, err_msg or "Validation failed")
 
         with self._db_lock:
-            try:
-                self._conn.execute(
+            existing = self._conn.execute(
+                "SELECT job_id, board_id, job_type, expected_sha256, status FROM jobs WHERE job_id = ? OR idempotency_key = ?",
+                (jid, ikey),
+            ).fetchone()
+            if existing is not None and str(existing["status"]) == "acknowledged":
+                stored_sha = str(existing["expected_sha256"] or "").strip().lower()
+                req_sha = str(expected_sha256 or "").strip().lower()
+                if (
+                    str(existing["job_id"]) != jid
+                    or str(existing["board_id"]).strip().lower() != canonical_board.strip().lower()
+                    or str(existing["job_type"] or "program") != JobType.PROGRAM.value
+                    or (stored_sha and req_sha and stored_sha != req_sha)
+                ):
+                    raise JobValidationError("idempotency_conflict", f"Job '{jid}' conflicts with acknowledged row")
+                cur = self._conn.execute(
                     """
-                    INSERT INTO jobs (
-                        job_id, board_id, bitstream_path, bitstream_filename,
-                        bitstream_sha256, expected_sha256, size_bytes, fpga_part,
-                        requested_by, status, hardware_test_status, error_code,
-                        error_message, timeout_seconds, metadata_json,
-                        created_at, finished_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    UPDATE jobs
+                    SET board_id = ?, bitstream_path = ?, bitstream_filename = ?,
+                        bitstream_sha256 = ?, expected_sha256 = ?, size_bytes = ?,
+                        fpga_part = ?, requested_by = ?, status = ?,
+                        error_code = ?, error_message = ?, timeout_seconds = ?,
+                        metadata_json = ?, gateway_boot_id = COALESCE(gateway_boot_id, ?),
+                        finished_at = ?, updated_at = ?
+                    WHERE job_id = ? AND status = 'acknowledged'
                     """,
                     (
-                        jid,
                         canonical_board,
                         canonical_path,
                         bit_meta.filename if bit_meta else Path(str(bitstream_path)).name,
@@ -292,21 +693,60 @@ class GatewayJobManager:
                         profile.fpga_part if profile else None,
                         requested_by,
                         status,
-                        "not_run",
                         err_code,
                         err_msg,
                         timeout,
                         json.dumps(metadata or {}),
-                        now,
+                        gateway_boot_id,
                         now if err_code else None,
                         now,
+                        existing["job_id"],
                     ),
                 )
                 self._conn.commit()
-            except sqlite3.IntegrityError as exc:
-                raise JobValidationError(
-                    "duplicate_job_id", f"Job ID '{jid}' already exists"
-                ) from exc
+                if cur.rowcount != 1:
+                    raise JobValidationError("duplicate_job_id", f"Job ID '{jid}' changed state concurrently")
+            else:
+                try:
+                    self._conn.execute(
+                        """
+                        INSERT INTO jobs (
+                            job_id, board_id, bitstream_path, bitstream_filename,
+                            bitstream_sha256, expected_sha256, size_bytes, fpga_part,
+                            requested_by, status, hardware_test_status, error_code,
+                            error_message, timeout_seconds, metadata_json,
+                            idempotency_key, job_type, gateway_boot_id,
+                            created_at, finished_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'program', ?, ?, ?, ?)
+                        """,
+                        (
+                            jid,
+                            canonical_board,
+                            canonical_path,
+                            bit_meta.filename if bit_meta else Path(str(bitstream_path)).name,
+                            bit_meta.sha256 if bit_meta else None,
+                            expected_sha256,
+                            bit_meta.size_bytes if bit_meta else None,
+                            profile.fpga_part if profile else None,
+                            requested_by,
+                            status,
+                            "not_run",
+                            err_code,
+                            err_msg,
+                            timeout,
+                            json.dumps(metadata or {}),
+                            ikey,
+                            gateway_boot_id,
+                            now,
+                            now if err_code else None,
+                            now,
+                        ),
+                    )
+                    self._conn.commit()
+                except sqlite3.IntegrityError as exc:
+                    raise JobValidationError(
+                        "duplicate_job_id", f"Job ID '{jid}' already exists"
+                    ) from exc
 
         if err_code:
             self._log_event(jid, "ERROR", "validation_failed", err_msg or err_code, {"code": err_code})
@@ -387,15 +827,15 @@ class GatewayJobManager:
         return out
 
     def cancel_job(self, job_id: str) -> Dict[str, object]:
-        """Cancel a job only while it is still ``queued``."""
+        """Cancel a job only while it is still ``queued`` or ``acknowledged``."""
         now = _utc_now()
         with self._db_lock:
             row = self._conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 raise JobNotFoundError(f"Job '{job_id}' not found")
-            if row["status"] != JobStatus.QUEUED.value:
+            if row["status"] not in (JobStatus.QUEUED.value, "acknowledged"):
                 raise JobManagerError(
-                    f"Cannot cancel job '{job_id}' in status '{row['status']}'; only queued jobs may be cancelled"
+                    f"Cannot cancel job '{job_id}' in status '{row['status']}'; only queued/acknowledged jobs may be cancelled"
                 )
             self._conn.execute(
                 "UPDATE jobs SET status = ?, finished_at = ?, updated_at = ? WHERE job_id = ?",

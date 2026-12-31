@@ -31,6 +31,13 @@ from common.bitstream import (
     validate_bitstream_for_board,
 )
 from common.boards import SUPPORTED_BOARDS, list_supported_boards
+from common.jobs import (
+    ALLOWED_GATEWAY_JOB_STATUSES,
+    ALL_TERMINAL_JOB_STATUSES,
+    JobType,
+    build_idempotency_key,
+    is_terminal_job_status,
+)
 from common.mdp_configs import list_mdp_configs
 from common.security import check_private_key_permissions
 from common.ws import WebSocketConnection, WebSocketError, compute_accept_key
@@ -143,6 +150,7 @@ class NexusServer(ThreadingHTTPServer):
         self._gw_lock = threading.RLock()
         self.gateway_sockets: Dict[str, WebSocketConnection] = {}
         self.gateway_outboxes: Dict[str, "queue.Queue[Dict[str, object]]"] = {}
+        self.gateway_boot_ids: Dict[str, str] = {}
         self.login_ip_limiter = SlidingWindowLimiter(max_attempts=30, window_seconds=60.0)
         self.login_user_limiter = SlidingWindowLimiter(max_attempts=10, window_seconds=60.0)
         self.register_ip_limiter = SlidingWindowLimiter(max_attempts=20, window_seconds=60.0)
@@ -207,6 +215,7 @@ class NexusServer(ThreadingHTTPServer):
         while not self._stop_sweep.wait(timeout=interval):
             try:
                 self.store.expire_stale_gateways()
+                self.store.expire_unacked_dispatches()
                 self.store.expire_reservations()
                 self.store.cleanup_expired_sessions()
                 now_m = time.monotonic()
@@ -233,26 +242,73 @@ class NexusServer(ThreadingHTTPServer):
             if self.gateway_sockets.get(gateway_id) is ws:
                 self.gateway_sockets.pop(gateway_id, None)
                 self.gateway_outboxes.pop(gateway_id, None)
+                self.gateway_boot_ids.pop(gateway_id, None)
                 self.store.mark_gateway_offline(gateway_id)
 
     def dispatch_job_if_connected(self, job: Dict[str, object]) -> bool:
         gw_id = str(job["gateway_id"])
+        jid = str(job["job_id"])
+        jt = str(job.get("job_type") or JobType.PROGRAM.value)
+        # Strict lock order: self._gw_lock BEFORE self.store._lock (matches unregister_gateway_socket).
         with self._gw_lock:
             outbox = self.gateway_outboxes.get(gw_id)
-        if outbox is None:
-            return False
-        msg = {
-            "type": "job_assign",
-            "job_id": job["job_id"],
-            "board_id": job["board_id"],
-            "filename": job["filename"],
-            "sha256": job["sha256"],
-            "size_bytes": job["size_bytes"],
-            "fpga_part": job["fpga_part"],
-            "download_path": f"/api/v1/gateway/jobs/{job['job_id']}/bitstream",
-        }
-        outbox.put(msg)
-        self.store.update_job_from_gateway(gw_id, str(job["job_id"]), status="dispatched")
+            gw_boot_id = self.gateway_boot_ids.get(gw_id)
+            if outbox is None:
+                return False
+            # Atomic CAS queued -> dispatched BEFORE placing command on outbox (prevents double dispatch & ACK race).
+            tx = self.store.mark_job_dispatched(jid, gw_id, gateway_boot_id=gw_boot_id)
+            if not tx.get("transitioned"):
+                return False
+            djob = tx.get("job") if isinstance(tx.get("job"), dict) else job
+            idem_key = str(djob.get("idempotency_key") or "") or build_idempotency_key(
+                jt,
+                str(djob["board_id"]),
+                job_id=jid if jt == JobType.PROGRAM.value else None,
+                cleanup_cycle_id=str(djob.get("cleanup_cycle_id") or "") or None,
+            )
+            if jt == JobType.CLEANUP.value:
+                msg: Dict[str, object] = {
+                    "type": "cleanup_assign",
+                    "job_id": jid,
+                    "job_type": JobType.CLEANUP.value,
+                    "idempotency_key": idem_key,
+                    "board_id": djob["board_id"],
+                    "cleanup_cycle_id": djob.get("cleanup_cycle_id"),
+                    "baseline_id": djob.get("cleanup_baseline_id"),
+                    "cleanup_strategy": djob.get("cleanup_strategy"),
+                }
+            else:
+                msg = {
+                    "type": "job_assign",
+                    "job_id": jid,
+                    "job_type": JobType.PROGRAM.value,
+                    "idempotency_key": idem_key,
+                    "board_id": djob["board_id"],
+                    "filename": djob["filename"],
+                    "sha256": djob["sha256"],
+                    "size_bytes": djob["size_bytes"],
+                    "fpga_part": djob["fpga_part"],
+                    "download_path": f"/api/v1/gateway/jobs/{jid}/bitstream",
+                }
+            # Re-verify the exact active outbox immediately before enqueue (prevents orphaned send on disconnect/swap).
+            if self.gateway_outboxes.get(gw_id) is not outbox:
+                self.store.interrupt_job(
+                    jid,
+                    error_code="gateway_disconnected",
+                    error_message="Gateway disconnected before dispatch enqueue",
+                    actor_id="dispatcher",
+                )
+                return False
+            try:
+                outbox.put_nowait(msg)
+            except queue.Full:
+                self.store.interrupt_job(
+                    jid,
+                    error_code="dispatch_enqueue_failed",
+                    error_message="Gateway outbound queue full while dispatching job",
+                    actor_id="dispatcher",
+                )
+                return False
         return True
 
     def request_job_cancel(self, gateway_id: str, job_id: str) -> bool:
@@ -287,14 +343,9 @@ class NexusServer(ThreadingHTTPServer):
             return set(self.gateway_outboxes.keys())
 
     def dispatch_queued_for_gateway(self, gateway_id: str) -> int:
+        """Dispatch ONLY provably-unsent ``queued`` jobs safe after reconciliation (never blind redispatch)."""
         sent = 0
-        with self.store._lock:
-            rows = self.store._conn.execute(
-                "SELECT * FROM remote_jobs WHERE gateway_id = ? AND status = 'queued' ORDER BY rowid ASC",
-                (gateway_id,),
-            ).fetchall()
-            jobs = [self.store._job_dict(r) for r in rows]
-        for job in jobs:
+        for job in self.store.list_safe_queued_jobs_for_gateway(gateway_id):
             if self.dispatch_job_if_connected(job):
                 sent += 1
         return sent
@@ -1459,18 +1510,60 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     break
                 mtype = str(msg.get("type") or "")
                 if mtype == "register":
-                    self.server.store.mark_gateway_online(gw_id, capabilities=msg.get("capabilities"))
+                    gw_boot_id = str(msg.get("gateway_boot_id") or "").strip()[:64] or None
+                    if gw_boot_id:
+                        with self.server._gw_lock:
+                            self.server.gateway_boot_ids[gw_id] = gw_boot_id
+                    self.server.store.mark_gateway_online(
+                        gw_id,
+                        capabilities=msg.get("capabilities"),
+                        gateway_boot_id=gw_boot_id,
+                    )
                     for b in msg.get("boards") or []:
                         if isinstance(b, dict):
                             self.server.store.upsert_board_status(gw_id, b)
                     if "unassigned_devices" in msg:
                         self.server.store.set_unassigned_devices(gw_id, msg.get("unassigned_devices"))
+                    reconcile = self.server.store.reconcile_gateway_jobs(
+                        gw_id,
+                        gateway_boot_id=gw_boot_id,
+                        active_jobs=msg.get("active_jobs") if isinstance(msg.get("active_jobs"), list) else [],
+                        unacked_results=msg.get("unacked_results") if isinstance(msg.get("unacked_results"), list) else [],
+                        recovered_jobs=msg.get("recovered_jobs") if isinstance(msg.get("recovered_jobs"), list) else [],
+                    )
                     ws.send_json({"type": "registered", "gateway_id": gw_id})
+                    for ack_jid in reconcile["ack_job_ids"]:
+                        ws.send_json({"type": "job_result_ack", "job_id": ack_jid})
                     # Sync authoritative slot registry (if any) back to gateway on connect.
                     slots_for_gw = self.server.store.export_slots_for_gateway(gw_id)
                     if slots_for_gw:
                         ws.send_json({"type": "slot_registry_sync", "slots": slots_for_gw})
-                    self.server.dispatch_queued_for_gateway(gw_id)
+                    for safe_job in reconcile["safe_queued_to_dispatch"]:
+                        self.server.dispatch_job_if_connected(safe_job)
+                elif mtype == "job_ack":
+                    jid = str(msg.get("job_id") or "")
+                    if SAFE_JOB_ID_RE.match(jid):
+                        if msg.get("accepted") is False:
+                            err_obj = msg.get("error") if isinstance(msg.get("error"), dict) else {}
+                            self.server.store.audit(
+                                "gateway",
+                                gw_id,
+                                "job_ack_rejected",
+                                "denied",
+                                resource_type="job",
+                                resource_id=jid,
+                                details={"code": str(err_obj.get("code") or "rejected")[:64]},
+                            )
+                        else:
+                            self.server.store.acknowledge_job_from_gateway(
+                                gw_id,
+                                jid,
+                                idempotency_key=str(msg.get("idempotency_key") or ""),
+                                board_id=str(msg.get("board_id")) if msg.get("board_id") is not None else None,
+                                cleanup_cycle_id=str(msg.get("cleanup_cycle_id")) if msg.get("cleanup_cycle_id") is not None else None,
+                                gateway_boot_id=str(msg.get("gateway_boot_id")) if msg.get("gateway_boot_id") is not None else None,
+                                duplicate=bool(msg.get("duplicate", False)),
+                            )
                 elif mtype == "heartbeat":
                     self.server.store.record_gateway_heartbeat(gw_id)
                     ws.send_json({"type": "heartbeat_ack", "timestamp": datetime.now(timezone.utc).isoformat()})
@@ -1490,23 +1583,36 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     )
                 elif mtype == "job_update":
                     jid = str(msg.get("job_id") or "")
-                    st = str(msg.get("status") or "")
+                    st = str(msg.get("status") or "").strip().lower()
                     note = str(msg.get("note") or "")[:300]
-                    if SAFE_JOB_ID_RE.match(jid) and st in ("validating", "programming", "programmed", "failed", "cancelled"):
-                        self.server.store.update_job_from_gateway(gw_id, jid, status=st, note=note)
+                    if SAFE_JOB_ID_RE.match(jid) and st in ALLOWED_GATEWAY_JOB_STATUSES:
+                        self.server.store.update_job_from_gateway(
+                            gw_id,
+                            jid,
+                            status=st,
+                            note=note,
+                            idempotency_key=str(msg.get("idempotency_key")) if msg.get("idempotency_key") is not None else None,
+                            board_id=str(msg.get("board_id")) if msg.get("board_id") is not None else None,
+                            cleanup_cycle_id=str(msg.get("cleanup_cycle_id")) if msg.get("cleanup_cycle_id") is not None else None,
+                            expected_job_type=str(msg.get("job_type")) if msg.get("job_type") is not None else None,
+                        )
                 elif mtype == "job_result":
                     jid = str(msg.get("job_id") or "")
                     res = msg.get("result") if isinstance(msg.get("result"), dict) else {}
                     err = res.get("error") if isinstance(res.get("error"), dict) else None
                     prog = res.get("programming") if isinstance(res.get("programming"), dict) else None
-                    raw_status = str(res.get("status") or "failed")
-                    safe_status = raw_status if raw_status in ("programmed", "failed", "cancelled") else "failed"
+                    raw_status = str(res.get("status") or "failed").strip().lower()
+                    safe_status = raw_status if raw_status in ALL_TERMINAL_JOB_STATUSES else "failed"
                     raw_hw = str(res.get("hardware_test_status") or "not_run")
                     safe_hw = raw_hw if raw_hw in ("not_run", "requires_user_confirmation", "hardware_test_failed", "passed_user_visual_confirmation") else "not_run"
                     raw_rc = prog.get("return_code") if prog else None
                     safe_rc = raw_rc if (isinstance(raw_rc, int) and not isinstance(raw_rc, bool)) else None
                     if SAFE_JOB_ID_RE.match(jid):
-                        self.server.store.update_job_from_gateway(
+                        got_key = str(msg.get("idempotency_key") or res.get("idempotency_key") or "").strip() or None
+                        got_board = str(msg.get("board_id") or res.get("board_id") or "").strip() or None
+                        got_cyc = str(msg.get("cleanup_cycle_id") or res.get("cleanup_cycle_id") or "").strip() or None
+                        got_jt = str(msg.get("job_type") or res.get("job_type") or "").strip() or None
+                        applied = self.server.store.update_job_from_gateway(
                             gw_id,
                             jid,
                             status=safe_status,
@@ -1515,8 +1621,25 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                             error_code=str(err.get("code") or "")[:64] if err else None,
                             error_message=str(err.get("message") or "")[:500] if err else None,
                             result=res,
+                            idempotency_key=got_key,
+                            board_id=got_board,
+                            cleanup_cycle_id=got_cyc,
+                            expected_job_type=got_jt,
                         )
-                        ws.send_json({"type": "job_result_ack", "job_id": jid})
+                        # ACK ONLY when applied OR exact duplicate of an already-accepted terminal result with matching metadata.
+                        if applied:
+                            ws.send_json({"type": "job_result_ack", "job_id": jid})
+                        else:
+                            is_term, meta_ok = self.server.store.job_matches_immutable_metadata(
+                                gw_id,
+                                jid,
+                                idempotency_key=got_key,
+                                board_id=got_board,
+                                cleanup_cycle_id=got_cyc,
+                                expected_job_type=got_jt,
+                            )
+                            if is_term and meta_ok:
+                                ws.send_json({"type": "job_result_ack", "job_id": jid})
                 # Unknown message types are safely ignored (never shell-executed).
         except (WebSocketError, OSError):
             pass

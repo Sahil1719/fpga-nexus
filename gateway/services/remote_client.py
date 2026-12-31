@@ -27,14 +27,23 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Dict, Optional, Set
+from typing import Dict, Mapping, Optional, Set
 from urllib.parse import urlparse
 
+from common.baselines import GoldenBaselineSpec, load_baseline_registry
+from common.jobs import JobType, build_idempotency_key
 from common.security import is_loopback_host, redact_secret
 from common.ws import WebSocketError, connect_ws
 from gateway.config import GatewayConfig
 from gateway.services.board_manager import BoardManager
+from gateway.services.cleanup import (
+    CleanupDispatcher,
+    CleanupRequest,
+    CleanupStatus,
+    CleanupTrigger,
+)
 from gateway.services.job_manager import (
     GatewayJobManager,
     JobManagerError,
@@ -71,6 +80,9 @@ class GatewayRemoteClient:
         reconnect_initial: float = 0.2,
         reconnect_max: float = 15.0,
         allow_insecure_ws: bool = False,
+        cleanup_dispatcher: Optional[CleanupDispatcher] = None,
+        baseline_registry: Optional[Mapping[str, GoldenBaselineSpec]] = None,
+        gateway_boot_id: Optional[str] = None,
     ) -> None:
         parsed_ws = urlparse(server_ws_url)
         if parsed_ws.scheme == "ws" and not is_loopback_host(parsed_ws.hostname or "") and not allow_insecure_ws:
@@ -89,6 +101,11 @@ class GatewayRemoteClient:
         self.heartbeat_interval = heartbeat_interval
         self.reconnect_initial = reconnect_initial
         self.reconnect_max = reconnect_max
+        # Ephemeral per-process boot ID: survives central-server restarts, changes on gateway restart.
+        self.gateway_boot_id = (gateway_boot_id or uuid.uuid4().hex)[:64]
+        self.cleanup_dispatcher = cleanup_dispatcher if cleanup_dispatcher is not None else CleanupDispatcher()
+        self.baseline_registry = baseline_registry if baseline_registry is not None else load_baseline_registry()
+        self._job_meta_map: Dict[str, Dict[str, Optional[str]]] = {}
 
         self.ssl_context: Optional[ssl.SSLContext] = None
         if server_ws_url.startswith("wss://") or ca_cert is not None:
@@ -263,21 +280,73 @@ class GatewayRemoteClient:
         error_message: str,
         *,
         status: str = "failed",
+        job_type: str = "program",
+        idempotency_key: Optional[str] = None,
+        cleanup_cycle_id: Optional[str] = None,
     ) -> None:
         result: Dict[str, object] = {
             "job_id": job_id,
             "board_id": board_id,
+            "job_type": job_type,
             "status": status,
             "hardware_test_status": "not_run",
             "error": {"code": error_code, "message": error_message},
         }
-        self._enqueue({"type": "job_result", "job_id": job_id, "result": result})
+        if idempotency_key:
+            result["idempotency_key"] = idempotency_key
+        if cleanup_cycle_id:
+            result["cleanup_cycle_id"] = cleanup_cycle_id
+        self._enqueue(
+            {
+                "type": "job_result",
+                "job_id": job_id,
+                "board_id": board_id,
+                "job_type": job_type,
+                "idempotency_key": idempotency_key,
+                "cleanup_cycle_id": cleanup_cycle_id,
+                "result": result,
+            }
+        )
+
+    def _emit_job_ack(
+        self,
+        *,
+        job_id: str,
+        idempotency_key: str,
+        board_id: str,
+        cleanup_cycle_id: Optional[str] = None,
+        duplicate: bool = False,
+    ) -> None:
+        msg: Dict[str, object] = {
+            "type": "job_ack",
+            "job_id": job_id,
+            "idempotency_key": idempotency_key,
+            "board_id": board_id,
+            "gateway_boot_id": self.gateway_boot_id,
+            "accepted": True,
+            "duplicate": bool(duplicate),
+        }
+        if cleanup_cycle_id:
+            msg["cleanup_cycle_id"] = cleanup_cycle_id
+        self._enqueue(msg)
+
+    def _is_locally_cancelled(self, job_id: str) -> bool:
+        try:
+            row = self.job_manager.get_job(job_id)
+        except JobNotFoundError:
+            return False
+        return str(row.get("status") or "") == "cancelled"
 
     def _intake_job(self, msg: Dict[str, object]) -> None:
         job_id = str(msg.get("job_id") or "").strip()
         board_id = str(msg.get("board_id") or "").strip()
         sha256 = str(msg.get("sha256") or "").strip()
         download_path = str(msg.get("download_path") or "").strip()
+        idem_key = str(msg.get("idempotency_key") or "").strip() or (
+            build_idempotency_key(JobType.PROGRAM.value, board_id, job_id=job_id)
+            if (job_id and board_id)
+            else ""
+        )
 
         if not SAFE_JOB_ID_RE.match(job_id) or not SAFE_BOARD_ID_RE.match(board_id):
             self._emit_failed_result(job_id or "invalid", board_id or "invalid", "invalid_assign", "Malformed job_assign IDs")
@@ -287,19 +356,34 @@ class GatewayRemoteClient:
             if job_id in self._cancelled_jobs:
                 self._cancelled_jobs.discard(job_id)
                 self._cleanup_artifact(job_id, force=True)
-                self._emit_failed_result(job_id, board_id, "cancelled", "Job cancelled before download", status="cancelled")
+                self._emit_failed_result(job_id, board_id, "cancelled", "Job cancelled before download", status="cancelled", idempotency_key=idem_key)
                 return
+        # If _handle_job_cancel already transitioned the durable acknowledged row to cancelled, stop silently.
+        if self._is_locally_cancelled(job_id):
+            self._cleanup_artifact(job_id, force=True)
+            return
 
         try:
-            self._enqueue({"type": "job_update", "job_id": job_id, "status": "validating", "note": "Downloading and verifying bitstream"})
+            self._enqueue({
+                "type": "job_update",
+                "job_id": job_id,
+                "board_id": board_id,
+                "job_type": JobType.PROGRAM.value,
+                "idempotency_key": idem_key,
+                "status": "validating",
+                "note": "Downloading and verifying bitstream",
+            })
             bit_path = self._download_bitstream(job_id, download_path, sha256, ext=self._ext_for_board(board_id))
 
             with self._pipeline_lock:
                 if job_id in self._cancelled_jobs:
                     self._cancelled_jobs.discard(job_id)
                     self._cleanup_artifact(job_id, force=True)
-                    self._emit_failed_result(job_id, board_id, "cancelled", "Job cancelled before execution", status="cancelled")
+                    self._emit_failed_result(job_id, board_id, "cancelled", "Job cancelled before execution", status="cancelled", idempotency_key=idem_key)
                     return
+            if self._is_locally_cancelled(job_id):
+                self._cleanup_artifact(job_id, force=True)
+                return
 
             meta: Dict[str, object] = {}
             get_inst = getattr(self.board_manager, "get_instance", None)
@@ -327,24 +411,35 @@ class GatewayRemoteClient:
                 metadata=meta,
                 validate_immediately=True,
                 record_rejected=True,
+                idempotency_key=idem_key,
+                gateway_boot_id=self.gateway_boot_id,
             )
         except JobValidationError as exc:
             self._cleanup_artifact(job_id, force=True)
+            if exc.code == "duplicate_job_id" and self._is_locally_cancelled(job_id):
+                return
+            if self.job_manager.fail_acknowledged_job(job_id, error_code=exc.code, error_message=exc.message, status="failed"):
+                self._emit_failed_result(job_id, board_id, exc.code, exc.message, idempotency_key=idem_key)
+                return
             # Do NOT poison board_manager operational_status on user validation errors!
-            self._emit_failed_result(job_id, board_id, exc.code, exc.message)
+            self._emit_failed_result(job_id, board_id, exc.code, exc.message, idempotency_key=idem_key)
             return
         except Exception as exc:
             self._cleanup_artifact(job_id, force=True)
             if str(exc) == "job_cancelled":
                 with self._pipeline_lock:
                     self._cancelled_jobs.discard(job_id)
-                self._emit_failed_result(job_id, board_id, "cancelled", "Job cancelled during download", status="cancelled")
+                self._emit_failed_result(job_id, board_id, "cancelled", "Job cancelled during download", status="cancelled", idempotency_key=idem_key)
             else:
+                msg_err = redact_secret(str(exc), self.gateway_token)
+                self.job_manager.fail_acknowledged_job(job_id, error_code="gateway_transfer_error", error_message=msg_err, status="interrupted")
                 self._emit_failed_result(
                     job_id,
                     board_id,
                     "gateway_transfer_error",
-                    redact_secret(str(exc), self.gateway_token),
+                    msg_err,
+                    status="interrupted",
+                    idempotency_key=idem_key,
                 )
             return
 
@@ -354,6 +449,86 @@ class GatewayRemoteClient:
         if ev is not None:
             ev.set()
 
+    def _run_cleanup_job(self, job_row: Dict[str, object]) -> None:
+        jid = str(job_row["job_id"])
+        bid = str(job_row["board_id"])
+        cid = str(job_row.get("cleanup_cycle_id") or "")
+        ikey = str(job_row.get("idempotency_key") or "")
+        meta = job_row.get("metadata") if isinstance(job_row.get("metadata"), dict) else {}
+        baseline_id = str(meta.get("baseline_id") or "")
+        spec = self.baseline_registry.get(baseline_id)
+        self.job_manager.update_cleanup_job_status(jid, "cleaning", "Running cleanup adapter")
+        self._enqueue({
+            "type": "job_update",
+            "job_id": jid,
+            "board_id": bid,
+            "job_type": JobType.CLEANUP.value,
+            "idempotency_key": ikey,
+            "cleanup_cycle_id": cid,
+            "status": "cleaning",
+            "note": "Running cleanup adapter",
+        })
+        if spec is None:
+            result_dict: Dict[str, object] = {
+                "job_id": jid,
+                "board_id": bid,
+                "job_type": JobType.CLEANUP.value,
+                "idempotency_key": ikey,
+                "cleanup_cycle_id": cid,
+                "status": CleanupStatus.QUARANTINED.value,
+                "dirty_flag_cleared": False,
+                "quarantine_required": True,
+                "error": {"code": "baseline_not_found", "message": f"Unknown baseline '{baseline_id}'"},
+            }
+        else:
+            candidates = meta.get("candidate_devices") if isinstance(meta.get("candidate_devices"), list) else []
+            req = CleanupRequest(
+                board_id=bid,
+                baseline_id=baseline_id,
+                trigger=CleanupTrigger.USER_RELEASE,
+                job_id=jid,
+                requested_by="remote-server",
+                ftdi_serial=str(meta.get("ftdi_serial")) if meta.get("ftdi_serial") else None,
+                usb_path=str(meta.get("usb_path")) if meta.get("usb_path") else None,
+                busdev_num=str(meta.get("busdev_num")) if meta.get("busdev_num") else None,
+            )
+            cres = self.cleanup_dispatcher.dispatch(
+                req,
+                spec,
+                candidate_devices=candidates,
+                slot_ftdi_serial=str(meta.get("slot_ftdi_serial")) if meta.get("slot_ftdi_serial") else None,
+            )
+            result_dict = cres.to_dict()
+            result_dict["job_type"] = JobType.CLEANUP.value
+            result_dict["idempotency_key"] = ikey
+            result_dict["cleanup_cycle_id"] = cid
+        if str(result_dict.get("status") or "").strip().lower() == CleanupStatus.CLEANED.value:
+            self.job_manager.update_cleanup_job_status(jid, "verifying_clean", "Verifying cleanup evidence")
+            self._enqueue({
+                "type": "job_update",
+                "job_id": jid,
+                "board_id": bid,
+                "job_type": JobType.CLEANUP.value,
+                "idempotency_key": ikey,
+                "cleanup_cycle_id": cid,
+                "status": "verifying_clean",
+                "note": "Verifying cleanup evidence",
+            })
+        saved = self.job_manager.record_cleanup_result(jid, result_dict)
+        out_res = dict(saved.get("result") or result_dict)
+        self._enqueue({
+            "type": "job_result",
+            "job_id": jid,
+            "board_id": bid,
+            "job_type": JobType.CLEANUP.value,
+            "idempotency_key": ikey,
+            "cleanup_cycle_id": cid,
+            "result": out_res,
+        })
+        with self._pipeline_lock:
+            self._job_board_map.pop(jid, None)
+            self._job_meta_map.pop(jid, None)
+
     def _intake_loop(self, board_id: str, iq: "queue.Queue[Optional[Dict[str, object]]]") -> None:
         while not self._stop.is_set():
             try:
@@ -362,13 +537,29 @@ class GatewayRemoteClient:
                 continue
             if msg is None:
                 break
-            self._intake_job(msg)
+            if str(msg.get("type") or "") == "cleanup_assign" or str(msg.get("job_type") or "") == JobType.CLEANUP.value:
+                with self._pipeline_lock:
+                    ev = self._exec_wake.get(board_id)
+                if ev is not None:
+                    ev.set()
+            else:
+                self._intake_job(msg)
 
     def _run_one_queued(self, board_id: str) -> bool:
-        """Pop and run the oldest queued job for ``board_id`` strictly serially."""
+        """Pop and run the oldest queued program or acknowledged cleanup job for ``board_id`` serially."""
         def on_status(jid: str, st: str, note: str) -> None:
             if st in ("validating", "programming"):
-                self._enqueue({"type": "job_update", "job_id": jid, "status": st, "note": note})
+                with self._pipeline_lock:
+                    jmeta = self._job_meta_map.get(jid, {})
+                self._enqueue({
+                    "type": "job_update",
+                    "job_id": jid,
+                    "board_id": board_id,
+                    "job_type": JobType.PROGRAM.value,
+                    "idempotency_key": jmeta.get("idempotency_key"),
+                    "status": st,
+                    "note": note,
+                })
 
         final_job = None
         started_jid: Optional[str] = None
@@ -380,18 +571,23 @@ class GatewayRemoteClient:
         }
         marked_started = False
         try:
-            # Peek oldest queued job_id so board_manager tracks active job cleanly.
-            queued = self.job_manager.list_jobs(board_id=board_id, status="queued", limit=1)
-            if not queued:
-                return False
-            # list_jobs returns newest first; claim oldest via _claim_next_queued inside process_next.
             with self.job_manager._db_lock:
                 row = self.job_manager._conn.execute(
-                    "SELECT job_id FROM jobs WHERE board_id = ? AND status = 'queued' ORDER BY rowid ASC LIMIT 1",
+                    """
+                    SELECT job_id, job_type FROM jobs
+                    WHERE board_id = ?
+                      AND ((job_type = 'program' AND status = 'queued')
+                        OR (job_type = 'cleanup' AND status = 'acknowledged'))
+                    ORDER BY rowid ASC LIMIT 1
+                    """,
                     (board_id,),
                 ).fetchone()
             if row is None:
                 return False
+            if str(row["job_type"] or JobType.PROGRAM.value) == JobType.CLEANUP.value:
+                cleanup_row = self.job_manager.get_job(str(row["job_id"]))
+                self._run_cleanup_job(cleanup_row)
+                return True
             started_jid = str(row["job_id"])
             result["job_id"] = started_jid
             try:
@@ -460,10 +656,22 @@ class GatewayRemoteClient:
                     pass
             if started_jid:
                 self._cleanup_artifact(started_jid)
-                if result.get("status") != "cancelled":
-                    self._enqueue({"type": "job_result", "job_id": started_jid, "result": result})
                 with self._pipeline_lock:
+                    jmeta = self._job_meta_map.pop(started_jid, {})
                     self._job_board_map.pop(started_jid, None)
+                if result.get("status") != "cancelled":
+                    result.setdefault("board_id", board_id)
+                    result.setdefault("job_type", JobType.PROGRAM.value)
+                    if jmeta.get("idempotency_key"):
+                        result.setdefault("idempotency_key", jmeta["idempotency_key"])
+                    self._enqueue({
+                        "type": "job_result",
+                        "job_id": started_jid,
+                        "board_id": board_id,
+                        "job_type": JobType.PROGRAM.value,
+                        "idempotency_key": jmeta.get("idempotency_key"),
+                        "result": result,
+                    })
         return True
 
     def _exec_loop(self, board_id: str, wake: threading.Event) -> None:
@@ -479,11 +687,178 @@ class GatewayRemoteClient:
         if not SAFE_BOARD_ID_RE.match(board_id) or not SAFE_JOB_ID_RE.match(job_id):
             self._emit_failed_result(job_id or "invalid", board_id or "invalid", "invalid_assign", "Malformed job_assign")
             return
-        self._ensure_board_pipeline(board_id)
-        with self._pipeline_lock:
-            self._job_board_map[job_id] = board_id
-            iq = self._intake_queues[board_id]
-        iq.put(msg)
+        idem_key = str(msg.get("idempotency_key") or "").strip() or build_idempotency_key(
+            JobType.PROGRAM.value, board_id, job_id=job_id
+        )
+        # Durable SQLite ACK & dedup BEFORE queueing intake/execution.
+        try:
+            ack = self.job_manager.record_remote_ack(
+                job_id=job_id,
+                idempotency_key=idem_key,
+                board_id=board_id,
+                job_type=JobType.PROGRAM.value,
+                gateway_boot_id=self.gateway_boot_id,
+                requested_by="remote-server",
+                expected_sha256=str(msg.get("sha256") or "") or None,
+            )
+        except JobValidationError as exc:
+            # Never emit accepted=True / duplicate=True on conflict or validation rejection.
+            self._enqueue({
+                "type": "job_ack",
+                "job_id": job_id,
+                "idempotency_key": idem_key,
+                "board_id": board_id,
+                "gateway_boot_id": self.gateway_boot_id,
+                "accepted": False,
+                "duplicate": False,
+                "error": {"code": exc.code, "message": exc.message},
+            })
+            return
+        self._emit_job_ack(
+            job_id=job_id,
+            idempotency_key=idem_key,
+            board_id=board_id,
+            duplicate=bool(ack.get("duplicate")),
+        )
+        if ack.get("duplicate"):
+            stored = ack.get("job") if isinstance(ack.get("job"), dict) else None
+            if stored and str(stored.get("status")) in ("programmed", "failed", "cancelled", "interrupted") and not stored.get("result_acked"):
+                res_obj = stored.get("result") if isinstance(stored.get("result"), dict) else {"job_id": job_id, "board_id": board_id, "status": stored.get("status")}
+                self._enqueue({
+                    "type": "job_result",
+                    "job_id": job_id,
+                    "board_id": board_id,
+                    "job_type": JobType.PROGRAM.value,
+                    "idempotency_key": idem_key,
+                    "result": res_obj,
+                })
+            return
+        try:
+            self._ensure_board_pipeline(board_id)
+            with self._pipeline_lock:
+                self._job_board_map[job_id] = board_id
+                self._job_meta_map[job_id] = {"idempotency_key": idem_key, "job_type": JobType.PROGRAM.value}
+                iq = self._intake_queues[board_id]
+            iq.put_nowait(msg)
+        except Exception as exc:
+            err_msg = f"Failed to enqueue job after ACK: {type(exc).__name__}: {exc}"
+            self.job_manager.fail_acknowledged_job(
+                job_id,
+                error_code="intake_enqueue_failed",
+                error_message=err_msg,
+                status="interrupted",
+            )
+            with self._pipeline_lock:
+                self._job_board_map.pop(job_id, None)
+                self._job_meta_map.pop(job_id, None)
+            self._emit_failed_result(
+                job_id,
+                board_id,
+                "intake_enqueue_failed",
+                err_msg,
+                status="interrupted",
+                idempotency_key=idem_key,
+            )
+
+    def _handle_cleanup_assign(self, msg: Dict[str, object]) -> None:
+        job_id = str(msg.get("job_id") or "").strip()
+        board_id = str(msg.get("board_id") or "").strip()
+        idem_key = str(msg.get("idempotency_key") or "").strip()
+        cycle_id = str(msg.get("cleanup_cycle_id") or "").strip()
+        if not SAFE_BOARD_ID_RE.match(board_id) or not SAFE_JOB_ID_RE.match(job_id) or not idem_key or not cycle_id:
+            self._emit_failed_result(
+                job_id or "invalid",
+                board_id or "invalid",
+                "invalid_assign",
+                "Malformed cleanup_assign (missing job_id, board_id, idempotency_key, or cleanup_cycle_id)",
+                job_type=JobType.CLEANUP.value,
+                idempotency_key=idem_key or None,
+                cleanup_cycle_id=cycle_id or None,
+            )
+            return
+        meta = {
+            "baseline_id": str(msg.get("baseline_id") or ""),
+            "cleanup_strategy": str(msg.get("cleanup_strategy") or ""),
+            "ftdi_serial": msg.get("ftdi_serial"),
+            "usb_path": msg.get("usb_path"),
+            "busdev_num": msg.get("busdev_num"),
+            "slot_ftdi_serial": msg.get("slot_ftdi_serial"),
+            "candidate_devices": msg.get("candidate_devices") if isinstance(msg.get("candidate_devices"), list) else [],
+        }
+        try:
+            ack = self.job_manager.record_remote_ack(
+                job_id=job_id,
+                idempotency_key=idem_key,
+                board_id=board_id,
+                job_type=JobType.CLEANUP.value,
+                cleanup_cycle_id=cycle_id,
+                gateway_boot_id=self.gateway_boot_id,
+                requested_by="remote-server",
+                baseline_id=str(msg.get("baseline_id") or ""),
+                metadata=meta,
+            )
+        except JobValidationError as exc:
+            self._enqueue({
+                "type": "job_ack",
+                "job_id": job_id,
+                "idempotency_key": idem_key,
+                "board_id": board_id,
+                "cleanup_cycle_id": cycle_id,
+                "gateway_boot_id": self.gateway_boot_id,
+                "accepted": False,
+                "duplicate": False,
+                "error": {"code": exc.code, "message": exc.message},
+            })
+            return
+        self._emit_job_ack(
+            job_id=job_id,
+            idempotency_key=idem_key,
+            board_id=board_id,
+            cleanup_cycle_id=cycle_id,
+            duplicate=bool(ack.get("duplicate")),
+        )
+        if ack.get("duplicate"):
+            stored = ack.get("job") if isinstance(ack.get("job"), dict) else None
+            if stored and str(stored.get("status")) in ("cleaned", "failed", "not_supported", "quarantined", "interrupted") and not stored.get("result_acked"):
+                res_obj = stored.get("result") if isinstance(stored.get("result"), dict) else {"job_id": job_id, "board_id": board_id, "status": stored.get("status")}
+                self._enqueue({
+                    "type": "job_result",
+                    "job_id": job_id,
+                    "board_id": board_id,
+                    "job_type": JobType.CLEANUP.value,
+                    "idempotency_key": idem_key,
+                    "cleanup_cycle_id": cycle_id,
+                    "result": res_obj,
+                })
+            return
+        try:
+            self._ensure_board_pipeline(board_id)
+            with self._pipeline_lock:
+                self._job_board_map[job_id] = board_id
+                self._job_meta_map[job_id] = {"idempotency_key": idem_key, "job_type": JobType.CLEANUP.value, "cleanup_cycle_id": cycle_id}
+                ev = self._exec_wake[board_id]
+            ev.set()
+        except Exception as exc:
+            err_msg = f"Failed to wake cleanup executor after ACK: {type(exc).__name__}: {exc}"
+            self.job_manager.fail_acknowledged_job(
+                job_id,
+                error_code="intake_enqueue_failed",
+                error_message=err_msg,
+                status="interrupted",
+            )
+            with self._pipeline_lock:
+                self._job_board_map.pop(job_id, None)
+                self._job_meta_map.pop(job_id, None)
+            self._emit_failed_result(
+                job_id,
+                board_id,
+                "intake_enqueue_failed",
+                err_msg,
+                status="interrupted",
+                job_type=JobType.CLEANUP.value,
+                idempotency_key=idem_key,
+                cleanup_cycle_id=cycle_id,
+            )
 
     def _handle_job_cancel(self, msg: Dict[str, object]) -> None:
         job_id = str(msg.get("job_id") or "").strip()
@@ -611,17 +986,56 @@ class GatewayRemoteClient:
                 boards = self._refresh_and_collect_boards()
                 get_unassigned = getattr(self.board_manager, "get_unassigned_devices", None)
                 last_unassigned = get_unassigned() if callable(get_unassigned) else []
+                active_for_rec = [
+                    {
+                        "job_id": j["job_id"],
+                        "board_id": j["board_id"],
+                        "job_type": j.get("job_type", "program"),
+                        "idempotency_key": j.get("idempotency_key"),
+                        "cleanup_cycle_id": j.get("cleanup_cycle_id"),
+                        "status": j["status"],
+                        "gateway_boot_id": j.get("gateway_boot_id"),
+                    }
+                    for j in self.job_manager.list_active_jobs_for_reconcile()
+                ]
+                unacked_for_rec = [
+                    {
+                        "job_id": j["job_id"],
+                        "board_id": j["board_id"],
+                        "job_type": j.get("job_type", "program"),
+                        "idempotency_key": j.get("idempotency_key"),
+                        "cleanup_cycle_id": j.get("cleanup_cycle_id"),
+                        "status": j["status"],
+                        "result": j.get("result") or {"job_id": j["job_id"], "board_id": j["board_id"], "status": j["status"]},
+                    }
+                    for j in self.job_manager.list_unacked_results()
+                ]
+                recovered_for_rec = [
+                    {
+                        "job_id": j["job_id"],
+                        "board_id": j["board_id"],
+                        "job_type": j.get("job_type", "program"),
+                        "idempotency_key": j.get("idempotency_key"),
+                        "cleanup_cycle_id": j.get("cleanup_cycle_id"),
+                        "error_code": j.get("error_code"),
+                    }
+                    for j in self.job_manager.list_recovered_interrupted_jobs()
+                ]
                 ws.send_json(
                     {
                         "type": "register",
                         "gateway_id": self.gateway_id,
+                        "gateway_boot_id": self.gateway_boot_id,
                         "capabilities": {
                             "build_location": "host_pc_only",
                             "modes": ["sram"],
-                            "features": ["fifo_per_board", "job_cancel", "board_scan", "usb_selector", "slot_registry"],
+                            "features": ["fifo_per_board", "job_cancel", "board_scan", "usb_selector", "slot_registry", "job_ack", "idempotency"],
                         },
                         "boards": boards,
                         "unassigned_devices": last_unassigned,
+                        "active_jobs": active_for_rec,
+                        "unacked_results": unacked_for_rec,
+                        "recovered_jobs": recovered_for_rec,
                     }
                 )
 
@@ -648,6 +1062,12 @@ class GatewayRemoteClient:
                     mtype = msg.get("type")
                     if mtype == "job_assign":
                         self._handle_job_assign(msg)
+                    elif mtype == "cleanup_assign":
+                        self._handle_cleanup_assign(msg)
+                    elif mtype == "job_result_ack":
+                        ack_jid = str(msg.get("job_id") or "").strip()
+                        if SAFE_JOB_ID_RE.match(ack_jid):
+                            self.job_manager.mark_result_acked(ack_jid)
                     elif mtype == "job_cancel":
                         self._handle_job_cancel(msg)
                     elif mtype == "board_scan":
