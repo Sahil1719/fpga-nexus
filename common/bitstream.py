@@ -763,12 +763,82 @@ def validate_forgefpga_bitstream_file(
 
 ICE40_SYNC_WORD = b"\x7e\xaa\x99\x7e"
 ICE40_WAKEUP_TAIL = b"\x01\x06\x00"
+ICE40_SPECIAL_CMD = 0x01
+ICE40_SUBCMD_CRAM_DATA = 0x01
+ICE40_SUBCMD_BRAM_DATA = 0x03
+ICE40_SUBCMD_CRC_RESET = 0x05
+ICE40_SUBCMD_WAKEUP = 0x06
+ICE40_SUBCMD_REBOOT = 0x08
+ICE40_FREQ_CMD = 0x51
+ICE40_CRC_CMD = 0x22
+ICE40_PREAMBLE_MAX_BYTES = 64
 ICE40_UP5K_MIN_BYTES = 100_000
 ICE40_UP5K_MAX_BYTES = 120_000
 
 
+def crc16_ccitt_ice40(data: bytes, init: int = 0xFFFF) -> int:
+    """Compute big-endian CRC-16-CCITT (poly 0x1021, init 0xFFFF) used by iCE40 bitstreams."""
+    crc = init & 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def _parse_ice40_preamble(data: bytes, sync_off: int) -> Tuple[bool, Optional[int]]:
+    """Token-parse iCE40 preamble commands after the sync word using lower-nibble payload lengths.
+
+    Stops at the start of bulk CRAM/BRAM data (0x01 0x01 / 0x01 0x03), CRC check (0x22),
+    wakeup (0x01 0x06), reboot (0x01 0x08), or the preamble scan limit.
+    Rejects duplicate CRC-reset (0x01 0x05) commands fail-closed.
+    """
+    pos = sync_off + len(ICE40_SYNC_WORD)
+    trailer_limit = len(data) - 6
+    preamble_limit = min(trailer_limit, pos + ICE40_PREAMBLE_MAX_BYTES)
+    saw_cram_header = False
+    crc_reset_offsets: list[int] = []
+
+    while pos < preamble_limit:
+        cmd = data[pos]
+        payload_len = cmd & 0x0F
+        payload_start = pos + 1
+        payload_end = payload_start + payload_len
+        if payload_end > trailer_limit:
+            raise BitstreamValidationError(
+                "invalid_bitstream_header",
+                f"Truncated iCE40 preamble command 0x{cmd:02x} at offset 0x{pos:x}",
+            )
+        if cmd == ICE40_FREQ_CMD and payload_len == 1 and data[payload_start] == 0x00:
+            saw_cram_header = True
+        elif cmd == ICE40_CRC_CMD:
+            break
+        elif cmd == ICE40_SPECIAL_CMD and payload_len == 1:
+            subcmd = data[payload_start]
+            if subcmd == ICE40_SUBCMD_CRC_RESET:
+                crc_reset_offsets.append(pos)
+                if len(crc_reset_offsets) > 1:
+                    raise BitstreamValidationError(
+                        "invalid_bitstream_crc",
+                        "iCE40 .bin contains duplicate CRC reset command (0x0105) in preamble",
+                    )
+            elif subcmd in (
+                ICE40_SUBCMD_CRAM_DATA,
+                ICE40_SUBCMD_BRAM_DATA,
+                ICE40_SUBCMD_WAKEUP,
+                ICE40_SUBCMD_REBOOT,
+            ):
+                break
+        pos = payload_end
+
+    return saw_cram_header, (crc_reset_offsets[0] if crc_reset_offsets else None)
+
+
 def parse_ice40_bin_header(data: bytes) -> Dict[str, object]:
-    """Validate structural markers of an icepack-generated iCE40UP5K ``.bin`` bitstream."""
+    """Validate structure and CRC-16-CCITT of an icepack-generated iCE40UP5K ``.bin`` bitstream."""
     total_size = len(data)
     if total_size == 0:
         raise BitstreamValidationError("empty_bitstream", "Bitstream file is empty")
@@ -798,19 +868,40 @@ def parse_ice40_bin_header(data: bytes) -> Dict[str, object]:
             "missing_sync_word",
             "iCE40 preamble sync word (0x7EAA997E) not found in bitstream header",
         )
-    if b"\x51\x00" not in data[sync_off + 4 : sync_off + 24]:
-        raise BitstreamValidationError(
-            "invalid_bitstream_header",
-            "Missing iCE40 CRAM command header after sync word",
-        )
     if not data.endswith(ICE40_WAKEUP_TAIL):
         raise BitstreamValidationError(
             "invalid_bitstream_header",
             "iCE40 .bin is missing expected wakeup trailer (0x010600)",
         )
+    saw_cram_header, rst_off = _parse_ice40_preamble(data, sync_off)
+    if not saw_cram_header:
+        raise BitstreamValidationError(
+            "invalid_bitstream_header",
+            "Missing iCE40 CRAM command header after sync word",
+        )
+    if rst_off is None:
+        raise BitstreamValidationError(
+            "invalid_bitstream_crc",
+            "iCE40 .bin is missing CRC reset command (0x0105) in preamble",
+        )
+    if total_size < rst_off + 8 or data[-6] != ICE40_CRC_CMD:
+        raise BitstreamValidationError(
+            "invalid_bitstream_crc",
+            "iCE40 .bin is missing CRC-16 check command (0x22) before wakeup trailer",
+        )
+    stored_crc = int.from_bytes(data[-5:-3], "big")
+    # Include payload and 0x22 command byte; exclude the 2 stored CRC bytes and 0x010600 tail.
+    calc_crc = crc16_ccitt_ice40(data[rst_off + 2 : -5])
+    if calc_crc != stored_crc:
+        raise BitstreamValidationError(
+            "bitstream_crc_mismatch",
+            f"iCE40 .bin CRC-16-CCITT mismatch (stored 0x{stored_crc:04x}, calculated 0x{calc_crc:04x})",
+        )
     return {
         "sync_word_offset": sync_off,
         "data_length_bytes": total_size - sync_off,
+        "crc_reset_offset": rst_off,
+        "crc16_ccitt": stored_crc,
     }
 
 
