@@ -24,6 +24,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from common.baselines import (
+    DEFAULT_DISCONNECT_CLEANUP_GRACE_SECONDS,
+    BaselineValidationError,
+    CleanupState,
+    get_baseline_for_board,
+)
 from common.boards import SUPPORTED_BOARDS
 from common.mdp_configs import get_mdp_config, list_mdp_configs
 from common.security import (
@@ -47,6 +53,50 @@ DEFAULT_PLATFORM_SETTINGS: Dict[str, object] = {
     "maintenance_mode": False,
     "bitstream_retention_hours": 168.0,
     "bitstream_max_mib": 2048,
+    "disconnect_cleanup_grace_seconds": DEFAULT_DISCONNECT_CLEANUP_GRACE_SECONDS,
+    # Explicit Phase 1 gate: kept False until Phase 2 rollout activates dirty-state blocking.
+    # Phase 2 must also call mark_board_dirty() before dispatching any mutating job and
+    # invalidate stale clean evidence after an unsafe restart or lost gateway state.
+    "enforce_dirty_state": False,
+}
+
+# Valid universal cleanup state-machine transitions (M24 Phase 1 hardening).
+# Direct jumps such as QUARANTINED -> IDLE or CLEANUP_FAILED -> IDLE are forbidden.
+ALLOWED_CLEANUP_TRANSITIONS: Dict[CleanupState, frozenset[CleanupState]] = {
+    CleanupState.UNKNOWN_DIRTY: frozenset({
+        CleanupState.RELEASE_REQUESTED,
+        CleanupState.CLEANING,
+        CleanupState.QUARANTINED,
+    }),
+    CleanupState.IDLE: frozenset({
+        CleanupState.UNKNOWN_DIRTY,
+        CleanupState.RELEASE_REQUESTED,
+        CleanupState.CLEANING,
+        CleanupState.QUARANTINED,
+    }),
+    CleanupState.RELEASE_REQUESTED: frozenset({
+        CleanupState.CLEANING,
+        CleanupState.CLEANUP_FAILED,
+        CleanupState.QUARANTINED,
+        CleanupState.UNKNOWN_DIRTY,
+    }),
+    CleanupState.CLEANING: frozenset({
+        CleanupState.VERIFYING_CLEAN,
+        CleanupState.CLEANUP_FAILED,
+        CleanupState.QUARANTINED,
+    }),
+    CleanupState.VERIFYING_CLEAN: frozenset({
+        CleanupState.IDLE,
+        CleanupState.CLEANUP_FAILED,
+        CleanupState.QUARANTINED,
+    }),
+    CleanupState.CLEANUP_FAILED: frozenset({
+        CleanupState.QUARANTINED,
+        CleanupState.RELEASE_REQUESTED,
+    }),
+    CleanupState.QUARANTINED: frozenset({
+        CleanupState.RELEASE_REQUESTED,
+    }),
 }
 
 
@@ -323,6 +373,37 @@ class CentralStore:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN configuration_profile TEXT;")
             if "slot_meta_json" not in bcols:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN slot_meta_json TEXT;")
+            # Additive M24 Phase 1 cleanup lifecycle columns (new/unverified boards default to unknown_dirty).
+            if "cleanup_state" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN cleanup_state TEXT NOT NULL DEFAULT 'unknown_dirty';")
+            if "dirty_flag" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN dirty_flag INTEGER NOT NULL DEFAULT 1;")
+            if "last_cleaned_at" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN last_cleaned_at TEXT;")
+            if "last_cleanup_job_id" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN last_cleanup_job_id TEXT;")
+            if "cleanup_error_json" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN cleanup_error_json TEXT;")
+            if "cleanup_cycle_id" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN cleanup_cycle_id TEXT;")
+            # Ensure every board row has a unique non-empty cleanup_cycle_id for cycle-bound evidence.
+            missing_cycles = self._conn.execute(
+                "SELECT board_id FROM boards WHERE cleanup_cycle_id IS NULL OR TRIM(cleanup_cycle_id) = ''"
+            ).fetchall()
+            for mc_row in missing_cycles:
+                self._conn.execute(
+                    "UPDATE boards SET cleanup_cycle_id = ? WHERE board_id = ?",
+                    (uuid.uuid4().hex, mc_row["board_id"]),
+                )
+            # Normalize legacy/unverified rows where cleanup_state='idle' without verified clean evidence.
+            self._conn.execute(
+                """
+                UPDATE boards
+                SET cleanup_state = 'unknown_dirty'
+                WHERE cleanup_state = 'idle'
+                  AND (dirty_flag = 1 OR last_cleanup_job_id IS NULL OR last_cleaned_at IS NULL)
+                """
+            )
             # Additive M19 administrator-managed physical slot registry (serial-first, usb_path fallback).
             self._conn.executescript(
                 """
@@ -374,6 +455,14 @@ class CentralStore:
                 self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN project_id TEXT;")
             if "artifact_id" not in jcols:
                 self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN artifact_id TEXT;")
+            if "job_type" not in jcols:
+                self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN job_type TEXT NOT NULL DEFAULT 'program';")
+            if "cleanup_baseline_id" not in jcols:
+                self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN cleanup_baseline_id TEXT;")
+            if "cleanup_strategy" not in jcols:
+                self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN cleanup_strategy TEXT;")
+            if "cleanup_cycle_id" not in jcols:
+                self._conn.execute("ALTER TABLE remote_jobs ADD COLUMN cleanup_cycle_id TEXT;")
             # Platform settings table (seeded non-destructively).
             self._conn.execute(
                 """
@@ -496,6 +585,18 @@ class CentralStore:
             elif k == "bitstream_max_mib":
                 if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 102400:
                     raise ServerStoreError(400, "invalid_setting", "bitstream_max_mib must be 0 to 102400")
+                updated[k] = v
+            elif k == "disconnect_cleanup_grace_seconds":
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 86400:
+                    raise ServerStoreError(
+                        400,
+                        "invalid_setting",
+                        "disconnect_cleanup_grace_seconds must be an integer between 0 and 86400",
+                    )
+                updated[k] = v
+            elif k == "enforce_dirty_state":
+                if not isinstance(v, bool):
+                    raise ServerStoreError(400, "invalid_setting", "enforce_dirty_state must be a boolean")
                 updated[k] = v
         if int(updated["min_reservation_ttl_seconds"]) > int(updated["max_reservation_ttl_seconds"]):
             raise ServerStoreError(400, "invalid_setting", "min_reservation_ttl_seconds cannot exceed max_reservation_ttl_seconds")
@@ -980,8 +1081,8 @@ class CentralStore:
                     usb_detected, jtag_detected, hardware_detected,
                     detected_fpga_model, operational_status, programming_state,
                     error_json, usb_identity_json, configuration_profile, slot_meta_json,
-                    last_scan_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cleanup_cycle_id, last_scan_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(board_id) DO UPDATE SET
                     gateway_id = excluded.gateway_id,
                     display_name = excluded.display_name,
@@ -996,6 +1097,7 @@ class CentralStore:
                     usb_identity_json = excluded.usb_identity_json,
                     configuration_profile = COALESCE(excluded.configuration_profile, boards.configuration_profile),
                     slot_meta_json = COALESCE(excluded.slot_meta_json, boards.slot_meta_json),
+                    cleanup_cycle_id = COALESCE(boards.cleanup_cycle_id, excluded.cleanup_cycle_id),
                     last_scan_at = excluded.last_scan_at,
                     updated_at = excluded.updated_at
                 """,
@@ -1014,6 +1116,7 @@ class CentralStore:
                     json.dumps(usb_id) if usb_id else None,
                     cfg_prof,
                     slot_meta_json,
+                    uuid.uuid4().hex,
                     payload.get("last_scan_at"),
                     now,
                 ),
@@ -1202,16 +1305,18 @@ class CentralStore:
                 """
                 INSERT INTO boards (
                     board_id, gateway_id, display_name, fpga_part,
-                    operational_status, programming_state, configuration_profile, updated_at
-                ) VALUES (?, ?, ?, ?, 'offline', 'idle', ?, ?)
+                    operational_status, programming_state, configuration_profile,
+                    cleanup_cycle_id, updated_at
+                ) VALUES (?, ?, ?, ?, 'offline', 'idle', ?, ?, ?)
                 ON CONFLICT(board_id) DO UPDATE SET
                     gateway_id = excluded.gateway_id,
                     display_name = excluded.display_name,
                     fpga_part = excluded.fpga_part,
                     configuration_profile = excluded.configuration_profile,
+                    cleanup_cycle_id = COALESCE(boards.cleanup_cycle_id, excluded.cleanup_cycle_id),
                     updated_at = excluded.updated_at
                 """,
-                (slot_id, gateway_id, display_name, fpga_part, cfg.config_id, now),
+                (slot_id, gateway_id, display_name, fpga_part, cfg.config_id, uuid.uuid4().hex, now),
             )
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM physical_slots WHERE slot_id = ?", (slot_id,)).fetchone()
@@ -1702,6 +1807,39 @@ class CentralStore:
 
         maint_mode = bool(row["maintenance_mode"]) if "maintenance_mode" in row_keys else False
         maint_note = (row["maintenance_note"] if "maintenance_note" in row_keys else None) or None
+        cleanup_state = (
+            str(row["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+            if "cleanup_state" in row_keys
+            else CleanupState.UNKNOWN_DIRTY.value
+        )
+        dirty_flag = bool(row["dirty_flag"]) if "dirty_flag" in row_keys else True
+        last_cleaned_at = row["last_cleaned_at"] if "last_cleaned_at" in row_keys else None
+        last_cleanup_job_id = row["last_cleanup_job_id"] if "last_cleanup_job_id" in row_keys else None
+        cleanup_cycle_id = row["cleanup_cycle_id"] if "cleanup_cycle_id" in row_keys else None
+        cleanup_error = (
+            json.loads(row["cleanup_error_json"])
+            if ("cleanup_error_json" in row_keys and row["cleanup_error_json"])
+            else None
+        )
+        eds_row = self._conn.execute(
+            "SELECT value_json FROM platform_settings WHERE key = 'enforce_dirty_state'"
+        ).fetchone()
+        enforce_dirty_state = bool(json.loads(eds_row["value_json"])) if eds_row else False
+        baseline_auto_cleanup = False
+        baseline_id = None
+        if profile is not None:
+            try:
+                bl = get_baseline_for_board(profile.board_id, cfg_prof_id)
+                baseline_auto_cleanup = bool(bl.auto_cleanup_supported)
+                baseline_id = bl.baseline_id
+            except BaselineValidationError:
+                pass
+        has_verified_clean = bool(
+            (not dirty_flag)
+            and cleanup_state == CleanupState.IDLE.value
+            and bool(last_cleaned_at)
+            and bool(last_cleanup_job_id)
+        )
 
         if maint_mode:
             avail = "maintenance"
@@ -1722,6 +1860,35 @@ class CentralStore:
                 if cfg_obj is not None and cfg_obj.unavailable_reason
                 else "Programming adapter for this configuration is not yet implemented"
             )
+        elif cleanup_state in (CleanupState.CLEANUP_FAILED.value, CleanupState.QUARANTINED.value):
+            avail = "maintenance"
+            scan_state = "quarantined"
+            display_status = "QUARANTINED"
+            status_reason = (
+                str(cleanup_error.get("message"))
+                if isinstance(cleanup_error, dict) and cleanup_error.get("message")
+                else "Board cleanup failed and requires administrator maintenance"
+            )
+        elif cleanup_state in (
+            CleanupState.RELEASE_REQUESTED.value,
+            CleanupState.CLEANING.value,
+            CleanupState.VERIFYING_CLEAN.value,
+        ):
+            avail = "cleaning"
+            scan_state = cleanup_state
+            display_status = "VERIFYING CLEAN" if cleanup_state == CleanupState.VERIFYING_CLEAN.value else "CLEANING"
+            status_reason = "Automatic board cleanup is in progress"
+        elif enforce_dirty_state and not has_verified_clean:
+            if not baseline_auto_cleanup:
+                avail = "maintenance"
+                scan_state = "dirty_manual_required"
+                display_status = "MAINTENANCE"
+                status_reason = "Board is dirty or unverified and requires manual cleanup before reservation"
+            else:
+                avail = "unavailable"
+                scan_state = cleanup_state
+                display_status = "CLEANUP REQUIRED"
+                status_reason = "Board is dirty or unverified and requires verified cleanup before reservation"
         elif not gw_healthy:
             avail = "offline"
             scan_state = "gateway_offline"
@@ -1836,6 +2003,14 @@ class CentralStore:
             "scan_state": scan_state,
             "maintenance_mode": maint_mode,
             "maintenance_note": maint_note,
+            "cleanup_state": cleanup_state,
+            "dirty_flag": dirty_flag,
+            "last_cleaned_at": last_cleaned_at,
+            "last_cleanup_job_id": last_cleanup_job_id,
+            "cleanup_cycle_id": cleanup_cycle_id,
+            "cleanup_error": cleanup_error,
+            "baseline_id": baseline_id,
+            "auto_cleanup_supported": baseline_auto_cleanup,
             "operational_status": op_status,
             "programming_state": row["programming_state"],
             "error_state": err,
@@ -1921,6 +2096,10 @@ class CentralStore:
             "detected": view["detected"],
             "maintenance_mode": view["maintenance_mode"],
             "maintenance_note": view["maintenance_note"],
+            "cleanup_state": view.get("cleanup_state") or CleanupState.UNKNOWN_DIRTY.value,
+            "dirty_flag": bool(view.get("dirty_flag", True)),
+            "last_cleaned_at": view.get("last_cleaned_at"),
+            "auto_cleanup_supported": bool(view.get("auto_cleanup_supported", False)),
             "operational_status": view["operational_status"],
             "programming_state": view["programming_state"],
             "access_modes": view["access_modes"],
@@ -1952,6 +2131,223 @@ class CentralStore:
             resource_type="board",
             resource_id=board_id,
             details={"enabled": bool(enabled), "note": clean_note or ""},
+        )
+        return self.get_board(board_id)
+
+    def mark_board_dirty(self, board_id: str, *, actor_type: str = "system", actor_id: str = "system", reason: str = "") -> Dict[str, object]:
+        """Persist ``dirty_flag=1``, ``cleanup_state='unknown_dirty'``, clear prior clean evidence,
+        and rotate ``cleanup_cycle_id`` before any mutating op.
+
+        Phase 2 contract: callers MUST invoke this before dispatching any mutating
+        programming job and on unsafe restarts or lost gateway state.
+        """
+        now = _iso(_now_dt())
+        new_cycle_id = uuid.uuid4().hex
+        with self._lock:
+            row = self._conn.execute("SELECT board_id FROM boards WHERE board_id = ?", (board_id,)).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+            self._conn.execute(
+                """
+                UPDATE boards
+                SET dirty_flag = 1,
+                    cleanup_state = ?,
+                    cleanup_cycle_id = ?,
+                    last_cleaned_at = NULL,
+                    last_cleanup_job_id = NULL,
+                    updated_at = ?
+                WHERE board_id = ?
+                """,
+                (CleanupState.UNKNOWN_DIRTY.value, new_cycle_id, now, board_id),
+            )
+            self._conn.commit()
+        self.audit(
+            actor_type,
+            actor_id,
+            "board_mark_dirty",
+            "ok",
+            resource_type="board",
+            resource_id=board_id,
+            details={"reason": _strip_ctrl(reason, 200), "cleanup_cycle_id": new_cycle_id},
+        )
+        return self.get_board(board_id)
+
+    def set_board_cleanup_state(
+        self,
+        board_id: str,
+        state: str | CleanupState,
+        *,
+        actor_type: str = "system",
+        actor_id: str = "system",
+        verified_clean: bool = False,
+        cleanup_job_id: Optional[str] = None,
+        error: Optional[Dict[str, object]] = None,
+    ) -> Dict[str, object]:
+        """Fail-closed cleanup state-machine transition helper (M24 Phase 1 hardened).
+
+        Enforces ``ALLOWED_CLEANUP_TRANSITIONS`` (no direct ``QUARANTINED -> IDLE`` or
+        ``CLEANUP_FAILED -> IDLE``). Transitioning to ``IDLE`` additionally requires
+        ``verified_clean=True`` and a real ``remote_jobs`` record for the same board with
+        ``job_type='cleanup'``, ``status='cleaned'``, and ``verification.verified == True``.
+        Manual administrator attestation must remain a separate, explicitly audited path.
+        """
+        try:
+            target = state if isinstance(state, CleanupState) else CleanupState(str(state).strip().lower())
+        except ValueError as exc:
+            raise ServerStoreError(400, "invalid_cleanup_state", f"Unknown cleanup_state: {state!r}") from exc
+
+        now = _iso(_now_dt())
+        if target == CleanupState.IDLE and not verified_clean:
+            raise ServerStoreError(400, "cleanup_not_verified", "Transition to idle requires verified_clean=True")
+        if target == CleanupState.IDLE and not (cleanup_job_id and str(cleanup_job_id).strip()):
+            raise ServerStoreError(400, "missing_cleanup_evidence", "Clearing dirty_flag requires cleanup_job_id evidence")
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT board_id, cleanup_state, dirty_flag, cleanup_cycle_id, maintenance_mode, maintenance_note FROM boards WHERE board_id = ?",
+                (board_id,),
+            ).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
+
+            raw_cur = str(row["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+            try:
+                current = CleanupState(raw_cur)
+            except ValueError:
+                current = CleanupState.UNKNOWN_DIRTY
+            allowed = ALLOWED_CLEANUP_TRANSITIONS.get(current, frozenset())
+            if target not in allowed:
+                raise ServerStoreError(
+                    409,
+                    "invalid_cleanup_transition",
+                    f"Invalid cleanup state transition '{current.value}' -> '{target.value}' for board '{board_id}'",
+                )
+
+            board_cycle_id = str(row["cleanup_cycle_id"] or "").strip()
+            active_cycle_id = board_cycle_id
+            err_json = json.dumps(error) if error is not None else None
+            if target == CleanupState.IDLE:
+                if not board_cycle_id:
+                    raise ServerStoreError(
+                        409,
+                        "missing_cleanup_cycle",
+                        f"Board '{board_id}' has no active cleanup_cycle_id",
+                    )
+                jid = str(cleanup_job_id).strip()
+                jrow = self._conn.execute(
+                    "SELECT job_id, board_id, job_type, status, result_json, cleanup_cycle_id FROM remote_jobs WHERE job_id = ?",
+                    (jid,),
+                ).fetchone()
+                if jrow is None:
+                    raise ServerStoreError(400, "cleanup_job_not_found", f"Cleanup job '{jid}' does not exist")
+                if str(jrow["board_id"]) != board_id:
+                    raise ServerStoreError(
+                        409,
+                        "cleanup_job_board_mismatch",
+                        f"Cleanup job '{jid}' belongs to board '{jrow['board_id']}', not '{board_id}'",
+                    )
+                if str(jrow["job_type"] or "") != "cleanup":
+                    raise ServerStoreError(
+                        409,
+                        "cleanup_job_type_mismatch",
+                        f"Job '{jid}' is not a cleanup job (job_type='{jrow['job_type']}')",
+                    )
+                if str(jrow["status"] or "") != "cleaned":
+                    raise ServerStoreError(
+                        409,
+                        "cleanup_job_not_verified",
+                        f"Cleanup job '{jid}' has non-clean status '{jrow['status']}'",
+                    )
+                job_cycle_id = str(jrow["cleanup_cycle_id"] or "").strip()
+                if not job_cycle_id or job_cycle_id != board_cycle_id:
+                    raise ServerStoreError(
+                        409,
+                        "cleanup_job_cycle_mismatch",
+                        f"Cleanup job '{jid}' does not belong to active cleanup cycle for board '{board_id}'",
+                    )
+                try:
+                    jres = json.loads(jrow["result_json"]) if jrow["result_json"] else {}
+                except json.JSONDecodeError:
+                    jres = {}
+                ver = jres.get("verification") if isinstance(jres, dict) else None
+                if not (isinstance(ver, dict) and ver.get("verified") is True):
+                    raise ServerStoreError(
+                        409,
+                        "cleanup_job_not_verified",
+                        f"Cleanup job '{jid}' lacks passing verification evidence (verification.verified != True)",
+                    )
+                self._conn.execute(
+                    """
+                    UPDATE boards
+                    SET cleanup_state = ?, dirty_flag = 0, last_cleaned_at = ?,
+                        last_cleanup_job_id = ?, cleanup_error_json = NULL, updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (target.value, now, jid, now, board_id),
+                )
+            elif target in (CleanupState.CLEANUP_FAILED, CleanupState.QUARANTINED):
+                note = (
+                    _strip_ctrl(str(error.get("message") or ""), 200)
+                    if isinstance(error, dict) and error.get("message")
+                    else "Quarantined pending cleanup verification"
+                )
+                self._conn.execute(
+                    """
+                    UPDATE boards
+                    SET cleanup_state = ?, dirty_flag = 1, maintenance_mode = 1,
+                        maintenance_note = ?, cleanup_error_json = ?, updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (target.value, note, err_json, now, board_id),
+                )
+            elif current in (
+                CleanupState.IDLE,
+                CleanupState.CLEANUP_FAILED,
+                CleanupState.QUARANTINED,
+            ) and target in (
+                CleanupState.UNKNOWN_DIRTY,
+                CleanupState.RELEASE_REQUESTED,
+                CleanupState.CLEANING,
+            ):
+                # Start a fresh cleanup cycle and invalidate prior clean evidence.
+                active_cycle_id = uuid.uuid4().hex
+                self._conn.execute(
+                    """
+                    UPDATE boards
+                    SET cleanup_state = ?, dirty_flag = 1, cleanup_cycle_id = ?,
+                        last_cleaned_at = NULL, last_cleanup_job_id = NULL,
+                        cleanup_error_json = ?, updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (target.value, active_cycle_id, err_json, now, board_id),
+                )
+            else:
+                if not active_cycle_id:
+                    active_cycle_id = uuid.uuid4().hex
+                self._conn.execute(
+                    """
+                    UPDATE boards
+                    SET cleanup_state = ?, dirty_flag = 1, cleanup_cycle_id = ?,
+                        cleanup_error_json = ?, updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (target.value, active_cycle_id, err_json, now, board_id),
+                )
+            self._conn.commit()
+        self.audit(
+            actor_type,
+            actor_id,
+            "board_cleanup_state",
+            "ok",
+            resource_type="board",
+            resource_id=board_id,
+            details={
+                "from": current.value,
+                "to": target.value,
+                "verified_clean": bool(verified_clean),
+                "cleanup_job_id": cleanup_job_id,
+                "cleanup_cycle_id": active_cycle_id,
+            },
         )
         return self.get_board(board_id)
 
@@ -1991,7 +2387,24 @@ class CentralStore:
                 raise ServerStoreError(404, "board_not_found", f"Board '{board_id}' not found")
             view = self._board_view(row)
             if view["availability"] == "maintenance":
+                if view.get("cleanup_state") in (CleanupState.CLEANUP_FAILED.value, CleanupState.QUARANTINED.value):
+                    raise ServerStoreError(409, "board_quarantined", f"Board '{board_id}' is quarantined: {view['status_reason']}")
                 raise ServerStoreError(409, "board_maintenance", f"Board '{board_id}' is under maintenance: {view['status_reason']}")
+            if view["availability"] == "cleaning" or view.get("cleanup_state") in (
+                CleanupState.RELEASE_REQUESTED.value,
+                CleanupState.CLEANING.value,
+                CleanupState.VERIFYING_CLEAN.value,
+            ):
+                raise ServerStoreError(409, "board_cleaning", f"Board '{board_id}' cleanup is in progress")
+            if bool(settings.get("enforce_dirty_state", False)) and (
+                bool(view.get("dirty_flag", True))
+                or view.get("cleanup_state") == CleanupState.UNKNOWN_DIRTY.value
+            ):
+                raise ServerStoreError(
+                    409,
+                    "board_dirty",
+                    f"Board '{board_id}' is dirty or unverified and cannot be reserved until cleaned",
+                )
             if not view.get("enabled", True):
                 raise ServerStoreError(409, "slot_disabled", f"Slot '{board_id}' is disabled by administrator")
             if not view.get("programming_enabled", True):
