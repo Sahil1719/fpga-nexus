@@ -44,6 +44,7 @@
     projectSearch: "",
     pollTimer: null,
     countdownTimer: null,
+    heartbeatTimer: null,
     confirmResolve: null,
   };
 
@@ -181,19 +182,28 @@
 
   function badgeClassFor(val) {
     const v = String(val || "").toLowerCase();
-    if (["available", "programmed", "online", "operational", "active", "connected", "ok", "passed", "passed_user_visual_confirmation", "verified", "detected", "stored", "ready"].includes(v)) {
+    if (["available", "programmed", "cleaned", "online", "operational", "active", "connected", "ok", "passed", "passed_user_visual_confirmation", "verified", "detected", "stored", "ready"].includes(v)) {
       return "badge-pass";
     }
-    if (["reserved", "busy", "queued", "dispatched", "validating", "programming", "pending", "pending check", "requires_user_confirmation", "maintenance"].includes(v)) {
+    if (["reserved", "busy", "queued", "dispatched", "acknowledged", "validating", "programming", "waiting for job", "cleaning", "verifying clean", "verifying_clean", "release_requested", "cleanup required", "pending", "pending check", "requires_user_confirmation", "maintenance", "interrupted"].includes(v)) {
       return "badge-warn";
     }
-    if (["failed", "fault", "unavailable", "not available", "offline", "not detected", "not_detected", "missing", "disconnected", "suspended", "denied", "error", "hardware_test_failed", "cancelled", "invalid"].includes(v)) {
+    if (["failed", "fault", "quarantined", "cleanup_failed", "not_supported", "unavailable", "not available", "offline", "not detected", "not_detected", "missing", "disconnected", "suspended", "denied", "error", "hardware_test_failed", "cancelled", "invalid"].includes(v)) {
       return "badge-danger";
     }
     return "badge-muted";
   }
 
   function boardDisplayStatus(b) {
+    if (b.display_status === "QUARANTINED" || b.cleanup_state === "quarantined" || b.cleanup_state === "cleanup_failed") {
+      return "QUARANTINED";
+    }
+    if (b.display_status === "WAITING FOR JOB") return "WAITING FOR JOB";
+    if (b.cleanup_state === "verifying_clean") return "VERIFYING CLEAN";
+    if (b.availability === "cleaning" || b.cleanup_state === "release_requested" || b.cleanup_state === "cleaning") {
+      return "CLEANING";
+    }
+    if (b.display_status === "CLEANUP REQUIRED") return "CLEANUP REQUIRED";
     if (b.availability === "maintenance") return "MAINTENANCE";
     if (b.availability === "offline" || b.availability === "unavailable") {
       return b.display_status === "FAULT" ? "FAULT" : "NOT AVAILABLE";
@@ -432,6 +442,21 @@
       }
     }, 2000);
     state.countdownTimer = setInterval(updateCountdowns, 1000);
+    state.heartbeatTimer = setInterval(() => {
+      if (!state.user || !api.token) {
+        stopPolling();
+        return;
+      }
+      if (!state.boards.some((b) => isBoardMine(b))) return;
+      api.sessionHeartbeat().catch((err) => {
+        if (err && (err.status === 401 || err.status === 403)) {
+          api.setToken(null);
+          state.user = null;
+          showAuth();
+          toast(err.message || "Session expired.", "error");
+        }
+      });
+    }, 60000);
   }
 
   function stopPolling() {
@@ -442,6 +467,10 @@
     if (state.countdownTimer) {
       clearInterval(state.countdownTimer);
       state.countdownTimer = null;
+    }
+    if (state.heartbeatTimer) {
+      clearInterval(state.heartbeatTimer);
+      state.heartbeatTimer = null;
     }
   }
 
@@ -994,9 +1023,10 @@
       }
 
       const reason = document.createElement("p");
-      const isMaint = b.availability === "maintenance";
-      const blocked = ["offline", "unavailable", "unknown"].includes(b.availability) || globalMaint;
-      reason.className = `board-reason${isMaint || globalMaint ? " maint-note" : blocked ? " blocked" : ""}`;
+      const isMaint = b.availability === "maintenance" || b.display_status === "QUARANTINED";
+      const isCleaning = b.availability === "cleaning" || ["release_requested", "cleaning", "verifying_clean"].includes(b.cleanup_state);
+      const blocked = ["offline", "unavailable", "unknown"].includes(b.availability) || b.display_status === "CLEANUP REQUIRED" || globalMaint;
+      reason.className = `board-reason${isMaint || globalMaint ? " maint-note" : isCleaning ? "" : blocked ? " blocked" : ""}`;
       reason.textContent = globalMaint ? "Platform is currently in maintenance mode." : (b.status_reason || "");
 
       const actions = document.createElement("div");
@@ -1013,7 +1043,13 @@
         btn.className = "btn btn-secondary btn-sm";
         btn.type = "button";
         btn.disabled = true;
-        btn.textContent = globalMaint ? "Maintenance" : label;
+        if (globalMaint) btn.textContent = "Maintenance";
+        else if (label === "QUARANTINED") btn.textContent = "Quarantined";
+        else if (label === "WAITING FOR JOB") btn.textContent = "Waiting...";
+        else if (label === "CLEANING" || label === "VERIFYING CLEAN") btn.textContent = "Cleaning...";
+        else if (label === "CLEANUP REQUIRED") btn.textContent = "Cleanup Required";
+        else if (label === "MAINTENANCE") btn.textContent = "Maintenance";
+        else btn.textContent = label;
         actions.appendChild(btn);
       }
       if (mine) {
@@ -1852,6 +1888,13 @@
     });
   }
 
+  const RESERVE_ERROR_MESSAGES = {
+    board_quarantined: "Board is quarantined pending administrator investigation.",
+    board_maintenance: "Board requires manual maintenance before it can be reserved.",
+    board_dirty: "Board requires cleanup verification before reservation.",
+    board_cleaning: "Automatic cleanup is in progress. Please check back shortly.",
+  };
+
   async function handleReserve(boardId) {
     try {
       const ttl = parseInt($("u-reserve-ttl").value, 10) || 1800;
@@ -1859,21 +1902,32 @@
       toast(`Reserved board '${boardId}'`);
       await refreshUserAll();
     } catch (err) {
-      toast(err.message, "error");
+      toast((err && RESERVE_ERROR_MESSAGES[err.code]) || err.message, "error");
     }
   }
 
   async function handleRelease(boardId) {
     const ok = await askConfirm(
       "Release Reservation",
-      `Release reservation on '${boardId}'? Other users will be able to reserve it immediately.`,
+      `Release reservation on '${boardId}'? The board may enter cleanup verification before it becomes available to other users.`,
       "Release Board"
     );
     if (!ok) return;
     try {
-      await api.releaseBoard(boardId);
-      toast(`Released board '${boardId}'`);
-      refreshUserAll();
+      const res = await api.releaseBoard(boardId);
+      if (res && res.cleanup_required) {
+        const bState = (res.board && res.board.display_status) || "";
+        if (bState === "QUARANTINED") {
+          toast(`Release recorded for '${boardId}', but cleanup requires administrator attention (quarantined).`, "error");
+        } else if (res.idempotent) {
+          toast(`Cleanup is already in progress for '${boardId}'.`);
+        } else {
+          toast(`Release requested for '${boardId}'. Cleanup and verification are in progress.`);
+        }
+      } else {
+        toast(`Released board '${boardId}'.`);
+      }
+      await refreshUserAll();
     } catch (err) {
       toast(err.message, "error");
     }

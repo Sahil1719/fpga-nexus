@@ -83,6 +83,18 @@
       }
     }
 
+    async logoutAll() {
+      try {
+        return await this.request("POST", "/api/v1/auth/logout-all");
+      } finally {
+        this.setToken(null);
+      }
+    }
+
+    sessionHeartbeat() {
+      return this.request("POST", "/api/v1/auth/heartbeat", {});
+    }
+
     me() {
       return this.request("GET", "/api/v1/auth/me");
     }

@@ -789,17 +789,22 @@
           addSpec("Jumper Sensor", "None (manual attestation)");
         }
         addSpec("Last Scan", b.last_scan_at ? state.helpers.fmtTime(b.last_scan_at) : "Never scanned");
+        addSpec("Cleanup State", `${b.cleanup_state || "unknown_dirty"} (dirty=${b.dirty_flag ? "yes" : "no"})`, true);
+        addSpec("Auto Cleanup", b.auto_cleanup_supported ? "Enabled" : "Disabled (manual/pending)");
         addSpec("Reservation", b.reservation ? `${b.reservation.username} (exp ${state.helpers.fmtShortTime(b.reservation.expires_at)})` : "Unreserved");
 
         const reason = document.createElement("p");
-        const isMaint = Boolean(b.maintenance_mode);
+        const isQuar = b.display_status === "QUARANTINED" || b.cleanup_state === "quarantined" || b.cleanup_state === "cleanup_failed";
+        const isMaint = Boolean(b.maintenance_mode) || isQuar;
         const blocked = ["offline", "unavailable", "unknown"].includes(b.availability);
         reason.className = `board-reason${isMaint ? " maint-note" : blocked ? " blocked" : ""}`;
-        reason.textContent = isMaint
-          ? `Maintenance: ${b.maintenance_note || "Scheduled maintenance"}`
-          : (b.error_state
-            ? `Error: ${typeof b.error_state === "object" ? (b.error_state.message || b.error_state.code || "Hardware error") : String(b.error_state)}`
-            : (b.status_reason || ""));
+        reason.textContent = isQuar
+          ? `Quarantined: ${(b.cleanup_error && b.cleanup_error.message) || b.maintenance_note || "Cleanup verification failed"}`
+          : (isMaint
+            ? `Maintenance: ${b.maintenance_note || "Scheduled maintenance"}`
+            : (b.error_state
+              ? `Error: ${typeof b.error_state === "object" ? (b.error_state.message || b.error_state.code || "Hardware error") : String(b.error_state)}`
+              : (b.status_reason || "")));
 
         const actions = document.createElement("div");
         actions.className = "board-actions";

@@ -211,12 +211,25 @@ class NexusServer(ThreadingHTTPServer):
         self.store.audit("system", "tls-reload", "tls_reload", "ok", details={"cert": str(cp.name)})
         return True
 
+    def dispatch_pending_cleanups(self) -> int:
+        """Dispatch any queued cleanup jobs and cancel notifications outside ``store._lock``."""
+        for gw_id, jid in self.store.drain_pending_program_cancels():
+            self.request_job_cancel(gw_id, jid)
+        dispatched = 0
+        for cln_job in self.store.drain_pending_cleanup_jobs():
+            if self.dispatch_job_if_connected(cln_job):
+                dispatched += 1
+        return dispatched
+
     def _sweep_loop(self, interval: float) -> None:
         while not self._stop_sweep.wait(timeout=interval):
             try:
                 self.store.expire_stale_gateways()
                 self.store.expire_unacked_dispatches()
+                self.store.expire_mock_cleanup_timeouts()
+                self.store.expire_disconnected_reservations()
                 self.store.expire_reservations()
+                self.dispatch_pending_cleanups()
                 self.store.cleanup_expired_sessions()
                 now_m = time.monotonic()
                 if now_m - self._last_retention_sweep >= self.retention_sweep_interval_seconds:
@@ -461,9 +474,13 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             raise ServerStoreError(400, "invalid_json", "JSON payload must be an object")
         return obj
 
-    def _require_user(self) -> Dict[str, object]:
+    def _require_user_and_session(self) -> Tuple[Dict[str, object], Optional[str]]:
         token = _extract_bearer(self.headers.get("Authorization"))
-        return self.server.store.authenticate_session(token)
+        return self.server.store.authenticate_session_with_id(token)
+
+    def _require_user(self) -> Dict[str, object]:
+        user, _sid = self._require_user_and_session()
+        return user
 
     def _require_admin(self) -> Dict[str, object]:
         user = self._require_user()
@@ -831,8 +848,36 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth/logout":
                 token = _extract_bearer(self.headers.get("Authorization"))
                 self._require_user()
-                self.server.store.logout(token)
-                self._send_json(200, {"status": "logged_out"})
+                out = self.server.store.logout(token)
+                self.server.dispatch_pending_cleanups()
+                self._send_json(
+                    200,
+                    {
+                        "status": out["status"],
+                        "releasing_boards": out["releasing_boards"],
+                        "untouched_other_session_boards": out["untouched_other_session_boards"],
+                    },
+                )
+                return
+
+            if path == "/api/v1/auth/logout-all":
+                user = self._require_user()
+                out = self.server.store.logout_all(str(user["user_id"]))
+                self.server.dispatch_pending_cleanups()
+                self._send_json(
+                    200,
+                    {
+                        "status": out["status"],
+                        "revoked_sessions": out["revoked_sessions"],
+                        "releasing_boards": out["releasing_boards"],
+                    },
+                )
+                return
+
+            if path == "/api/v1/auth/heartbeat":
+                token = _extract_bearer(self.headers.get("Authorization"))
+                hb = self.server.store.touch_session(token)
+                self._send_json(200, {"ok": True, "grace_seconds": hb["grace_seconds"]})
                 return
 
             if path == "/api/v1/hosts/register":
@@ -850,10 +895,10 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
 
             m_res = re.fullmatch(r"/api/v1/boards/([A-Za-z0-9_-]{1,64})/reserve", path)
             if m_res:
-                user = self._require_user()
+                user, sid = self._require_user_and_session()
                 body = self._read_json()
                 ttl = int(body.get("ttl_seconds", 1800))
-                raw_board = self.server.store.reserve_board(m_res.group(1), user, ttl_seconds=ttl)
+                raw_board = self.server.store.reserve_board(m_res.group(1), user, ttl_seconds=ttl, session_id=sid)
                 board = self.server.store.sanitize_board_for_viewer(raw_board, user)
                 self._send_json(200, {"board": board})
                 return
@@ -861,9 +906,18 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             m_rel = re.fullmatch(r"/api/v1/boards/([A-Za-z0-9_-]{1,64})/release", path)
             if m_rel:
                 user = self._require_user()
-                raw_board = self.server.store.release_board(m_rel.group(1), user)
+                rel = self.server.store.release_board_with_cleanup(m_rel.group(1), user)
+                self.server.dispatch_pending_cleanups()
+                raw_board = self.server.store.get_board(m_rel.group(1))
                 board = self.server.store.sanitize_board_for_viewer(raw_board, user)
-                self._send_json(200, {"board": board})
+                resp: Dict[str, object] = {
+                    "board": board,
+                    "cleanup_required": bool(rel["cleanup_required"]),
+                    "idempotent": bool(rel["idempotent"]),
+                }
+                if user.get("role") == "admin" and isinstance(rel.get("cleanup_job"), dict):
+                    resp["cleanup_job_id"] = rel["cleanup_job"]["job_id"]
+                self._send_json(int(rel["status_code"]), resp)
                 return
 
             if path == "/api/v1/projects":
@@ -902,6 +956,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 reason = str(body.get("reason") or "user_cancelled")[:120]
                 job = self.server.store.cancel_remote_job(m_jcancel.group(1), user, reason=reason)
                 gw_notified = self.server.request_job_cancel(str(job["gateway_id"]), str(job["job_id"]))
+                self.server.dispatch_pending_cleanups()
                 self._send_json(200, {"job": job, "gateway_notified": gw_notified})
                 return
 
@@ -952,6 +1007,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             if m_adm_rcancel:
                 admin = self._require_admin()
                 res_obj = self.server.store.admin_cancel_reservation(admin, m_adm_rcancel.group(1))
+                self.server.dispatch_pending_cleanups()
                 self._send_json(200, {"reservation": res_obj})
                 return
 
@@ -1629,6 +1685,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         # ACK ONLY when applied OR exact duplicate of an already-accepted terminal result with matching metadata.
                         if applied:
                             ws.send_json({"type": "job_result_ack", "job_id": jid})
+                            self.server.dispatch_pending_cleanups()
                         else:
                             is_term, meta_ok = self.server.store.job_matches_immutable_metadata(
                                 gw_id,
