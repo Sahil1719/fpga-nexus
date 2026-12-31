@@ -72,3 +72,46 @@ Inspected directly in `common/mdp_configs.py`, `common/boards.py`, `gateway/hard
 - **ECP5 vs. MDP clarified:** ECP5-5G Versa shipped with factory-programmed FTDI serials (`FT1V73S6`); we only programmed ECP5 **FPGA SRAM** via `openFPGALoader`, never its FTDI EEPROM. MDP shipped with factory-blank `U6` EEPROMs (`0xFF × 256`).
 - **USB in-circuit programming is supported:** `EP_CS`/`EP_CLK`/`EP_DI` are strictly isolated on Sheet 11 between `U9` (`FT2232H`) and `U6` (`93LC56BT-I/OT`). **`libftdi1 1.6~rc1-1build1` (already installed)** is the recommended method — **no external programmer or chip removal is needed for normal USB programming.**
 - **External recovery role:** **XGecu T48 + SOT-23-6→DIP-8 + rework** is strictly a **worst-case brick-recovery precaution** (not a programming tool). **M22 COMPLETE (`3/3` Serialized, Registered & Live Port-Swap Verified):** `MDP-01` = **`MDP01SPI`** (`0:10.1`, `001:016`, `DISABLED`), `MDP-02` = **`MDP02RGB`** (`0:8.3`, `001:018`, `AVAILABLE`), `MDP-03` = **`MDP03DSP`** (`0:8.1`, `001:017`, `AVAILABLE`), `unassigned_devices: []`, `DB_SLOTS_JSON_CONSISTENT=True`. See Sections 10–13 of [M22_EEPROM_RECOVERY_AND_PROGRAMMING_PLAN.md](file:///home/sahiln/fpga-nexus/docs/M22_EEPROM_RECOVERY_AND_PROGRAMMING_PLAN.md). Git remains uncommitted pending approval.
+
+---
+
+## 6. Post-Push Hardware Identity Verification (2026-12-31, Reference Commit `75c43d9`)
+
+**Mode:** Strictly **read-only** against clean GitHub worktree `gh_m18_wt` (`75c43d914f427adbbfb6ac900eea1c52f12d5905`). Zero EEPROM writes, FPGA programming, resets, runtime/DB/service modifications, or changes to historical local `main`.
+
+- **Initial check (`10:41 IST`):** `journalctl -k` showed all three boards disconnected at `2026-12-31 10:25:00`; `/usr/bin/lsusb -d 0403:` returned empty, `/dev/ttyUSB*` absent, `scan_hardware()` returned `0` devices, and all three `central.db` `boards` rows accurately reported `offline` / `hw=0` (clean fail-offline behavior).
+- **Post-reconnect live check (`10:43 IST`, `last_seen_at = 2026-12-31T05:13:23Z`):** Operator reconnected all three boards on a **third distinct 3-way USB port permutation**. Live `gateway.agent` (`PID 716079`) resolved all three slots accurately with **zero service restart**.
+
+### 6.1 Live Physical Identity & Registry Match (`2026-12-31 10:43 IST`)
+
+| Slot | Expected / Live `iSerial` (`lsusb -v`, sysfs, `udev`) | `Bus:Dev` | `VID:PID`, `bcdDevice`, `MaxPower` | Live USB Path *(vs. Registered)* | `ttyUSB` Pair / Driver | `match_device_to_slot()` | Live `central.db` `boards` | Status |
+|---|---|---|---|---|---|---|---|---|
+| **`mdp-01`** | **`MDP01SPI`** | `001:019` | `0403:6010`, `7.00`, `500mA` | **`0:8.1`** *(reg `0:8.3`)* | `ttyUSB0`, `ttyUSB1` (`ftdi_sio` ×2) | Exact (`err=None`) | `op=offline`, `usb=1`, `hw=0` (`enabled=0`, `prog=0`) | **`PASS`** |
+| **`mdp-02`** | **`MDP02RGB`** | `001:020` | `0403:6010`, `7.00`, `500mA` | **`0:10.1`** *(reg `0:8.1`)* | `ttyUSB2`, `ttyUSB3` (`ftdi_sio` ×2) | Exact (`err=None`) | `op=operational`, `usb=1`, `hw=1` (`enabled=1`, `prog=1`) | **`PASS`** |
+| **`mdp-03`** | **`MDP03DSP`** | `001:021` | `0403:6010`, `7.00`, `500mA` | **`0:8.3`** *(reg `0:10.1`)* | `ttyUSB4`, `ttyUSB5` (`ftdi_sio` ×2) | Exact (`err=None`) | `op=operational`, `usb=1`, `hw=1` (`enabled=1`, `prog=1`) | **`PASS`** |
+
+- **`6/6` FTDI interfaces bound cleanly to `ftdi_sio`** (`if=00` and `if=01` on each board).
+
+### 6.2 Complete 3×3 USB Port-Rotation Matrix (All 3 Permutations Verified Live)
+
+| Board (`iSerial`) | Permutation 1 *(M21 orig)* | Permutation 2 *(2026-12-30 swap)* | **Permutation 3 *(2026-12-31 post-push)*** |
+|---|---|---|---|
+| `MDP-01` (`MDP01SPI`) | `0:8.3` | `0:10.1` (`001:016`) | **`0:8.1` (`001:019`)** |
+| `MDP-02` (`MDP02RGB`) | `0:8.1` | `0:8.3` (`001:018`) | **`0:10.1` (`001:020`)** |
+| `MDP-03` (`MDP03DSP`) | `0:10.1` | `0:8.1` (`001:017`) | **`0:8.3` (`001:021`)** |
+
+### 6.3 Check Summary (`PASS` / `FAIL` / `NOT VERIFIED`)
+
+| Check | Status | Notes |
+|---|---|---|
+| Clean GitHub worktree @ `75c43d9` (`origin/main`) | **`PASS`** | `WT_CLEAN_OK`; historical local `main` untouched |
+| Runtime `data/slots.json` (`0600`, `2,351` B) ↔ `central.db` `physical_slots` | **`PASS`** | Exact match on `ftdi_serial`, `usb_path`, `enabled`, `programming_enabled`, `configuration_verified` |
+| Live services & `/health` (`PID 716077` / `716079`) | **`PASS`** | `status: "ok"` |
+| Offline-on-disconnect handling (`10:25:00` disconnect) | **`PASS`** | All 3 slots reported `offline` / `hw=0` with zero stale online states |
+| `MDP-01` (`MDP01SPI`) live identity & disabled state | **`PASS`** | `enabled=false`, `programming_enabled=false`, `supported_programming_methods=[]` |
+| `MDP-02` (`MDP02RGB`) live identity & operational state | **`PASS`** | `enabled=true`, `programming_enabled=true`, `supported_programming_methods=["iceprog_cram_s"]` |
+| `MDP-03` (`MDP03DSP`) live identity & operational state | **`PASS`** | `enabled=true`, `programming_enabled=true`, `supported_programming_methods=["iceprog_cram_s"]` |
+| `6/6` `ftdi_sio` bindings (`ttyUSB0–5`) | **`PASS`** | `if=00` and `if=01` bound on all 3 boards |
+| Complete 3×3 USB port rotation (3 distinct permutations) | **`PASS`** | Resolved automatically with zero restart |
+| `data/slots.json` `notes` wording cleanliness | **`FAIL` *(cosmetic only)*** | `mdp-02` and `mdp-03` `notes` still say `"No FTDI iSerial; bound to usb_path"` from M21 (not modified) |
+| Interactive browser UI rendering | **`NOT VERIFIED`** | Not driven programmatically in this read-only check (no admin session forged) |

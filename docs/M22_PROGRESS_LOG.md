@@ -155,3 +155,12 @@
 - **Restart & sync:** `server.main` `680629→716077`, `gateway.agent` `680632→716079`; `/health` `ok`; audit `id=362` `slot_registry_sync` `ok` (`slot_count=3`).
 - **Live 3-way swap verified:** `mdp-01` (`MDP01SPI`) @ `0:10.1` (`001:016`, `DISABLED`, reserve rejected `slot_disabled`), `mdp-02` (`MDP02RGB`) @ `0:8.3` (`001:018`, `AVAILABLE`), `mdp-03` (`MDP03DSP`) @ `0:8.1` (`001:017`, `AVAILABLE`); `unassigned_devices=[]`.
 - **M22 Status:** **ALL PHASES COMPLETE.** No Git commit/push performed.
+
+### 2026-12-31T10:43+05:30 — Post-Push Hardware Identity Verification (Ref `75c43d9`) — **`PASS` (3×3 Port Rotation Complete)**
+- **Mode:** Strictly **read-only** from clean `gh_m18_wt` (`75c43d9`); zero EEPROM/FPGA/runtime/DB/service/local-`main` modifications.
+- **Initial audit (`10:41 IST`):** `data/slots.json` (`0600`, `2,351` B) and `central.db` `physical_slots` matched exactly; `/health` `ok` (`PID 716077`/`716079`). All 3 boards had disconnected at `10:25:00` and cleanly showed `offline`/`hw=0`. Minor cosmetic stale M21 `notes` wording noted on `mdp-02`/`mdp-03` (`"No FTDI iSerial; bound to usb_path"` — left unchanged).
+- **Post-reconnect verification (`10:43 IST`, `last_seen_at = 2026-12-31T05:13:23Z`):** Third distinct 3-way permutation resolved automatically with **zero restart**:
+  - `mdp-01` (`MDP01SPI`) @ `0:8.1` (`001:019`, `ttyUSB0`/`ttyUSB1`, `ftdi_sio` ×2): `offline`, `hw=0`, `enabled=0`, `prog=0` (**disabled**).
+  - `mdp-02` (`MDP02RGB`) @ `0:10.1` (`001:020`, `ttyUSB2`/`ttyUSB3`, `ftdi_sio` ×2): `operational`, `hw=1`, `enabled=1`, `prog=1`.
+  - `mdp-03` (`MDP03DSP`) @ `0:8.3` (`001:021`, `ttyUSB4`/`ttyUSB5`, `ftdi_sio` ×2): `operational`, `hw=1`, `enabled=1`, `prog=1`.
+- **Milestone result:** All 3 boards now verified across **all 3 USB ports (`0:8.1`, `0:8.3`, `0:10.1`)** with `6/6` `ftdi_sio` bindings. Post-push verification documented.

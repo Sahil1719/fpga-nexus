@@ -226,3 +226,15 @@
   - `mdp-01` `reserve_board`: **`REJECTED_OK` (`code=slot_disabled`, `Slot 'mdp-01' is disabled by administrator`)**.
   - `mdp-02` & `mdp-03` `reserve_board`: **`ALLOWED_OK`**.
 - **Limitation:** Authenticated interactive browser UI rendering was not driven programmatically (no admin session forged); refresh the browser UI to view the live updated slots.
+
+### Post-Push Hardware Identity Verification Evidence (2026-12-31, Ref `75c43d9`)
+- **Worktree:** `gh_m18_wt` @ `75c43d914f427adbbfb6ac900eea1c52f12d5905` (`WT_CLEAN_OK`, `origin/main` == `github-main`).
+- **Runtime config (`10:41 IST`):** `/home/sahiln/fpga-nexus/data/slots.json` (`-rw-------` `0600`, `2,351` B) matched `central.db` `physical_slots` (`mdp-01` `MDP01SPI` `false/false/[]`, `mdp-02` `MDP02RGB` `true/true/["iceprog_cram_s"]`, `mdp-03` `MDP03DSP` `true/true/["iceprog_cram_s"]`). Minor cosmetic `FAIL`: `mdp-02`/`mdp-03` `notes` still contain M21 text `"No FTDI iSerial; bound to usb_path"`.
+- **Live services & `/health`:** `server.main` `PID 716077`, `gateway.agent` `PID 716079`, `{"status": "ok", "timestamp": "2026-12-31T05:11:41.674325+00:00"}`.
+- **Disconnect observation (`10:41 IST`):** `journalctl -k` showed `usb 1-10.1` (`dev 16`), `1-8.1` (`dev 17`), and `1-8.3` (`dev 18`) disconnected at `Dec 31 10:25:00`; `/usr/bin/lsusb -d 0403:` empty, `/dev/ttyUSB*` absent, `scan_hardware()` count `0`, all 3 `boards` rows `offline` / `hw=0` (`PASS` fail-offline).
+- **Post-reconnect live check (`10:43 IST`, `last_seen_at = 2026-12-31T05:13:23Z`):**
+  - `mdp-01`: `Bus 001 Device 019`, `0403:6010`, `bcdDevice 7.00`, `MaxPower 500mA`, `lsusb -v`/`sysfs`/`udev` = **`MDP01SPI`**, `path=1-8.1` (`reg 0:8.3`), `ttyUSB0`/`ttyUSB1` (`ftdi_sio` `if=00`/`if=01`), `match_device_to_slot()` exact (`err=None`), `central.db` `boards` `op=offline usb=1 hw=0`.
+  - `mdp-02`: `Bus 001 Device 020`, `0403:6010`, `bcdDevice 7.00`, `MaxPower 500mA`, `lsusb -v`/`sysfs`/`udev` = **`MDP02RGB`**, `path=1-10.1` (`reg 0:8.1`), `ttyUSB2`/`ttyUSB3` (`ftdi_sio` `if=00`/`if=01`), `match_device_to_slot()` exact (`err=None`), `central.db` `boards` `op=operational usb=1 hw=1`.
+  - `mdp-03`: `Bus 001 Device 021`, `0403:6010`, `bcdDevice 7.00`, `MaxPower 500mA`, `lsusb -v`/`sysfs`/`udev` = **`MDP03DSP`**, `path=1-8.3` (`reg 0:10.1`), `ttyUSB4`/`ttyUSB5` (`ftdi_sio` `if=00`/`if=01`), `match_device_to_slot()` exact (`err=None`), `central.db` `boards` `op=operational usb=1 hw=1`.
+- **3×3 rotation verified:** `MDP01SPI` (`0:8.3 → 0:10.1 → 0:8.1`), `MDP02RGB` (`0:8.1 → 0:8.3 → 0:10.1`), `MDP03DSP` (`0:10.1 → 0:8.1 → 0:8.3`) — `6/6` `ftdi_sio` interfaces bound, zero restarts.
+- **Not verified in this run:** Interactive browser UI rendering (no admin session forged).
