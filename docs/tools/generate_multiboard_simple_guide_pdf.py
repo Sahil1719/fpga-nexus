@@ -62,7 +62,7 @@ def draw_multiboard_architecture(ctx, x: float, y: float, w: float, h: float) ->
     draw_box(ctx, x + 374, y1 + 13, 119, 22, "fpga-nexus Launcher", "Desktop icon + CLI", fill=TEAL_SOFT, stroke=TEAL, title_size=6.1, sub_size=4.9)
 
     y2 = y1 + 48
-    _lane(ctx, x + pad, y2, lw, 40, "LAYER 2 — ARCTIC WHITE WEBSITE (web/ · ?v=20261226.4 · Zero innerHTML)", BG_LIGHT, MUTED)
+    _lane(ctx, x + pad, y2, lw, 40, "LAYER 2 — ARCTIC WHITE WEBSITE (web/ · ?v=20261230.3 · Zero innerHTML)", BG_LIGHT, MUTED)
     draw_box(ctx, x + 10, y2 + 13, 114, 22, "index.html + CSS", "User & Admin shells", fill=WHITE, stroke=NAVY_MID, title_size=6.2, sub_size=4.9)
     draw_box(ctx, x + 132, y2 + 13, 114, 22, "api.js", "Bearer + SHA-256", fill=WHITE, stroke=BLUE_LINE, title_size=6.2, sub_size=4.9)
     draw_box(ctx, x + 254, y2 + 13, 114, 22, "app.js (User Portal)", "Instant live logs + HW", fill=WHITE, stroke=GREEN_LINE, title_size=6.1, sub_size=4.9)
@@ -86,15 +86,15 @@ def draw_multiboard_architecture(ctx, x: float, y: float, w: float, h: float) ->
 
     sx5 = x + pad + lw * 0.58
     _lane(ctx, sx5, y4, lw * 0.42, 42, "LAYER 5 — SHARED CORE (common/)", PURPLE_SOFT, PURPLE_LINE)
-    draw_box(ctx, sx5 + 6, y4 + 13, 62, 23, "boards.py", "3 + 1 plan", fill=WHITE, stroke=PURPLE_LINE, title_size=5.5, sub_size=4.5)
-    draw_box(ctx, sx5 + 73, y4 + 13, 68, 23, "bitstream.py", "3 validators", fill=WHITE, stroke=PURPLE_LINE, title_size=5.4, sub_size=4.5)
+    draw_box(ctx, sx5 + 6, y4 + 13, 62, 23, "boards.py", "4 + 1 unint.", fill=WHITE, stroke=PURPLE_LINE, title_size=5.5, sub_size=4.5)
+    draw_box(ctx, sx5 + 73, y4 + 13, 68, 23, "bitstream.py", "4 validators", fill=WHITE, stroke=PURPLE_LINE, title_size=5.4, sub_size=4.5)
     draw_box(ctx, sx5 + 146, y4 + 13, 58, 23, "sec + ws", "scrypt / WSS", fill=WHITE, stroke=PURPLE_LINE, title_size=5.5, sub_size=4.5)
 
     y5 = y4 + 50
     _lane(ctx, x + pad, y5, lw, 44, "LAYER 6 — OUTBOUND GATEWAY AGENT (Zero Inbound Ports · /usr/bin/python3)", GREEN_SOFT, GREEN_LINE)
     draw_box(ctx, x + 10, y5 + 14, 90, 24, "remote_client.py", "WSS + GET .bit/.bin", fill=WHITE, stroke=GREEN_LINE, title_size=5.8, sub_size=4.6)
     draw_box(ctx, x + 107, y5 + 14, 86, 24, "job_manager.py", "Per-board FIFO", fill=WHITE, stroke=GREEN_LINE, title_size=5.8, sub_size=4.6)
-    draw_box(ctx, x + 200, y5 + 14, 96, 24, "programmer.py", "3 adapters + flock", fill=WHITE, stroke=AMBER_LINE, title_size=5.8, sub_size=4.6)
+    draw_box(ctx, x + 200, y5 + 14, 96, 24, "programmer.py", "4 prog + flock", fill=WHITE, stroke=AMBER_LINE, title_size=5.8, sub_size=4.6)
     draw_box(ctx, x + 303, y5 + 14, 96, 24, "detector.py", "JTAG + /dev/ttyACM", fill=WHITE, stroke=AMBER_LINE, title_size=5.8, sub_size=4.6)
     draw_box(ctx, x + 406, y5 + 14, 87, 24, "inventory.py", "usb_path fail-closed", fill=WHITE, stroke=GREEN_LINE, title_size=5.8, sub_size=4.6)
     # Route WSS link around the left gap so it never crosses Layer 4 box labels
@@ -116,11 +116,12 @@ def draw_multiboard_architecture(ctx, x: float, y: float, w: float, h: float) ->
     draw_box(ctx, x + 338, y6 + 12, 155, 21, "~/opt/shrike (mpremote)", "venv 1.29 + MicroPython UF2", fill=WHITE, stroke=TEAL, title_size=5.7, sub_size=4.5)
 
     y7 = y6 + 46
-    _lane(ctx, x + pad, y7, lw, 42, "LAYER 8 — PHYSICAL HARDWARE FLEET & PLANNED PLACEHOLDER", AMBER_SOFT, AMBER_LINE)
-    draw_box(ctx, x + 10, y7 + 13, 120, 23, "PYNQ-Z2 (×2)", "XC7Z020 · VERIFIED", fill=GREEN_SOFT, stroke=GREEN_LINE, title_size=6.0, sub_size=4.8)
-    draw_box(ctx, x + 138, y7 + 13, 134, 23, "Lattice ECP5-5G (×4)", "LFE5UM5G + ispClock · VERIFIED", fill=GREEN_SOFT, stroke=GREEN_LINE, title_size=5.9, sub_size=4.7)
-    draw_box(ctx, x + 280, y7 + 13, 114, 23, "Shrike-lite v1.0 (×1)", "RP2040 · AWAIT USB", fill=AMBER_SOFT, stroke=AMBER_LINE, title_size=5.9, sub_size=4.7)
-    draw_box(ctx, x + 402, y7 + 13, 91, 23, "DE10-Standard", "enabled=False", fill=WHITE, stroke=MUTED, title_size=5.8, sub_size=4.7)
+    _lane(ctx, x + pad, y7, lw, 42, "LAYER 8 — PHYSICAL HARDWARE FLEET (13 Physical Boards · 5 Families)", AMBER_SOFT, AMBER_LINE)
+    draw_box(ctx, x + 10, y7 + 13, 88, 23, "PYNQ-Z2 (×1)", "XC7Z020 · VERIFIED", fill=GREEN_SOFT, stroke=GREEN_LINE, title_size=5.6, sub_size=4.4)
+    draw_box(ctx, x + 104, y7 + 13, 102, 23, "ECP5-5G Versa (×4)", "ispClock · VERIFIED", fill=GREEN_SOFT, stroke=GREEN_LINE, title_size=5.5, sub_size=4.4)
+    draw_box(ctx, x + 212, y7 + 13, 88, 23, "Shrike-lite (×1)", "RP2040 · AWAIT USB", fill=AMBER_SOFT, stroke=AMBER_LINE, title_size=5.5, sub_size=4.4)
+    draw_box(ctx, x + 306, y7 + 13, 98, 23, "iCE40-MDP (×3)", "MDP01 dis · 02/03 OK", fill=GREEN_SOFT, stroke=GREEN_LINE, title_size=5.5, sub_size=4.4)
+    draw_box(ctx, x + 410, y7 + 13, 83, 23, "DE10-Std (×4)", "Not integrated", fill=WHITE, stroke=MUTED, title_size=5.5, sub_size=4.4)
 
 
 def draw_bitstream_travel(ctx, x: float, y: float, w: float, h: float) -> None:
@@ -188,24 +189,25 @@ def build_report() -> Path:
         status_label="UPDATED (M16 Done · M17-F Pending)",
         target_board="PYNQ-Z2 · ECP5-5G Versa · Shrike-lite",
         extra_meta=[
-            ("Verified Fleet", "2× PYNQ-Z2 + 4× Lattice ECP5-5G Versa (all 0403:6010)"),
-            ("M17 Shrike-lite", "Software & 6/6 mocked tests ready; awaiting USB detection"),
+            ("Physical Fleet", "13 boards: 1 PYNQ, 4 ECP5, 1 Shrike, 3 MDP, 4 DE10"),
+            ("M17 / DE10 Status", "Shrike awaiting USB; DE10 not yet integrated"),
             ("Companion HTML", "architecture-block-diagram-multiboard.html"),
             ("Animated Video", "bitstream-journey-animation.html"),
             ("Live Local URL", "https://10.240.158.21:8443 (via fpga-nexus launcher)"),
         ],
         cover_summary=(
-            "This easy-to-read companion guide explains the entire updated multi-board FPGA Nexus platform "
-            "in everyday language — no confusing jargon without a simple explanation. It covers what changed "
-            "since the earlier PYNQ-only diagram, all three FPGA board families (plus the planned DE10-Standard), "
-            "the 8 system layers, the top-to-bottom bitstream journey, safety protections, likely viva questions, "
-            "a plain-English glossary, and an honest list of what is verified versus still pending."
+            "This easy-to-read companion guide explains the multi-board FPGA Nexus platform in everyday "
+            "language — no confusing jargon without a simple explanation. It covers the confirmed physical "
+            "inventory of 13 boards across 5 families (1× PYNQ-Z2, 4× ECP5-5G Versa, 1× Shrike-lite, "
+            "3× iCE40UP5K-MDP, and 4× DE10-Standard not yet integrated; historical pynq_z2_slot2/slot3 DB "
+            "rows excluded), the 8 system layers, the top-to-bottom bitstream journey, safety protections, "
+            "likely viva questions, a plain-English glossary, and what is verified versus pending."
         ),
         cover_highlights=[
-            ("Board Families", "3 + 1 Plan", "MODULAR"),
-            ("Verified Boards", "6 Physical", "PASS"),
-            ("Shrike-lite", "M17-F", "PENDING"),
-            ("Toolchains", "3 Isolated", "~/opt/*"),
+            ("Board Families", "5 Families", "13 TOTAL"),
+            ("PYNQ / ECP5 / MDP", "1 + 4 + 3", "VERIFIED"),
+            ("Shrike-lite", "1 (M17-F)", "PENDING"),
+            ("DE10-Standard", "4 Boards", "UNINT."),
         ],
     )
 
@@ -229,9 +231,9 @@ def build_report() -> Path:
     rb.table(
         ["Area", "Earlier (PYNQ-only)", "Now (Multi-Board v2)"],
         [
-            ["Supported Boards", "1 family (`PYNQ-Z2`)", "3 enabled families (2× PYNQ, 4× Lattice, 1× Shrike*) + 1 planned (`DE10-Standard`)"],
+            ["Supported Boards", "1 family (`PYNQ-Z2`)", "13 physical boards / 5 families (1× PYNQ, 4× ECP5, 1× Shrike*, 3× MDP, 4× DE10 unintegrated)"],
             ["File Formats", "`.bit` (Xilinx only)", "`.bit` (Xilinx & Lattice) AND `.bin` (Shrike-lite), each with its own validator"],
-            ["Flash Method", "1 hardcoded `openFPGALoader -b pynq_z2`", "3 modular adapters (Xilinx JTAG, Lattice JTAG + `ispClock`, Shrike `mpremote` -> SPI0)"],
+            ["Flash Method", "1 hardcoded `openFPGALoader -b pynq_z2`", "4 programming adapters (Xilinx, ECP5 + `ispClock`, Shrike `mpremote`, iCE40 `iceprog -S`)"],
             ["Starting Services", "Manual terminal commands", "One-click Desktop icon or `fpga-nexus start` (server + gateway together)"],
             ["Live Logs", "Switch to My Jobs tab", "Instant **Programming Log & Hardware Verification** inside Upload & Program"],
             ["Toolchains", "`~/opt/openxc7` only", "3 isolated folders: `~/opt/openxc7`, `~/opt/ecp5`, `~/opt/shrike`"],
@@ -264,7 +266,7 @@ def build_report() -> Path:
                 "Xilinx PYNQ-Z2 (`pynq_z2`)",
                 "`XC7Z020`\n`.bit` (~3.9 MiB)",
                 "FTDI USB-JTAG (`JP4=JTAG`)\n`openFPGALoader -b pynq_z2`",
-                "Both boards share serial `1234-tul` — separated by physical `usb_path` (`0:10.3` / `0:10.4`).\n**Status: VERIFIED (×2).**",
+                "Factory serial `1234-tul` can collide across multiple units; `usb_path` pinning supported. Historical `pynq_z2_slot2`/`slot3` DB rows are not extra boards.\n**Status: VERIFIED (×1).**",
             ],
             [
                 "Lattice ECP5-5G Versa\n(`lattice_ecp5_versa_01`)",
@@ -282,7 +284,7 @@ def build_report() -> Path:
                 "Intel DE10-Standard\n(`intel_de10_standard`)",
                 "`5CSXFC6D6F31C6`\n`.sof` / `.rbf`",
                 "Planned (`quartus_pgm`)",
-                "Placeholder with `enabled=False` proving the platform grows cleanly to a 4th vendor.",
+                "4 lab boards — **NOT YET INTEGRATED** (`enabled=False`). See `ARCHITECTURE_BLOCK_DIAGRAM.md` for `iCE40UP5K-MDP` (×3) details.",
             ],
         ],
         col_ratios=[0.22, 0.18, 0.25, 0.35],
@@ -333,7 +335,7 @@ def build_report() -> Path:
         [
             ["Why don't users SSH into boards?", "Direct USB-JTAG (or USB-CDC on Shrike) needs no SD card, no Linux on the board, and no SSH keys — simpler, safer, and works on bare FPGAs like Lattice."],
             ["Where does synthesis happen?", "Always on the user's laptop (Vivado/openXC7, OSS CAD Suite, or Renesas ForgeFPGA Workshop). The gateway only validates and flashes."],
-            ["How do 2 PYNQs + 4 Lattice boards stay separate?", "All 6 report `0403:6010`. First we match vendor/model (`Xilinx/TUL` vs `FTDI/Lattice`), then unique serial (Lattice) or exact USB socket (`usb_path` for PYNQ)."],
+            ["How do PYNQ, Lattice ECP5, and MDP stay separate?", "All share `0403:6010`. First we match vendor/model (`Xilinx/TUL`, `FTDI/Lattice`, `FTDI/Dual RS232-HS`), then unique serial (ECP5 `FT1V73S6`–`FT1V7448`, MDP `MDP01SPI`/`02RGB`/`03DSP`) or `usb_path` (shared `1234-tul`)."],
             ["Why did the 3 new Lattice boards fail at first?", "Factory `J50` jumpers put `ispClock 5406D` (`0x00191043`) on the JTAG chain. Adding `--misc-device 0x00191043,8,ispclock --index-chain 0` fixed all 4 cleanly."],
             ["Why is Shrike-lite different?", "No JTAG chip! Its `RP2040` flashes the `SLG47910V` over internal SPI0 using a `46,408`-byte `.bin` sent via MicroPython + `mpremote`."],
             ["What if a board is unplugged?", "It turns **Offline** and blocks reservations — FPGA Nexus never pretends a missing board is ready."],
@@ -367,7 +369,9 @@ def build_report() -> Path:
         [
             ["One-click `fpga-nexus` launcher + Desktop icon", "VERIFIED", "Starts/stops/checks server + gateway together cleanly"],
             ["Live logs inside Upload & Program", "VERIFIED", "Instant panel + 2 s polling + Hardware Verification buttons"],
-            ["PYNQ-Z2 (×2) + Lattice ECP5-5G Versa (×4)", "VERIFIED", "All 6 detected simultaneously; blink & countdown/chase confirmed"],
+            ["PYNQ-Z2 (×1) + Lattice ECP5-5G Versa (×4)", "VERIFIED", "All 5 physical boards verified; blink & countdown/chase confirmed (slot2/slot3 DB rows excluded)"],
+            ["iCE40UP5K-MDP Rev D (×3)", "VERIFIED", "MDP02RGB/MDP03DSP app-verified; MDP01SPI disabled (M23 manual U37 Flash test passed)"],
+            ["DE10-Standard (×4)", "PENDING", "Not yet integrated (`enabled=False`) — total physical fleet is 13 boards across 5 families"],
             ["Shrike-lite software & mocked tests", "READY", "`mpremote 1.29.0`, UF2 staged, blink `.bin` validated, 6/6 tests pass"],
             ["Shrike-lite physical USB test (M17-F)", "PENDING", "Board not enumerating on Linux USB yet (check data USB-C cable / port)"],
             ["Full post-M17 regression suite (M17-G)", "PENDING", "Re-run full `unittest` suite + write M17 report after M17-F"],

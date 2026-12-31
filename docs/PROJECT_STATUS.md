@@ -4,7 +4,7 @@ _Last updated: 2026-12-23 (Direct USB-JTAG architecture active; Steps B, C, D, E
 
 ## Active Documentation References
 - **Documentation Index:** [README.md](README.md)
-- **System Block Diagram:** [ARCHITECTURE_BLOCK_DIAGRAM.md](ARCHITECTURE_BLOCK_DIAGRAM.md) and interactive offline [architecture-block-diagram.html](architecture-block-diagram.html)
+- **System Block Diagram:** [ARCHITECTURE_BLOCK_DIAGRAM.md](ARCHITECTURE_BLOCK_DIAGRAM.md) and interactive offline [architecture-block-diagram-multiboard.html](architecture-block-diagram-multiboard.html)
 - **Security Audit & Verification:** [SECURITY_AUDIT_REPORT.md](SECURITY_AUDIT_REPORT.md), [SECURITY_REMEDIATION_REPORT.md](SECURITY_REMEDIATION_REPORT.md), [SECURITY_TEST_RESULTS.md](SECURITY_TEST_RESULTS.md)
 - **Portal Separation & UI Reports:** [PORTAL_SEPARATION_REPORT.md](PORTAL_SEPARATION_REPORT.md), [UI_UX_REDESIGN_REPORT.md](UI_UX_REDESIGN_REPORT.md)
 - **Step E & TLS Reports:** [STEP_E3B_TLS_HARDENING_REPORT.md](STEP_E3B_TLS_HARDENING_REPORT.md), [STEP_E3_TLS_PREPARATION_REPORT.md](STEP_E3_TLS_PREPARATION_REPORT.md), [STEP_E1_E2_COMPLETION_REPORT.md](STEP_E1_E2_COMPLETION_REPORT.md), [PRODUCTION_TLS_CA_PLAN.md](PRODUCTION_TLS_CA_PLAN.md)

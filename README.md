@@ -27,23 +27,30 @@ flowchart LR
 
     subgraph Server["Central Server (server/)"]
         API["HTTPS REST API + Static UI\n(server/app.py, server/main.py)"]
-        WSH["Authenticated WSS Hub\n(/ws/gateway)"]
-        DB["SQLite WAL Store\n(server/db.py)"]
+        WSH["Authenticated WSS Hub\n(/ws/gateway, job_ack, job_result_ack)"]
+        DB["SQLite WAL Store (server/db.py)\nphysical_slots, atomic dispatch CAS,\n15 s unacked sweep, boot_id reconcile"]
         PA["Project Bitstream Library\n(data/server/project_artifacts/)"]
         BS["Ephemeral Job Staging\n(data/server/bitstreams/)"]
     end
 
-    subgraph Gateway["Gateway Machine (Ubuntu Linux)"]
-        RC["Remote Sync Client\n(remote_client.py)"]
-        JM["Per-Board FIFO Queue\n(job_manager.py)"]
-        PR["Modular Programmer\n(Xilinx, ECP5, Shrike adapters)"]
-        DT["Multi-Bus Detector\n(detector.py, inventory.py)"]
+    subgraph Shared["Shared Core (common/)"]
+        CM["boards.py · mdp_configs.py\nbitstream.py (incl. iCE40 CRC-16)\njobs.py · baselines.py (7/7 disabled)"]
     end
 
-    subgraph Boards["Physical FPGA Fleet"]
-        PYNQ["PYNQ-Z2 x2 (XC7Z020)\n0403:6010 Xilinx/TUL, USB-JTAG"]
+    subgraph Gateway["Gateway Machine (Ubuntu Linux)"]
+        RC["Remote Sync Client\n(remote_client.py, durable ACK)"]
+        JM["Per-Board FIFO + Durable ACK\n(job_manager.py, idempotency)"]
+        PR["Modular Programmer (4 Adapters)\n(Xilinx, ECP5, Shrike, iCE40 -S)"]
+        CL["CleanupDispatcher Stub\n(cleanup.py, 7/7 disabled)"]
+        DT["Serial-First Detector & Slots\n(detector.py, inventory.py, slots.json)"]
+    end
+
+    subgraph Boards["Physical FPGA Fleet (13 Lab Boards)"]
+        PYNQ["PYNQ-Z2 x1 (XC7Z020)\n0403:6010 Xilinx/TUL, usb_path"]
         ECP5["Lattice ECP5-5G Versa x4\n0403:6010 FTDI, ispClock J50"]
-        SHRIKE["Vicharak Shrike-lite v1.0\nRP2040 + SLG47910V, USB-CDC to SPI0"]
+        SHRIKE["Vicharak Shrike-lite v1.0 x1\nRP2040 + SLG47910V, USB-CDC -> SPI0"]
+        MDP["iCE40UP5K-MDP Rev D x3 (0403:6010)\nMDP01SPI (disabled) · MDP02RGB · MDP03DSP"]
+        DE10["DE10-Standard x4\nCyclone V (NOT YET INTEGRATED)"]
     end
 
     TC --> BR
@@ -57,31 +64,37 @@ flowchart LR
     WSH --> DB
     DB --> PA
     DB --> BS
+    DB -.-> CM
     RC -->|"Outbound WSS (/ws/gateway)"| WSH
     RC -->|"HTTPS GET .bit / .bin"| API
     RC --> JM
     RC --> DT
+    RC --> CL
     JM --> PR
     PR --> DT
+    PR -.-> CM
     PR -->|"openFPGALoader -b pynq_z2"| PYNQ
     PR -->|"openFPGALoader -c ft2232"| ECP5
     PR -.->|"mpremote -> shrike.flash()"| SHRIKE
-    DT -->|"lsusb / udevadm / JTAG / REPL"| Boards
+    PR -->|"iceprog -S CRAM"| MDP
+    DT -->|"lsusb / udev / JTAG / REPL"| Boards
 ```
 
 How the pieces split up:
 
 - **Host machine:** runs RTL synthesis, place and route, and `.bit` or `.bin` generation.
-- **Website and central server:** serves the User and Admin portals (`web/`), checks logins and RBAC permissions, tracks live board availability, handles reservations, validates uploaded files with board-specific checks, and sends jobs to the right gateway.
-- **Gateway machine:** opens zero inbound ports. It dials out to the server over `wss://`, downloads staged bitstreams over `https://`, runs one job at a time per board, and calls `openFPGALoader` or `mpremote` with `shell=False`.
-- **FPGA boards:** plug into the gateway over USB-JTAG (PYNQ-Z2, Lattice ECP5-5G Versa) or USB-CDC (Shrike-lite). No microSD card, PYNQ Linux image, board Ethernet, or SSH to the board is needed.
+- **Website and central server:** serves the User and Admin portals (`web/`), enforces logins and RBAC, manages `physical_slots` (M19–M22), validates uploaded files with board-specific checks (including M23 iCE40 CRC-16-CCITT), dispatches jobs atomically under `_gw_lock -> store._lock` with durable `job_ack` / `15 s` unacked timeout / `gateway_boot_id` reconnect reconciliation (**M24 P2.1 implemented**; P2.2 release/expiry integration and P2.3 startup reconciliation **NOT IMPLEMENTED**).
+- **Gateway machine:** opens zero inbound ports. Dials out over `wss://`, durably records `job_ack` with `idempotency_key` conflict checks in `gateway.db`, downloads staged bitstreams over `https://`, matches boards serial-first (with `usb_path` fallback for unserialized slots), and runs **programming adapters** (`openFPGALoader`, `mpremote`, `iceprog -S` with `shell=False`) separately from the disabled **cleanup dispatcher stub** (`cleanup.py`, returning `not_supported` — **automatic cleanup is NOT enabled on any board family**).
+- **FPGA boards (13 physical boards across 5 families):** plug into the gateway over USB-JTAG (`PYNQ-Z2` ×1, `Lattice ECP5-5G Versa` ×4), USB-CDC (`Shrike-lite` ×1, M17-F USB pending), or FTDI USB-SPI (`iCE40UP5K-MDP` ×3 with 3 configs: `mdp_spi_flash` disabled/discovery-only, `mdp_u3_rgb_led`, `mdp_u1_display`). `DE10-Standard` ×4 is **not yet integrated**. Historical database records (`pynq_z2_slot2`, `pynq_z2_slot3`, and legacy pre-M19 MDP rows) do **not** represent additional physical boards. No microSD card, PYNQ Linux image, board Ethernet, or SSH to the board is needed.
 
-Extra diagrams and guides in `docs/` (open the HTML files in a browser):
+Current diagrams and guides in `docs/` (open the HTML file in a browser):
 
-- [docs/architecture-block-diagram-multiboard.html](docs/architecture-block-diagram-multiboard.html): interactive 8-layer diagram (37 blocks, 52 links, 5 tabs)
-- [docs/bitstream-journey-animation.html](docs/bitstream-journey-animation.html): top-to-bottom animation of a bitstream traveling through all 3 board families
-- [docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md](docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md) / [PDF](docs/FPGA_Nexus_MultiBoard_Simple_Guide.pdf): plain-English walkthrough, viva Q&A, and glossary
-- [docs/ARCHITECTURE_BLOCK_DIAGRAM.md](docs/ARCHITECTURE_BLOCK_DIAGRAM.md) / [architecture-block-diagram.html](docs/architecture-block-diagram.html): earlier PYNQ-only diagram kept for reference
+- [docs/ARCHITECTURE_BLOCK_DIAGRAM.md](docs/ARCHITECTURE_BLOCK_DIAGRAM.md): **canonical current** system block diagram, M24 P2.1 ACK/reconciliation sequence, DB/storage layout, and component table
+- [docs/architecture-block-diagram-multiboard.html](docs/architecture-block-diagram-multiboard.html): **canonical current** interactive 8-layer block diagram (41 blocks, 60 links, 5 tabs)
+- [docs/bitstream-journey-animation.html](docs/bitstream-journey-animation.html): offline animation of a bitstream traveling through PYNQ-Z2, ECP5, and Shrike-lite (pre-M18)
+- [docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md](docs/FPGA_NEXUS_MULTIBOARD_SIMPLE_GUIDE.md) / [PDF](docs/FPGA_Nexus_MultiBoard_Simple_Guide.pdf): plain-English walkthrough, viva Q&A, and glossary (pre-M18)
+
+_(The superseded PYNQ-only duplicate `docs/architecture-block-diagram.html` has been removed; historical narration clips under `docs/architecture-audio/` and the Dec 22 transition archive under `FPGA_NEXUS_MAIN_ARCHITECTURE/` are preserved.)_
 
 ## How a programming job runs
 
@@ -102,47 +115,50 @@ Enabled board profiles live in [common/boards.py](common/boards.py):
 | `pynq_z2` | Digilent / TUL PYNQ-Z2 | `xc7z020clg400-1` (Zynq-7000) | FTDI USB-JTAG (`0403:6010`, `Xilinx / TUL`, shared serial `1234-tul`) | `xilinx_7series_bit` (`.bit`) | `openFPGALoader -b pynq_z2` (SRAM, `120 s`) | Verified (2 boards, JP4=JTAG, LED0 ~1 Hz blink) |
 | `lattice_ecp5_versa_01` | Lattice ECP5-5G Versa | `LFE5UM5G-45F` (ECP5) | FTDI USB-JTAG (`0403:6010`, `FTDI / Lattice_ECP5_5G_VERSA_Board`, serials `FT1V73S6` to `FT1V7448`) | `lattice_ecp5_bit` (`.bit`) | `openFPGALoader -c ft2232 --file-type bit --misc-device 0x00191043,8,ispclock --index-chain 0` (SRAM, `120 s`) | Verified (4 boards, factory `J50`, blink and countdown/chase) |
 | `vicharak_shrike_lite_01` | Vicharak Shrike-lite v1.0 | `RP2040` + `SLG47910V` (ForgeFPGA) | USB-CDC (`/dev/ttyACM*`, expected `2e8a:0005`, no JTAG) | `forgefpga_slg47910_bin` (exact `46,408 B` `.bin`) | `mpremote` to `:nexus_active.bin` then `shrike.flash()` over SPI0 (SRAM, `60 s`) | Code ready, M17-F pending (6/6 mocked tests pass; waiting on physical USB) |
-| `intel_de10_standard` | Terasic DE10-Standard | `5CSXFC6D6F31C6` (Cyclone V) | USB-Blaster II (`09fb:6810`) | `intel_sof_unimplemented` (`.sof`/`.rbf`) | `quartus_pgm` (planned) | Disabled placeholder (`enabled=False`) |
+| `lattice_ice40up5k_mdp` | Lattice iCE40UP5K-MDP-EVN Rev D (x3) | `iCE40UP5K-UWG30` (4x on-board) | FTDI USB-SPI (`0403:6010`, `FTDI / Dual RS232-HS`, serials `MDP01SPI`, `MDP02RGB`, `MDP03DSP`) | `lattice_ice40up5k_bin` (`.bin` + M23 CRC-16-CCITT) | `iceprog -I A -S` (CRAM, `60 s`); 3 configs: `mdp_spi_flash` (disabled/discovery-only), `mdp_u3_rgb_led`, `mdp_u1_display` | `MDP-02`/`03` verified (M20–M22); `MDP-01` `U37` SPI Flash manual test verified (M23), app SPI adapter & cleanup baseline both disabled |
+| `intel_de10_standard` | Terasic DE10-Standard (x4) | `5CSXFC6D6F31C6` (Cyclone V) | USB-Blaster II (`09fb:6810`) | `intel_sof_unimplemented` (`.sof`/`.rbf`) | `quartus_pgm` (planned) | **Not yet integrated** (`enabled=False`) |
 
 ### Keeping boards from getting mixed up (`0403:6010`)
 
 - **PYNQ-Z2 vs Lattice ECP5-5G Versa:** both use FTDI VID:PID `0403:6010`. `gateway/hardware/detector.py` checks `usb_vendor_match` and `usb_model_match` (`Xilinx`/`TUL` vs `FTDI`/`Lattice_ECP5_5G_VERSA_Board`) so they never cross-match.
-- **Multiple PYNQ-Z2 boards:** they share the same factory serial (`1234-tul`). `gateway/hardware/inventory.py` reads an optional `boards.json` mapping board IDs to sysfs `usb_path` values (see [deploy/boards.json.example](deploy/boards.json.example)). If a device is ambiguous, it fails closed instead of guessing.
+- **Shared PYNQ-Z2 factory serial (`1234-tul`):** confirmed lab inventory is **1** physical PYNQ-Z2 (historical `pynq_z2_slot2` and `pynq_z2_slot3` DB rows are not extra boards). `gateway/hardware/inventory.py` supports pinning slots via `slots.json` / `boards.json` `usb_path` values (see [deploy/boards.json.example](deploy/boards.json.example)) so identical `1234-tul` units never collide if more are added; ambiguous matches fail closed.
 - **Factory `J50` jumpers on Lattice:** by default, `J50` puts an `ispClock 5406D` (`0x00191043`, `irlength 8`) in the JTAG chain next to the `LFE5UM5G-45` (`0x81112043`, index 0). `jtag_misc_devices` and `jtag_index_chain` in `common/boards.py` handle all 4 boards as-is without moving jumpers.
 
 ## Tech Stack
 
 - **Backend and gateway:** Python standard library (`http.server`, `ssl`, `sqlite3`, `subprocess`, `fcntl`, `hashlib`, `hmac`). Only [common/security.py](common/security.py) uses `cryptography` (distro package for `--dev-self-signed` and cert expiry checks).
 - **Storage:** SQLite in WAL mode (`central.db`, `gateway.db`) and `0700` folders (`project_artifacts/`, `bitstreams/`).
-- **Frontend:** plain HTML, CSS, and JS (`web/`), served same-origin with no Node/npm build step and no external CDNs (assets versioned with `?v=20261226.4`).
+- **Frontend:** plain HTML, CSS, and JS (`web/`), served same-origin with no Node/npm build step and no external CDNs (assets versioned with `?v=20261230.3`).
 - **System tools and isolated toolchains (Ubuntu 24.04.5 LTS):**
   - System `/usr/bin/openFPGALoader` (`0.13.1-1`), `lsusb`, and `udevadm`.
   - `~/opt/openxc7/` for Xilinx builds (kept untouched).
   - `~/opt/ecp5/` for OSS CAD Suite `2026-12-26` (Yosys `0.72+120`, `nextpnr-ecp5`, Project Trellis `ecppack` `1.4`). Do not add `~/opt/ecp5/bin` to `PATH`, because it ships an `lsusb` wrapper whose output breaks gateway USB parsing.
   - `~/opt/shrike/venv/` with `mpremote 1.29.0` and the official MicroPython UF2 under `~/opt/shrike/firmware/`.
 - **Sample HDL and bitstreams:** `projects/pynq_blink/`, `projects/pynq_smoke/`, `projects/ecp5_versa_blink/`, `projects/ecp5_versa_countdown/` (also saved at [docs/versa_countdown.bit](docs/versa_countdown.bit)), and `projects/shrike_lite_blink/`.
-- **Tests:** Python `unittest` (`tests/`, 24 modules, 146 tests).
+- **Tests:** Python `unittest` (`tests/`, 30 modules, 212 tests).
 
 ## Repository Layout
 
 ```text
 .
-├── common/                        # Security helpers, bitstream validators, board registry, WS client
+├── common/                        # Security, bitstream/CRC-16 validators, boards, mdp_configs, jobs, baselines, WS
 ├── deploy/                        # Uninstalled systemd units, gateway.env.example, boards.json.example
-├── docs/                          # Reports, simple guide, PDFs, HTML diagram, animation
-│   ├── README.md                  # Index of active vs older docs
-│   ├── architecture-audio/        # Offline MP3 clips for the earlier PYNQ-only diagram
+├── docs/                          # Current block diagrams, M16–M24 reports, PDFs, animation
+│   ├── README.md                  # Index of current vs historical docs
+│   ├── ARCHITECTURE_BLOCK_DIAGRAM.md  # Canonical detailed system diagram & M24 P2.1 sequence
+│   ├── architecture-block-diagram-multiboard.html # Canonical interactive 8-layer block diagram
+│   ├── architecture-audio/        # Historical narration MP3s (preserved)
 │   ├── tools/                     # PyCairo/PangoCairo PDF generators
 │   ├── ui-screenshots/            # Browser screenshots
 │   └── versa_countdown.bit        # Verified Lattice ECP5-5G Versa 10-to-0 countdown + LED chase .bit
-├── FPGA_NEXUS_MAIN_ARCHITECTURE/   # Earlier USB-JTAG transition PDFs, Markdown, and Mermaid files
-├── gateway/                       # Gateway CLI, multi-bus detector, FIFO queue, 3 adapters, WSS client
+├── FPGA_NEXUS_MAIN_ARCHITECTURE/   # Superseded Dec 22 PYNQ-only transition archive (history only)
+├── gateway/                       # Gateway CLI, detector, serial-first inventory, FIFO+ACK queue, 4 adapters, cleanup stub
 ├── host/                          # Optional Python API and CLI client
-├── projects/                      # PYNQ-Z2, Lattice ECP5-5G Versa, and Shrike-lite projects/bitstreams
+├── projects/                      # PYNQ-Z2, ECP5 Versa, Shrike-lite, and iCE40UP5K-MDP projects/bitstreams
 ├── scripts/                       # Desktop and CLI launcher (fpga-nexus)
-├── server/                        # Server CLI, TLS reload, HTTPS REST + WSS hub, SQLite WAL store
-├── tests/                         # 24 unittest modules (146 tests)
-└── web/                           # User and Admin portals (Arctic White theme, live upload logs)
+├── server/                        # Server CLI, TLS reload, HTTPS REST + WSS hub, SQLite WAL store, physical_slots
+├── tests/                         # 30 unittest modules (212 tests)
+└── web/                           # User and Admin portals (Arctic White theme, ?v=20261230.3, live upload logs)
 ```
 
 Runtime data (`data/`, `build/`, `toolchain/`) and secrets (`*.key`, `*.crt`, `*.pem`, `*.token`, `*.env`) are ignored in `.gitignore`.
@@ -151,15 +167,17 @@ Runtime data (`data/`, `build/`, `toolchain/`) and secrets (`*.key`, `*.crt`, `*
 
 | Area | Status | Notes |
 |---|---|---|
-| Multi-board profiles, validators, and adapters | Working | `common/boards.py`, `BITSTREAM_VALIDATORS` (`.bit`/`.bin`), 3 programmer adapters |
+| Multi-board profiles, validators, and adapters | Working | `common/boards.py`, `BITSTREAM_VALIDATORS` (`.bit`/`.bin`), 4 programming adapters (no live SPI Flash adapter) |
 | Validation, FIFO queue, and locking | Working | `shell=False`, `threading.Lock` + `flock`, timeout process-group kill |
 | Outbound WSS/HTTPS gateway link | Working | Bearer auth, bounded queues, strict download URL regex, `.bit`/`.bin` cleanup |
 | Auth, RBAC, reservations, and project library | Working | `scrypt`, SHA-256 session tokens, permanent `project_artifacts/`, audit log |
 | User and Admin portals with live upload logs | Working | 6 user views (live log + HW verify inside Upload & Program), 9 admin views |
 | One-click launcher (`scripts/fpga-nexus`) | Working | `start`, `stop`, `restart`, `status`, `open`, `logs`, `run`, `gui`, `help` |
-| PYNQ-Z2 (x2) and Lattice ECP5-5G Versa (x4) | Verified on hardware | All 6 (`0403:6010`) detected together; blink and countdown/chase confirmed |
+| PYNQ-Z2 (x1) and Lattice ECP5-5G Versa (x4) | Verified on hardware | All 5 physical boards (`0403:6010`) verified; blink and countdown/chase confirmed (historical `pynq_z2_slot2`/`slot3` DB rows are not extra boards) |
 | Vicharak Shrike-lite v1.0 (M17) | Code ready, USB pending | `mpremote` venv, UF2, and `.bin` validator done (6/6 mocked tests); M17-F pending |
-| Security audit fixes | Done | Full suite 145/146 passing (details under Testing) |
+| iCE40UP5K-MDP (x3), serials & CRC-16 (M18–M23) | Done (MDP-01 disabled) | `MDP01SPI`/`MDP02RGB`/`MDP03DSP` verified across 3×3 USB swap; M23 CRC-16 fix & manual `U37` Flash test passed |
+| Universal cleanup foundation & P2.1 orchestration (M24) | P2.1 committed (`468f8af`) | Durable `job_ack`, idempotency conflicts, `15 s` timeout, `gateway_boot_id` reconcile; `enforce_dirty_state=False` & 7/7 cleanup baselines disabled/pending; **P2.2 release/expiry & P2.3 startup reconciliation NOT IMPLEMENTED** |
+| Security audit fixes | Done | Full suite 211/212 passing (details under Testing) |
 | LAN HTTPS | Dev only | Tested with a local self-signed dev cert |
 | Production deploy (`systemd` + CA TLS) | Pending | Templates sit in `deploy/`, not installed yet; IT CA cert pending |
 | PYNQ Linux, microSD boot, board Ethernet, SSH | Retired | Dropped from the active architecture (ADR-016) |
@@ -266,9 +284,9 @@ Run the full test suite with system Python:
 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-Latest run: **145 / 146 passing** across 24 modules (`test_m16_lattice_ecp5_versa.py` 10/10, `test_m17_vicharak_shrike_lite.py` 6/6, `test_new_arch_gateway_hardening.py` 9/9). The one remaining error is an older OpenSSL 3.5+ / Python 3.14 issue in `tests/test_step_e3a_tls_validation.py` (`Missing Authority Key Identifier` on its synthetic intermediate test cert), unrelated to the board work.
+Latest run: **211 / 212 passing** across 30 modules (commit `468f8af`, including `test_m24_p21_job_orchestration.py` 13/13, `test_m24_p21_safety_hardening.py` 9/9, `test_m24_phase1_cleanup_foundation.py` 10/10, `test_m23_ice40_crc16.py` 10/10, `test_m19_mdp_slot_registry.py` 16/16, `test_m18_lattice_ice40up5k_mdp.py` 8/8, `test_m17_vicharak_shrike_lite.py` 6/6, `test_m16_lattice_ecp5_versa.py` 10/10, `test_new_arch_gateway_hardening.py` 9/9). The one remaining error is an older OpenSSL 3.5+ / Python 3.14 issue in `tests/test_step_e3a_tls_validation.py` (`Missing Authority Key Identifier` on its synthetic intermediate test cert), unrelated to the board or M24 work.
 
-Hardware checks are tracked separately from unit tests. Both **PYNQ-Z2 (x2)** and **Lattice ECP5-5G Versa (x4)** passed on physical boards; **Vicharak Shrike-lite (M17-F)** still needs its physical USB check.
+Hardware checks are tracked separately from unit tests. **PYNQ-Z2 (x1)**, **Lattice ECP5-5G Versa (x4)**, and **iCE40UP5K-MDP (x3)** (`MDP-02`/`03` via app; `MDP-01` `U37` manual test in M23) passed on physical boards; **Vicharak Shrike-lite (M17-F)** still needs its physical USB check, and **DE10-Standard (x4)** is not yet integrated.
 
 ## Security Notes
 

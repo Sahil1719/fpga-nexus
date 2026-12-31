@@ -1,7 +1,7 @@
 # FPGA Nexus — Simple Plain-English Guide (Multi-Board Edition)
 
-> **Companion interactive diagram:** Open [architecture-block-diagram-multiboard.html](file:///home/sahiln/fpga-nexus/docs/architecture-block-diagram-multiboard.html) in any browser.  
-> The earlier PYNQ-only diagram is preserved untouched at [architecture-block-diagram.html](file:///home/sahiln/fpga-nexus/docs/architecture-block-diagram.html).
+> **Companion interactive diagram:** Open [architecture-block-diagram-multiboard.html](architecture-block-diagram-multiboard.html) in any browser.
+> Historical narration audio clips remain preserved in `docs/architecture-audio/`; the superseded PYNQ-only duplicate HTML diagram has been removed.
 
 ---
 
@@ -25,7 +25,7 @@ Think of FPGA Nexus like a **trusted lab assistant** for real FPGA boards:
 
 | Area | Earlier (PYNQ-only) | Now (Multi-Board v2) |
 |---|---|---|
-| **Supported Boards** | 1 board family (`PYNQ-Z2`) | **3 enabled families** (`PYNQ-Z2` ×2, `Lattice ECP5-5G Versa` ×4, `Vicharak Shrike-lite` ×1*) + 1 disabled placeholder (`DE10-Standard`) |
+| **Supported Boards** | 1 board family (`PYNQ-Z2`) | **4 enabled families** (`PYNQ-Z2` ×1, `Lattice ECP5-5G Versa` ×4, `Vicharak Shrike-lite` ×1*, `iCE40UP5K-MDP` ×3 — see `ARCHITECTURE_BLOCK_DIAGRAM.md` for M18–M24 updates) + `DE10-Standard` ×4 (not yet integrated) = **13 physical boards** |
 | **File Types** | `.bit` (Xilinx only) | `.bit` (**Xilinx** & **Lattice**) **and** `.bin` (**Shrike-lite**) — each validated by its own strict rules |
 | **Programming Methods** | 1 hardcoded `openFPGALoader -b pynq_z2` | **3 separate adapters**: Xilinx JTAG, Lattice JTAG (+ `ispClock`), and Shrike USB-serial → MicroPython → SPI0 |
 | **Starting the System** | Manual commands | **One-click Desktop icon** or typing `fpga-nexus start` (starts server + gateway together) |
@@ -38,11 +38,11 @@ Think of FPGA Nexus like a **trusted lab assistant** for real FPGA boards:
 
 ## 3. The 3 Board Families Explained Simply
 
-### A. Xilinx PYNQ-Z2 (`pynq_z2`) — **Verified Working (×2 boards)**
+### A. Xilinx PYNQ-Z2 (`pynq_z2`) — **Verified Working (×1 physical board)**
 - **What's inside:** A Xilinx `XC7Z020` chip.
 - **How we flash it:** Directly over **FTDI USB-JTAG** (`JP4` jumper set to JTAG) using `openFPGALoader -b pynq_z2`. No SD card, no Linux on the board, and no SSH needed!
 - **File type:** Xilinx `.bit` file.
-- **Tricky problem we solved:** Both PYNQ-Z2 boards come from the factory with the **exact same serial number** (`1234-tul`). We tell them apart using their **exact physical USB socket** (`usb_path`, e.g., `0:10.3` vs `0:10.4`).
+- **Shared factory serial note:** PYNQ-Z2 boards ship with factory serial `1234-tul`. Confirmed lab inventory is **1** physical PYNQ-Z2 (historical `pynq_z2_slot2`/`slot3` DB rows are not extra boards), and `usb_path` pinning prevents collisions if multiple units are ever attached.
 
 ### B. Lattice ECP5-5G Versa (`lattice_ecp5_versa_01`) — **Verified Working (×4 boards)**
 - **What's inside:** A Lattice `LFE5UM5G-45F` chip (`IDCODE 0x81112043`).
@@ -124,7 +124,7 @@ Think of the whole project like a neat **8-floor building**:
 |---|---|
 | **Why don't we SSH into the boards?** | Direct USB-JTAG (or USB-CDC for Shrike) needs no SD card, no Linux on the board, and no board passwords/SSH keys — simpler, safer, and works for bare FPGA boards like Lattice. |
 | **Where does synthesis happen?** | On the user's own PC (Vivado/openXC7, OSS CAD Suite, or Renesas ForgeFPGA Workshop). The gateway only validates and programs already-built files. |
-| **How do you tell 2 PYNQs and 4 Lattice boards apart when all 6 say `0403:6010`?** | First by USB vendor/model string (`Xilinx/TUL` vs `FTDI/Lattice`), then by unique serial (Lattice `FT1V73S6`–`FT1V7448`) or physical USB socket (`usb_path` for PYNQ's shared `1234-tul`). |
+| **How do you tell PYNQ-Z2, Lattice ECP5, and iCE40UP5K-MDP apart when all say `0403:6010`?** | First by USB vendor/model string (`Xilinx/TUL` vs `FTDI/Lattice` vs `FTDI/Dual RS232-HS`), then by unique serial (ECP5 `FT1V73S6`–`FT1V7448`, MDP `MDP01SPI`/`MDP02RGB`/`MDP03DSP`) or physical USB socket (`usb_path` for shared factory serials like PYNQ's `1234-tul`). |
 | **Why did the 3 new Lattice boards fail at first?** | Factory-default `J50` jumpers put an `ispClock 5406D` chip (`0x00191043`) on the JTAG chain. Adding `--misc-device 0x00191043,8,ispclock --index-chain 0` fixed all 4 cleanly. |
 | **Why is Shrike-lite different?** | No JTAG! It uses an `RP2040` microcontroller that flashes the `SLG47910V` FPGA over internal SPI0, using a fixed `46,408`-byte `.bin` via MicroPython + `mpremote`. |
 | **What happens if a board is unplugged?** | It shows **Offline** and blocks reservations — FPGA Nexus never pretends a missing board is ready. |
@@ -157,7 +157,7 @@ Think of the whole project like a neat **8-floor building**:
 ### Verified Working
 - **One-click launcher** (`fpga-nexus` CLI + Desktop icon) starts/stops/checks server + gateway together.
 - **Live Upload & Program logs + Hardware Verification** panel works inside the *Upload & Program* tab.
-- **PYNQ-Z2 (`×2`)** detected simultaneously alongside all 4 Lattice boards; physical LED0 blink verified.
+- **PYNQ-Z2 (`×1`)** and all **4** Lattice ECP5-5G Versa boards verified on physical hardware; physical LED0 blink confirmed (historical `pynq_z2_slot2`/`slot3` DB rows are not extra physical boards).
 - **Lattice ECP5-5G Versa (`×4`)** all detected simultaneously with factory `J50` jumpers; blink + `10 → 0` countdown & 8-LED chase physically verified.
 - **Multi-board isolation:** Validator registry, modular 3-adapter programmer, `.bit`/`.bin` uploads, and shared `0403:6010` disambiguation implemented.
 - **Shrike-lite software layer:** `mpremote 1.29.0` installed in `~/opt/shrike/venv/`, MicroPython UF2 staged, official blink `.bin` validated, `6/6` mocked tests passing.

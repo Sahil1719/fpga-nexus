@@ -947,15 +947,15 @@
       <div class="brand">
         <div class="brand-mark">FN</div>
         <div>
-          <h1>FPGA Nexus — Multi-Board System Architecture &amp; Block Diagram</h1>
-          <p>Updated interactive map: PYNQ-Z2 (×2), Lattice ECP5-5G Versa (×4), Vicharak Shrike-lite (M17), Launcher &amp; Isolated Toolchains</p>
+          <h1>FPGA Nexus — System Architecture &amp; Multi-Board Block Diagram</h1>
+          <p>Current canonical interactive map (commit 468f8af): 13 physical boards — PYNQ-Z2 (×1), ECP5-5G Versa (×4), Shrike-lite (×1), iCE40UP5K-MDP (×3), DE10 (×4, not yet integrated), M22–M24 P2.1</p>
         </div>
       </div>
       <div class="meta-pills">
-        <span class="pill blue">Multi-Board v2 (M16 + M17)</span>
-        <span class="pill green">PYNQ-Z2 + 4× Lattice Verified</span>
-        <span class="pill amber">Shrike-lite: Code Ready · Awaiting USB</span>
-        <span class="pill purple">Assets ?v=20261226.4</span>
+        <span class="pill blue">M16–M24 P2.1 (468f8af)</span>
+        <span class="pill green">PYNQ · ECP5 · MDP Verified</span>
+        <span class="pill amber">Shrike-lite: Awaiting USB</span>
+        <span class="pill purple">Assets ?v=20261230.3</span>
         <span class="pill">Live: https://10.240.158.21:8443</span>
       </div>
     </div>
@@ -964,7 +964,7 @@
   <div class="controls-wrap">
     <div class="tabs" role="tablist">
       <button class="tab-btn active" data-tab="diagram" role="tab">System Block Diagram</button>
-      <button class="tab-btn" data-tab="boards" role="tab">Board Families (4)</button>
+      <button class="tab-btn" data-tab="boards" role="tab">Board Families (5)</button>
       <button class="tab-btn" data-tab="sequence" role="tab">Programming Flow (14 Steps)</button>
       <button class="tab-btn" data-tab="storage" role="tab">Storage &amp; Database Map</button>
       <button class="tab-btn" data-tab="directory" role="tab">Component Directory</button>
@@ -1010,14 +1010,14 @@
         </div>
         <div class="tour-progress-row">
           <div class="tour-track"><div id="tourFill" class="tour-fill"></div></div>
-          <span id="tourStatus" class="tour-status">Ready · 37 blocks</span>
+          <span id="tourStatus" class="tour-status">Ready · 41 blocks</span>
         </div>
         <div class="tour-caption" aria-live="polite">
           <div class="tour-caption-head">
             <span id="tourLabel">Simple-English Guided Tour</span>
             <span id="tourVoiceNote" class="tour-voice-note">Walks through every block one by one using your browser's speech voice (or plain-English captions if no voice is installed).</span>
           </div>
-          <div id="tourText">Press Start Guided Tour (or click any block and hit "Explain This Block") to understand how browsers, the central server, the outbound gateway, the 3 isolated toolchains, and all 3 FPGA board families work together.</div>
+          <div id="tourText">Press Start Guided Tour (or click any block and hit "Explain This Block") to understand how browsers, the central server (M24 P2.1 durable ACK &amp; reconciliation), the outbound gateway, the 3 isolated toolchains, and all 5 FPGA board families work together.</div>
         </div>
       </div>
 
@@ -1064,7 +1064,7 @@
               </div>
               <div class="layer-grid cols-4">
                 <button class="node" data-id="web-shell">
-                  <div class="node-head"><span class="node-name">SPA Shell &amp; Theme</span><span class="badge">?v=20261226.4</span></div>
+                  <div class="node-head"><span class="node-name">SPA Shell &amp; Theme</span><span class="badge">?v=20261230.3</span></div>
                   <div class="node-path">web/index.html &amp; styles.css</div>
                   <p class="node-work">Arctic White shell holding separated User (6 views) &amp; Admin (9 views) portals, .bit/.bin inputs, and live job panel inside Upload &amp; Program.</p>
                 </button>
@@ -1104,14 +1104,14 @@
                   <p class="node-work">Validates each upload using that board's own allowed_extensions and validator; enforces CSP/HSTS, 30/min rate limits, timeout=30 &amp; symlink guards.</p>
                 </button>
                 <button class="node" data-id="srv-ws">
-                  <div class="node-head"><span class="node-name">Gateway WebSocket Hub</span><span class="badge b-amber">WSS</span></div>
+                  <div class="node-head"><span class="node-name">Gateway WebSocket Hub</span><span class="badge b-amber">WSS · P2.1</span></div>
                   <div class="node-path">/ws/gateway (server/app.py)</div>
-                  <p class="node-work">RFC 6455 hub authenticating outbound gateways, bounding outbox to 256 messages, pushing job_dispatch &amp; allowlisting incoming status/logs.</p>
+                  <p class="node-work">RFC 6455 hub with atomic dispatch CAS (_gw_lock), outbox 256, slot_registry_sync, job_ack / job_result_ack &amp; gateway_boot_id reconcile.</p>
                 </button>
                 <button class="node" data-id="srv-db">
                   <div class="node-head"><span class="node-name">Central Data &amp; RBAC Store</span><span class="badge b-blue">SQLite WAL</span></div>
                   <div class="node-path">server/db.py (CentralStore)</div>
-                  <p class="node-work">scrypt login + timing equalization, RBAC/IDOR guards, cross-gateway hijack block, ECP5 part-suffix check, .bit/.bin quotas &amp; viewer sanitization.</p>
+                  <p class="node-work">scrypt login, RBAC/IDOR guards, physical_slots registry, job state machines, 15 s unacked expiry sweep &amp; cleanup foundation (enforce_dirty_state=False).</p>
                 </button>
               </div>
             </div>
@@ -1127,7 +1127,7 @@
                   <button class="node" data-id="st-central-db">
                     <div class="node-head"><span class="node-name">Central Database</span><span class="badge b-red">0600</span></div>
                     <div class="node-path">data/server/central.db</div>
-                    <p class="node-work">WAL SQLite DB: 12 active app tables (incl. 8 board rows: 4 Lattice, 3 PYNQ slots, 1 Shrike-lite) + sqlite_sequence + dormant ssh_sessions.</p>
+                    <p class="node-work">WAL SQLite DB: 13 active app tables (incl. physical_slots &amp; M24 job metadata) + sqlite_sequence + dormant ssh_sessions.</p>
                   </button>
                   <button class="node" data-id="st-proj-art">
                     <div class="node-head"><span class="node-name">Project Bitstream Library</span><span class="badge b-green">0700</span></div>
@@ -1159,14 +1159,24 @@
                     <p class="node-work">Bounded scrypt + dummy verify, SHA-256 token hashing, atomic 0600 secret/key writes, cert expiry check &amp; redaction.</p>
                   </button>
                   <button class="node" data-id="cm-bit">
-                    <div class="node-head"><span class="node-name">Validator Registry</span><span class="badge b-purple">3 Formats</span></div>
+                    <div class="node-head"><span class="node-name">Validator Registry</span><span class="badge b-purple">4 Formats</span></div>
                     <div class="node-path">common/bitstream.py</div>
-                    <p class="node-work">BITSTREAM_VALIDATORS dispatches strictly to Xilinx .bit, Lattice ECP5 .bit (IDCODE + done cmd), or ForgeFPGA SLG47910V .bin (46,408 B).</p>
+                    <p class="node-work">Xilinx .bit, Lattice ECP5 .bit, ForgeFPGA 46,408 B .bin &amp; iCE40UP5K .bin with token-aware CRC-16-CCITT validation (M23).</p>
                   </button>
                   <button class="node" data-id="cm-brd">
-                    <div class="node-head"><span class="node-name">Board Profile Registry</span><span class="badge b-purple">Allowlist</span></div>
-                    <div class="node-path">common/boards.py</div>
-                    <p class="node-work">3 enabled profiles (pynq_z2, lattice_ecp5_versa_01, vicharak_shrike_lite_01) + disabled DE10-Standard placeholder. Stores transport, JTAG &amp; validator rules.</p>
+                    <div class="node-head"><span class="node-name">Boards &amp; MDP Configs</span><span class="badge b-purple">5 Profiles</span></div>
+                    <div class="node-path">common/boards.py &amp; mdp_configs.py</div>
+                    <p class="node-work">4 enabled families (PYNQ, ECP5, Shrike, iCE40UP5K-MDP) + disabled DE10 placeholder, plus 3 MDP Rev D jumper config profiles.</p>
+                  </button>
+                  <button class="node" data-id="cm-jobs">
+                    <div class="node-head"><span class="node-name">Job State Machines</span><span class="badge b-purple">M24 P2.1</span></div>
+                    <div class="node-path">common/jobs.py</div>
+                    <p class="node-work">Program &amp; cleanup transition tables, idempotency_key builder, and 15 s dispatch-ACK / 30 s mock-cleanup timeout constants.</p>
+                  </button>
+                  <button class="node" data-id="cm-base">
+                    <div class="node-head"><span class="node-name">Golden Baselines</span><span class="badge b-purple">7 Disabled</span></div>
+                    <div class="node-path">common/baselines.py</div>
+                    <p class="node-work">7 immutable board cleanup specs (M24 P1). All remain auto_cleanup_supported=False and physical_validation_status=pending.</p>
                   </button>
                   <button class="node" data-id="cm-ws">
                     <div class="node-head"><span class="node-name">WebSocket Client</span><span class="badge b-purple">RFC 6455</span></div>
@@ -1183,46 +1193,51 @@
                 <div class="layer-title"><span class="layer-num">6</span>Gateway Agent (Outbound-Only — Zero Inbound Ports)</div>
                 <div class="layer-sub">gateway/ · HP 280 Pro G4 Ubuntu · gw-local-01 · /usr/bin/python3</div>
               </div>
-              <div class="layer-grid cols-4">
+              <div class="layer-grid cols-3">
                 <button class="node" data-id="gw-agent">
-                  <div class="node-head"><span class="node-name">Agent CLI &amp; Config</span><span class="badge b-green">SIGTERM</span></div>
+                  <div class="node-head"><span class="node-name">Agent CLI &amp; Config</span><span class="badge b-green">boot_id</span></div>
                   <div class="node-path">gateway/agent.py &amp; config.py</div>
-                  <p class="node-work">CLI (scan, list-usb, boards, validate, program, run-agent), token-file/env loading, isolated paths, timeouts (120 s JTAG / 60 s Shrike) &amp; clean exit.</p>
+                  <p class="node-work">CLI + run-agent, SIGTERM shutdown, token-file/env loading, isolated paths, timeouts (120 s JTAG / 60 s Shrike &amp; iCE40) &amp; gateway_boot_id.</p>
                 </button>
                 <button class="node" data-id="gw-remote">
-                  <div class="node-head"><span class="node-name">Remote Sync Client</span><span class="badge b-amber">Bounded</span></div>
+                  <div class="node-head"><span class="node-name">Remote Sync Client</span><span class="badge b-amber">Durable ACK</span></div>
                   <div class="node-path">gateway/services/remote_client.py</div>
-                  <p class="node-work">Outbound WSS heartbeats + scans, SAFE_DOWNLOAD_PATH_RE guard, profile-aware .bit/.bin temp files, and bounded queues (outbox 512 / intake 64).</p>
+                  <p class="node-work">WSS heartbeats, SAFE_DOWNLOAD_PATH_RE, outbox 512 / intake 64, job_ack (rejects conflict), fail_acknowledged_job() &amp; cleanup_assign stub.</p>
                 </button>
                 <button class="node" data-id="gw-jmgr">
-                  <div class="node-head"><span class="node-name">Job Queue Manager</span><span class="badge b-green">FIFO</span></div>
+                  <div class="node-head"><span class="node-name">Job Queue Manager</span><span class="badge b-green">Idempotent</span></div>
                   <div class="node-path">gateway/services/job_manager.py</div>
-                  <p class="node-work">Persistent per-board FIFO queue in gateway.db ensuring one physical board never runs two jobs at once; handles cancel &amp; live log streaming.</p>
+                  <p class="node-work">Per-board FIFO queue in gateway.db with durable SQLite ACK, immutable identity conflict rejection &amp; conditional terminal cleanup writes.</p>
                 </button>
                 <button class="node" data-id="gw-bmgr">
                   <div class="node-head"><span class="node-name">Board State Manager</span><span class="badge b-green">Multi-Bus</span></div>
                   <div class="node-path">gateway/services/board_manager.py</div>
-                  <p class="node-work">Discovers both FTDI USB-JTAG boards and USB-CDC serial boards (Shrike-lite), binds unique serial or usb_path, and reports honest live state.</p>
+                  <p class="node-work">Discovers USB-JTAG, USB-CDC &amp; FTDI USB-SPI boards via serial-first slot matching and maintains board_states honesty.</p>
                 </button>
                 <button class="node" data-id="gw-prog">
-                  <div class="node-head"><span class="node-name">Modular Programmer</span><span class="badge b-red">3 Adapters</span></div>
+                  <div class="node-head"><span class="node-name">Programming Adapters</span><span class="badge b-red">4 Prog</span></div>
                   <div class="node-path">gateway/services/programmer.py</div>
-                  <p class="node-work">XilinxOpenFPGALoaderAdapter, LatticeECP5OpenFPGALoaderAdapter (+ispClock) &amp; ShrikeMpremoteAdapter. flock + shell=False + process-group kill.</p>
+                  <p class="node-work">Programming only: Xilinx, ECP5 (+ispClock), Shrike (mpremote) &amp; Ice40IceprogAdapter (-S CRAM; no live SPI Flash adapter). flock + shell=False.</p>
+                </button>
+                <button class="node" data-id="gw-cln">
+                  <div class="node-head"><span class="node-name">Cleanup Adapters (Stub)</span><span class="badge b-amber">7/7 Off</span></div>
+                  <div class="node-path">gateway/services/cleanup.py</div>
+                  <p class="node-work">Separate from programmer.py: fail-closed USB selector &amp; strict verified is True. Returns not_supported; zero automatic cleanup enabled.</p>
                 </button>
                 <button class="node" data-id="gw-det">
                   <div class="node-head"><span class="node-name">USB / JTAG / Serial Probe</span><span class="badge b-amber">Validated</span></div>
                   <div class="node-path">gateway/hardware/detector.py</div>
-                  <p class="node-work">Separates shared 0403:6010 via vendor/model regex, parses JTAG index blocks (IDCODE), scans /dev/ttyACM* &amp; runs Shrike MicroPython REPL probe.</p>
+                  <p class="node-work">Separates shared 0403:6010 (Xilinx, ECP5, MDP Dual_RS232-HS), reads udev ID_SERIAL_SHORT, parses JTAG IDCODE &amp; Shrike REPL probe.</p>
                 </button>
                 <button class="node" data-id="gw-inv">
-                  <div class="node-head"><span class="node-name">USB Path Inventory</span><span class="badge b-green">Fail-Closed</span></div>
+                  <div class="node-head"><span class="node-name">Serial-First Inventory</span><span class="badge b-green">Fail-Closed</span></div>
                   <div class="node-path">gateway/hardware/inventory.py</div>
-                  <p class="node-work">Maps identical boards (like 2× PYNQ sharing 1234-tul) to physical usb_path slots via boards.json; fails closed when ambiguous.</p>
+                  <p class="node-work">Matches unique FTDI serial first (M22), falls back to usb_path for unserialized slots (slots.json / boards.json); rejects ambiguous duplicates.</p>
                 </button>
                 <button class="node" data-id="gw-store">
                   <div class="node-head"><span class="node-name">Gateway Local State</span><span class="badge b-red">0600</span></div>
-                  <div class="node-path">data/gateway.db &amp; token</div>
-                  <p class="node-work">Local jobs/logs/board_states DB (0600), secret gateway.token (0600), temp jobs/, cross-process locks/ &amp; programming/launcher logs.</p>
+                  <div class="node-path">data/gateway.db · slots.json · token</div>
+                  <p class="node-work">Local jobs/job_logs/board_states DB (0600), synced slots.json (0600), gateway.token (0600), temp jobs/, locks/ &amp; logs/.</p>
                 </button>
               </div>
             </div>
@@ -1256,24 +1271,29 @@
             <div class="split-row even">
               <div class="layer layer-hw">
                 <div class="layer-head">
-                  <div class="layer-title"><span class="layer-num">8A</span>Physical FPGA Hardware Fleet</div>
-                  <div class="layer-sub">Direct USB-JTAG or USB-CDC (no SD card / no SSH)</div>
+                  <div class="layer-title"><span class="layer-num">8A</span>Physical FPGA Hardware Fleet (13 Lab Boards · 5 Families)</div>
+                  <div class="layer-sub">Direct USB-JTAG, USB-CDC, or FTDI USB-SPI (no SD card / no SSH)</div>
                 </div>
-                <div class="layer-grid cols-3">
+                <div class="layer-grid cols-2">
                   <button class="node" data-id="hw-pynq">
-                    <div class="node-head"><span class="node-name">PYNQ-Z2 (×2)</span><span class="badge b-green">VERIFIED</span></div>
+                    <div class="node-head"><span class="node-name">PYNQ-Z2 (×1)</span><span class="badge b-green">VERIFIED</span></div>
                     <div class="node-path">XC7Z020 · 0403:6010 (Xilinx/TUL)</div>
-                    <p class="node-work">Shared serial 1234-tul separated by usb_path (10.3 &amp; 10.4). JP4=JTAG. Flashed via openFPGALoader -b pynq_z2.</p>
+                    <p class="node-work">1 physical board (1234-tul; historical slot2/slot3 DB rows excluded). JP4=JTAG. Flashed via openFPGALoader -b pynq_z2.</p>
                   </button>
                   <button class="node" data-id="hw-ecp5">
                     <div class="node-head"><span class="node-name">Lattice ECP5-5G Versa (×4)</span><span class="badge b-green">VERIFIED</span></div>
                     <div class="node-path">LFE5UM5G-45F · 0403:6010 (FTDI)</div>
-                    <p class="node-work">Unique serials FT1V73S6..FT1V7448 on hub 8.1–8.4. Factory J50 includes ispClock (0x00191043); SRAM blink &amp; countdown verified.</p>
+                    <p class="node-work">Unique serials FT1V73S6..FT1V7448. Factory J50 includes ispClock (0x00191043); SRAM blink &amp; countdown verified.</p>
                   </button>
                   <button class="node pending" data-id="hw-shrike">
                     <div class="node-head"><span class="node-name">Vicharak Shrike-lite (×1)</span><span class="badge b-amber">AWAIT USB</span></div>
                     <div class="node-path">RP2040 + SLG47910V · 2e8a:0005</div>
-                    <p class="node-work">v1.0 board. No JTAG: USB-CDC → MicroPython → SPI0. Code &amp; 46,408 B .bin ready; blocked on physical USB enumeration.</p>
+                    <p class="node-work">v1.0 board. No JTAG: USB-CDC → MicroPython → SPI0. Code &amp; 46,408 B .bin ready; pending M17-F USB check.</p>
+                  </button>
+                  <button class="node" data-id="hw-mdp">
+                    <div class="node-head"><span class="node-name">iCE40UP5K-MDP Rev D (×3)</span><span class="badge b-green">M20–M23</span></div>
+                    <div class="node-path">0403:6010 · Dual RS232-HS (3 configs)</div>
+                    <p class="node-work">mdp_spi_flash (MDP01SPI disabled; M23 manual U37 pass), mdp_u3_rgb_led (MDP02RGB), mdp_u1_display (MDP03DSP); 3×3 swap verified.</p>
                   </button>
                 </div>
               </div>
@@ -1285,9 +1305,9 @@
                 </div>
                 <div class="layer-grid cols-3">
                   <button class="node planned" data-id="hw-de10">
-                    <div class="node-head"><span class="node-name">DE10-Standard</span><span class="badge">Planned</span></div>
+                    <div class="node-head"><span class="node-name">DE10-Standard (×4)</span><span class="badge">Not Integrated</span></div>
                     <div class="node-path">5CSXFC6D6F31C6 · enabled=False</div>
-                    <p class="node-work">Intel Cyclone V placeholder (USB-Blaster II, .sof/.rbf). Kept disabled until hardware is tested.</p>
+                    <p class="node-work">4 Intel Cyclone V lab boards — NOT YET INTEGRATED (USB-Blaster II, .sof/.rbf placeholder disabled).</p>
                   </button>
                   <button class="node" data-id="dp-systemd">
                     <div class="node-head"><span class="node-name">systemd Units</span><span class="badge">Stage E3</span></div>
@@ -1319,9 +1339,9 @@
           <div class="inspector-sec">
             <h3>Key Details &amp; Safety Rules</h3>
             <ul id="insDetails" class="inspector-list">
-              <li>3 enabled board families (PYNQ-Z2, Lattice ECP5-5G Versa, Vicharak Shrike-lite) + 1 disabled placeholder (DE10-Standard).</li>
-              <li>Pure Python stdlib server &amp; gateway; always launched with /usr/bin/python3.</li>
-              <li>Honest status: a board shows Available only when gateway heartbeat AND physical hardware probe both pass.</li>
+              <li>4 enabled board families (PYNQ-Z2, ECP5-5G Versa, Shrike-lite, iCE40UP5K-MDP) + disabled DE10-Standard placeholder (13 lab boards total).</li>
+              <li>M24 P2.1 implemented (durable ACK, idempotency, 15 s timeout, gateway_boot_id reconcile). P2.2 release/expiry &amp; P2.3 startup reconciliation NOT IMPLEMENTED.</li>
+              <li>All 7/7 cleanup baselines disabled/pending (zero auto-cleanup active). enforce_dirty_state=False. 211/212 tests pass across 30 modules (1 pre-existing TLS AKI error).</li>
             </ul>
           </div>
           <div class="inspector-sec">
@@ -1345,7 +1365,7 @@
     <!-- TAB 2: BOARD FAMILIES -->
     <section id="tab-boards" class="tab-panel">
       <div class="note-strip">
-        <strong>Current USB Snapshot Note:</strong> Live hardware checks on <code>2026-12-26</code> verified <strong>2× PYNQ-Z2 + 4× Lattice ECP5-5G Versa</strong> simultaneously online (<code>0403:6010</code> × 6). All boards are currently unplugged while preparing Shrike-lite, so <code>central.db</code> accurately reports <code>0</code> online. Shrike-lite code and mocked tests pass, but physical USB enumeration is still pending.
+        <strong>Current Hardware &amp; Cleanup Status (commit 468f8af):</strong> <strong>13 physical boards across 5 families</strong> — <strong>PYNQ-Z2 (×1)</strong>, <strong>Lattice ECP5-5G Versa (×4)</strong>, and <strong>iCE40UP5K-MDP Rev D (×3)</strong> are verified (3×3 USB swap passed; <code>MDP-01</code> stays disabled/discovery-only in live app after manual M23 <code>U37</code> Flash test). <strong>Shrike-lite (×1)</strong> awaits USB enumeration (M17-F). <strong>DE10-Standard (×4)</strong> is <strong>not yet integrated</strong>. Historical DB records (<code>pynq_z2_slot2</code>, <code>pynq_z2_slot3</code>, legacy MDP rows) are not extra physical boards. <strong>All 7/7 automatic cleanup profiles remain disabled/pending; M24 P2.2 &amp; P2.3 are NOT IMPLEMENTED.</strong>
       </div>
       <div id="boardsGrid" class="boards-grid"></div>
     </section>
@@ -1353,8 +1373,8 @@
     <!-- TAB 3: 14-STEP PROGRAMMING FLOW -->
     <section id="tab-sequence" class="tab-panel">
       <div class="seq-card">
-        <h2 style="margin:0;font-size:20px;">End-to-End Multi-Board Programming Sequence (14 Steps)</h2>
-        <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">One unified user workflow supporting both <strong>.bit</strong> (Xilinx / Lattice over USB-JTAG) and <strong>.bin</strong> (Shrike-lite over USB-CDC → MicroPython → SPI0), with instant live logs right inside Upload &amp; Program.</p>
+        <h2 style="margin:0;font-size:20px;">End-to-End Multi-Board Programming Sequence (14 Steps · M24 P2.1)</h2>
+        <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">Unified workflow across <strong>.bit</strong> (Xilinx / Lattice ECP5), <strong>.bin</strong> (Shrike-lite 46,408 B &amp; iCE40UP5K CRC-16-CCITT), atomic dispatch CAS, durable <code>job_ack</code>, <code>15 s</code> unacked timeout, and <code>job_result_ack</code> reconciliation.</p>
         <div id="seqGrid" class="seq-grid"></div>
       </div>
     </section>
@@ -1364,7 +1384,7 @@
       <div class="storage-grid">
         <div class="db-card">
           <h3>Central Server Database <span class="badge b-red">0600 · SQLite WAL</span></h3>
-          <p class="db-sub"><code>data/server/central.db</code> — 12 active app tables + <code>sqlite_sequence</code> + dormant <code>ssh_sessions</code></p>
+          <p class="db-sub"><code>data/server/central.db</code> — 13 active app tables + dormant <code>ssh_sessions</code> + <code>sqlite_sequence</code></p>
 
           <div class="table-group">
             <h4>Identity, Auth &amp; Audit</h4>
@@ -1380,7 +1400,8 @@
             <h4>Multi-Board Hardware &amp; Reservations</h4>
             <div class="tbl-list">
               <div class="tbl-row"><code>gateways</code><span>Provisioned gateway IDs, token hashes, heartbeat</span></div>
-              <div class="tbl-row"><code>boards</code><span>8 rows: 4 Lattice, 3 PYNQ slots (1 historical), 1 Shrike-lite</span></div>
+              <div class="tbl-row"><code>boards</code><span>Board runtime status, dirty/cleanup state &amp; cycle IDs</span></div>
+              <div class="tbl-row"><code>physical_slots</code><span>M19–M22 serial-first / usb_path slot registry</span></div>
               <div class="tbl-row"><code>reservations</code><span>Unique active reservation lock per physical board</span></div>
             </div>
           </div>
@@ -1398,7 +1419,7 @@
           <div class="table-group">
             <h4>Config &amp; Legacy</h4>
             <div class="tbl-list">
-              <div class="tbl-row"><code>platform_settings</code><span>Approval mode &amp; admin policy settings</span></div>
+              <div class="tbl-row"><code>platform_settings</code><span>Approval mode, enforce_dirty_state=False &amp; 15s/30s timeouts</span></div>
               <div class="tbl-row"><code>sqlite_sequence</code><span>SQLite internal autoincrement counters</span></div>
               <div class="tbl-row"><code>ssh_sessions</code><span>Dormant read-only legacy table (0 active routes)</span></div>
             </div>
@@ -1430,6 +1451,7 @@
                 <div class="tbl-row"><code>data/server/bitstreams/</code><span>0700 · Job staging (168 h TTL / 2 GiB / 1 h orphan)</span></div>
                 <div class="tbl-row"><code>data/server/tls/</code><span>Dev LAN cert (exp 2027-01-21) &amp; 0600 private key</span></div>
                 <div class="tbl-row"><code>data/gateway.token</code><span>0600 · Secret gateway bearer token (gitignored)</span></div>
+                <div class="tbl-row"><code>data/slots.json</code><span>0600 · Synced physical slot registry (slot_registry_sync)</span></div>
                 <div class="tbl-row"><code>data/logs/fpga-nexus-launcher.log</code><span>Combined launcher log for server + gateway</span></div>
                 <div class="tbl-row"><code>~/opt/{openxc7,ecp5,shrike}/</code><span>Isolated Xilinx, Lattice &amp; Shrike toolchains</span></div>
               </div>
@@ -1442,8 +1464,8 @@
     <!-- TAB 5: COMPONENT DIRECTORY -->
     <section id="tab-directory" class="tab-panel">
       <div class="dir-card">
-        <h2 style="margin:0 0 6px;font-size:20px;">Complete Multi-Board Component Directory (37 Blocks)</h2>
-        <p style="margin:0 0 14px;font-size:13px;color:var(--muted);">Filtered live by the search box above. Every path matches the current working tree built on top of commit <code>37e6231</code>.</p>
+        <h2 style="margin:0 0 6px;font-size:20px;">Complete Multi-Board Component Directory (41 Blocks)</h2>
+        <p style="margin:0 0 14px;font-size:13px;color:var(--muted);">Filtered live by the search box above. Matches commit <code>468f8afa3a0ea02e928ee8c27f784dfa93c264ff</code> (M16–M24 P2.1).</p>
         <table class="dir-table">
           <thead>
             <tr>
@@ -1460,7 +1482,7 @@
     </section>
 
     <div class="footer-note">
-      <span>FPGA Nexus Multi-Board Architecture Reference · Earlier PYNQ-only diagram preserved at <code>docs/architecture-block-diagram.html</code>.</span>
+      <span>FPGA Nexus Current Architecture Reference (commit <code>468f8af</code>) · Markdown companion: <code>docs/ARCHITECTURE_BLOCK_DIAGRAM.md</code> · Historical <code>docs/architecture-audio/</code> &amp; <code>FPGA_NEXUS_MAIN_ARCHITECTURE/</code> preserved.</span>
       <span>Tip: Press Ctrl+P / Cmd+P to print or export cleanly to PDF.</span>
     </div>
   </main>
@@ -1483,17 +1505,17 @@
           id: "pynq_z2",
           title: "Xilinx / Digilent / TUL PYNQ-Z2",
           sub: "board_id: pynq_z2 · Enabled · Physical hardware VERIFIED",
-          badge: "VERIFIED (×2)",
+          badge: "VERIFIED (×1)",
           badgeClass: "b-green",
           rows: [
             ["FPGA Chip", "XC7Z020-1CLG400 (Zynq-7000, JTAG model xc7z020)"],
             ["IDCODE", "0x03727093 (plus ARM DAP 0x4ba00477)"],
-            ["USB Identity", "0403:6010 · vendor Xilinx · model TUL · shared serial 1234-tul"],
-            ["How Boards Stay Separate", "Physical usb_path (e.g. 0:10.3 & 0:10.4) via boards.json"],
+            ["USB Identity", "0403:6010 · vendor Xilinx · model TUL · factory serial 1234-tul"],
+            ["Slot Pinning", "Physical usb_path supported via slots.json / boards.json (fails closed if ambiguous)"],
             ["File Format & Validator", ".bit · xilinx_7series_bit (64 MiB max, sync word + part)"],
             ["Connection & Tool", "FTDI USB-JTAG (JP4=JTAG) · openFPGALoader -b pynq_z2"],
             ["Programming Mode & Timeout", "Volatile SRAM only · 120 s timeout"],
-            ["Verified Hardware", "pynq_z2 & pynq_z2_slot2 online together; LED0 ~1 Hz blink verified"],
+            ["Verified Hardware", "1 physical board (pynq_z2); LED0 ~1 Hz blink verified (historical pynq_z2_slot2/slot3 DB rows are not extra physical boards)"],
           ]
         },
         {
@@ -1531,18 +1553,34 @@
           ]
         },
         {
+          id: "lattice_ice40up5k_mdp",
+          title: "Lattice iCE40UP5K-MDP-EVN Rev D",
+          sub: "board_id: lattice_ice40up5k_mdp · Enabled · M20–M23 Verified",
+          badge: "VERIFIED (×3)",
+          badgeClass: "b-green",
+          rows: [
+            ["FPGA Chips", "4× iCE40UP5K-UWG30 per board (U1 Display, U3 RGB/LEDs, U2, U4)"],
+            ["USB Identity", "0403:6010 · vendor FTDI · model Dual RS232-HS (FT2232H Ch. A)"],
+            ["Persistent FTDI Serials (M22)", "MDP01SPI (disabled), MDP02RGB (U3), MDP03DSP (U1) — 3×3 swap verified"],
+            ["File Format & Validator", ".bin · lattice_ice40up5k_bin + token-aware CRC-16-CCITT (M23)"],
+            ["3 Config Profiles (common/mdp_configs.py)", "mdp_spi_flash (MDP-01 disabled), mdp_u3_rgb_led (MDP-02 U3), mdp_u1_display (MDP-03 U1)"],
+            ["Programmer & Mode", "iceprog -I A -S (volatile CRAM, 60 s timeout; live SPI Flash adapter NOT implemented)"],
+            ["MDP-01 SPI Flash vs Cleanup", "M23 manual U37 test PASS (app disabled); separate cleanup baseline mdp_spi_flash_u37_erase_s0_s1 disabled/pending"],
+          ]
+        },
+        {
           id: "intel_de10_standard",
-          title: "Intel / Terasic DE10-Standard",
-          sub: "board_id: intel_de10_standard · Disabled Placeholder",
-          badge: "PLANNED",
+          title: "Intel / Terasic DE10-Standard (×4)",
+          sub: "board_id: intel_de10_standard · NOT YET INTEGRATED (enabled=False)",
+          badge: "NOT INTEGRATED",
           badgeClass: "",
           rows: [
             ["FPGA Chip", "5CSXFC6D6F31C6 (Intel Cyclone V SoC)"],
             ["USB Identity", "09fb:6810 (USB-Blaster II)"],
             ["Planned File Formats", ".sof / .rbf (validator intel_sof_unimplemented)"],
             ["Planned Tool", "quartus_pgm (not installed or enabled yet)"],
-            ["Current Status", "enabled=False — rejected cleanly until hardware is verified"],
-            ["Why It's Here", "Proves common/boards.py scales cleanly to future FPGA families"],
+            ["Current Status", "4 lab boards — NOT YET INTEGRATED (enabled=False)"],
+            ["Cleanup Baseline", "intel_de10_standard_manual (disabled / physical validation pending)"],
           ]
         }
       ];
@@ -1575,8 +1613,8 @@
         {
           id: "web-shell", layer: "2. Web Frontend", name: "SPA Shell & Arctic White Theme", path: "web/index.html, web/static/css/styles.css",
           summary: "Clean single-page visual frame keeping User Portal (6 views) and Admin Portal (9 views) separate.",
-          details: ["All 4 static assets pinned to matching cache-buster ?v=20261226.4.", "File pickers accept .bit,.bin; user-portal HTML omits raw USB-JTAG labels.", "Zero inline scripts — CSP script-src 'self' compatible."],
-          badges: ["?v=20261226.4", "CSP-safe"]
+          details: ["All 4 static assets pinned to matching cache-buster ?v=20261230.3.", "File pickers accept .bit,.bin; user-portal HTML omits raw USB-JTAG labels.", "Zero inline scripts — CSP script-src 'self' compatible."],
+          badges: ["?v=20261230.3", "CSP-safe"]
         },
         {
           id: "web-api", layer: "2. Web Frontend", name: "API & SHA-256 Helper", path: "web/static/js/api.js",
@@ -1616,14 +1654,14 @@
         },
         {
           id: "srv-db", layer: "3. Central Server", name: "Central Data & RBAC Store", path: "server/db.py (CentralStore)",
-          summary: "All database queries, permissions, reservations, quotas, and board-safety checks live here.",
-          details: ["ALLOWED_STORED_EXTENSIONS = ('.bit', '.bin'); max 100 files / 512 MiB per project.", "Allows ECP5 -<speed><pkg> suffix (e.g. LFE5UM5G-45F-8CABGA381) while keeping Xilinx exact.", "Blocks cross-gateway hijack, enforces scrypt timing equalization & strips USB internals from non-admins."],
-          badges: ["SQLite WAL", "RBAC / IDOR"]
+          summary: "All database queries, permissions, reservations, physical_slots, job state machines, and cleanup foundation live here.",
+          details: ["P2.1 implemented: durable ACK, idempotency, 15 s unacked expiry sweep & gateway_boot_id reconciliation.", "P2.2 release/expiry & P2.3 startup reconciliation NOT IMPLEMENTED; enforce_dirty_state=False default."],
+          badges: ["SQLite WAL", "RBAC / P2.1"]
         },
         {
           id: "st-central-db", layer: "4. Server Storage", name: "Central SQLite Database", path: "data/server/central.db",
           summary: "Main database file locked to owner-only permissions (0600).",
-          details: ["12 active app tables + sqlite_sequence + dormant read-only ssh_sessions.", "Currently stores 8 board rows: 4 Lattice, 3 PYNQ slots (1 historical), 1 Shrike-lite."],
+          details: ["13 active app tables (incl. physical_slots) + dormant read-only ssh_sessions + sqlite_sequence.", "Physical inventory (13 boards) is distinct from historical offline DB rows (pynq_z2_slot2, pynq_z2_slot3, legacy MDP rows)."],
           badges: ["0600", "14 tables"]
         },
         {
@@ -1652,15 +1690,27 @@
         },
         {
           id: "cm-bit", layer: "5. Shared Core", name: "Bitstream Validator Registry", path: "common/bitstream.py",
-          summary: "Checks that every uploaded file really belongs to the selected FPGA chip — never trusts file extension alone.",
-          details: ["xilinx_7series_bit: .bit header, part match, sync word (64 MiB max).", "lattice_ecp5_bit: .bit Part prefix, 0xBDB3 preamble, VERIFY_ID (0x81112043), 0x5E000000 tail.", "forgefpga_slg47910_bin: exact 46,408 B, 1,280 zero bytes, 0xAA22FF11 sync & footer."],
-          badges: ["3 validators", "SHA-256"]
+          summary: "Checks uploaded bytes against strict board-specific parsers (never trusts filename alone).",
+          details: ["xilinx_7series_bit (.bit), lattice_ecp5_bit (.bit, IDCODE 0x81112043), forgefpga_slg47910_bin (exact 46,408 B .bin), lattice_ice40up5k_bin (.bin + M23 token-aware CRC-16-CCITT)."],
+          badges: ["4 validators", "CRC-16"]
         },
         {
-          id: "cm-brd", layer: "5. Shared Core", name: "Board Profile Registry", path: "common/boards.py",
-          summary: "Single source of truth allowlisting every board model, chip, USB match rule, validator & programmer.",
-          details: ["Enabled: pynq_z2, lattice_ecp5_versa_01 (incl. ispClock misc-device), vicharak_shrike_lite_01.", "Disabled placeholder: intel_de10_standard (enabled=False)."],
-          badges: ["Allowlist", "3 enabled"]
+          id: "cm-brd", layer: "5. Shared Core", name: "Boards & MDP Config Catalog", path: "common/boards.py, common/mdp_configs.py",
+          summary: "Allowlist of 5 board families (4 enabled + DE10 placeholder) plus 3 MDP Rev D jumper config profiles.",
+          details: ["Enabled: pynq_z2, lattice_ecp5_versa_01, vicharak_shrike_lite_01, lattice_ice40up5k_mdp.", "MDP configs separate physical jumper attestation (electronic_jumper_sense=False) from USB serials."],
+          badges: ["4 enabled", "3 MDP cfgs"]
+        },
+        {
+          id: "cm-jobs", layer: "5. Shared Core", name: "Job State Machines (M24 P2.1)", path: "common/jobs.py",
+          summary: "Single source of truth for program and cleanup job transition tables, idempotency keys, and timeouts.",
+          details: ["Separate forward-only transitions for program vs cleanup jobs.", "DEFAULT_DISPATCH_ACK_TIMEOUT_SECONDS=15, DEFAULT_MOCK_CLEANUP_TIMEOUT_SECONDS=30."],
+          badges: ["15 s / 30 s", "Idempotent"]
+        },
+        {
+          id: "cm-base", layer: "5. Shared Core", name: "Golden Baselines (M24 P1)", path: "common/baselines.py",
+          summary: "Immutable cleanup specifications for all 7 board/profile pairs.",
+          details: ["All 7 baselines start auto_cleanup_supported=False and physical_validation_status=pending.", "Enforces exact MDP-01 sector 0–1 (131,072 B) policy & protected-region SHA-256."],
+          badges: ["7 disabled", "Pending HW"]
         },
         {
           id: "cm-ws", layer: "5. Shared Core", name: "WebSocket Client", path: "common/ws.py",
@@ -1693,10 +1743,16 @@
           badges: ["JTAG + CDC", "Honest status"]
         },
         {
-          id: "gw-prog", layer: "6. Gateway Agent", name: "Modular FPGA Programmer", path: "gateway/services/programmer.py",
-          summary: "Picks the right safe adapter for each board family and flashes without shell injection.",
-          details: ["XilinxOpenFPGALoaderAdapter (-b pynq_z2, SRAM).", "LatticeECP5OpenFPGALoaderAdapter (-c ft2232, --misc-device ispclock, --index-chain 0, SRAM).", "ShrikeMpremoteAdapter (fixed :nexus_active.bin, expects SHRIKE_FLASH_OK). flock + PG kill."],
-          badges: ["3 adapters", "shell=False"]
+          id: "gw-prog", layer: "6. Gateway Agent", name: "Programming Adapters", path: "gateway/services/programmer.py",
+          summary: "Dedicated programming engine (separate from cleanup.py) with 4 adapters and zero shell injection.",
+          details: ["4 programming adapters: XilinxOpenFPGALoaderAdapter, LatticeECP5OpenFPGALoaderAdapter (+ispClock), ShrikeMpremoteAdapter, Ice40IceprogAdapter (-I A -S CRAM only; no live SPI Flash adapter).", "flock + shell=False + process-group timeout kill."],
+          badges: ["4 prog", "shell=False"]
+        },
+        {
+          id: "gw-cln", layer: "6. Gateway Agent", name: "Cleanup Adapters (Stub Only)", path: "gateway/services/cleanup.py",
+          summary: "Separate from programmer.py: fail-closed cleanup stub enforcing exact USB selectors and strict Boolean verification.",
+          details: ["Requires explicit serial/usb_path selector (never fails open to a lone device).", "Checks verified is True strictly; returns not_supported — NO board family has automatic cleanup enabled (7/7 disabled/pending)."],
+          badges: ["7/7 off", "verified is True"]
         },
         {
           id: "gw-det", layer: "6. Gateway Agent", name: "USB / JTAG / Serial Probe", path: "gateway/hardware/detector.py",
@@ -1735,10 +1791,10 @@
           badges: ["mpremote 1.29", "UF2 ready"]
         },
         {
-          id: "hw-pynq", layer: "8A. Physical Hardware", name: "Xilinx PYNQ-Z2 (×2)", path: "XC7Z020-1CLG400 · 0403:6010",
-          summary: "Two physical Zynq-7000 boards programmed directly over FTDI USB-JTAG (JP4=JTAG).",
-          details: ["Both share factory serial 1234-tul; distinguished by usb_path (0:10.3 vs 0:10.4).", "No microSD, Linux, Ethernet, or board SSH needed. Physical LED0 blink verified."],
-          badges: ["VERIFIED", "×2 boards"]
+          id: "hw-pynq", layer: "8A. Physical Hardware", name: "Xilinx PYNQ-Z2 (×1)", path: "XC7Z020-1CLG400 · 0403:6010",
+          summary: "One physical Zynq-7000 board programmed directly over FTDI USB-JTAG (JP4=JTAG).",
+          details: ["Factory serial 1234-tul; usb_path pinning supported via slots.json / boards.json.", "Historical pynq_z2_slot2/slot3 DB rows do not represent extra physical boards. Physical LED0 blink verified."],
+          badges: ["VERIFIED", "×1 board"]
         },
         {
           id: "hw-ecp5", layer: "8A. Physical Hardware", name: "Lattice ECP5-5G Versa (×4)", path: "LFE5UM5G-45F · 0403:6010",
@@ -1753,10 +1809,16 @@
           badges: ["AWAIT USB", "M17-F"]
         },
         {
-          id: "hw-de10", layer: "8B. Planned & Deploy", name: "Intel DE10-Standard", path: "5CSXFC6D6F31C6 · enabled=False",
-          summary: "Future Cyclone V board placeholder showing how the architecture scales cleanly.",
-          details: ["Disabled until hardware, USB-Blaster II tool & .sof/.rbf validator are verified."],
-          badges: ["Planned", "Disabled"]
+          id: "hw-mdp", layer: "8A. Physical Hardware", name: "Lattice iCE40UP5K-MDP Rev D (×3)", path: "0403:6010 · Dual RS232-HS (3 configs)",
+          summary: "Three MDP boards with persistent M22 FTDI serials verified across a 3×3 USB port swap.",
+          details: ["mdp_spi_flash (MDP01SPI): live app disabled/discovery-only; manual M23 U37 test passed; separate cleanup baseline mdp_spi_flash_u37_erase_s0_s1 disabled/pending.", "mdp_u3_rgb_led (MDP02RGB): U3 RGB + discrete LEDs via iceprog -S.", "mdp_u1_display (MDP03DSP): U1 Display / MIPI DSI via iceprog -S."],
+          badges: ["M20–M23", "×3 boards"]
+        },
+        {
+          id: "hw-de10", layer: "8B. Planned & Deploy", name: "Intel DE10-Standard (×4)", path: "5CSXFC6D6F31C6 · NOT YET INTEGRATED",
+          summary: "Four Intel Cyclone V lab boards — NOT YET INTEGRATED (placeholder only).",
+          details: ["enabled=False until hardware, USB-Blaster II tool & .sof/.rbf validator are integrated and verified.", "Cleanup baseline intel_de10_standard_manual remains disabled/pending."],
+          badges: ["Not integrated", "×4 boards"]
         },
         {
           id: "dp-systemd", layer: "8B. Planned & Deploy", name: "Hardened systemd Units", path: "deploy/systemd/*.service",
@@ -1817,6 +1879,14 @@
         { from: "srv-db", to: "cm-bit", flow: "shared", dashed: true },
         { from: "srv-db", to: "cm-brd", flow: "shared", dashed: true },
         { from: "gw-remote", to: "cm-ws", flow: "shared", dashed: true },
+        { from: "srv-db", to: "cm-jobs", flow: "shared", dashed: true },
+        { from: "srv-db", to: "cm-base", flow: "shared", dashed: true },
+        { from: "gw-remote", to: "cm-jobs", flow: "shared", dashed: true },
+        { from: "gw-remote", to: "gw-cln", flow: "bitstream", dashed: true },
+        { from: "gw-jmgr", to: "cm-jobs", flow: "shared", dashed: true },
+        { from: "gw-cln", to: "cm-base", flow: "shared", dashed: true },
+        { from: "gw-prog", to: "hw-mdp", flow: "bitstream", label: "iceprog -S" },
+        { from: "gw-det", to: "hw-mdp", flow: "hardware" },
         { from: "gw-prog", to: "cm-bit", flow: "shared", dashed: true },
         { from: "gw-prog", to: "cm-brd", flow: "shared", dashed: true },
         { from: "gw-agent", to: "cm-sec", flow: "shared", dashed: true },
@@ -1836,11 +1906,11 @@
         ["6", "Server -> Validator", "Board-Specific Validation", "BITSTREAM_VALIDATORS rejects wrong-board files: Xilinx sync check, Lattice Part + 0xBDB3 + 0x81112043 + 0x5E000000, or Shrike exact 46,408 B + sync/footer.", "common/bitstream.py -> 201 / 400"],
         ["7", "Server -> Storage", "Persist Permanently", "Saves validated file inside project_artifacts/{artifact_id}.{bit|bin} (0700). Never deleted by job cleanup (100 files / 512 MiB cap).", "data/server/project_artifacts/*"],
         ["8", "User -> Server", "Hit Program (Instant Logs)", "Upload & Program immediately reveals the live Programming Log Output panel and starts polling every 2 s while staging a copy in bitstreams/.", "POST /api/v1/jobs/from-artifact -> 202"],
-        ["9", "Server -> Gateway", "WSS Dispatch", "Central Server sends job_dispatch (job_id, download_path, sha256, board_id) through the bounded 256-message WSS outbox.", "WSS job_dispatch"],
-        ["10", "Gateway -> Server", "Safe Bitstream Download", "Gateway verifies download_path against SAFE_DOWNLOAD_PATH_RE, downloads the staged .bit/.bin (no-store, no symlinks) & verifies SHA-256.", "HTTPS GET /api/v1/gateway/jobs/{jid}/bitstream"],
+        ["9", "Server -> Gateway", "Atomic Dispatch & Durable ACK", "Under _gw_lock -> store._lock, server transitions queued -> dispatched and sends job_assign. Gateway durably writes status=acknowledged (rejecting identity conflicts) and returns job_ack within 15 s.", "WSS job_assign <-> job_ack"],
+        ["10", "Gateway -> Server", "Safe Bitstream Download", "Gateway verifies download_path against SAFE_DOWNLOAD_PATH_RE, downloads staged .bit/.bin (no-store, no symlinks) & verifies SHA-256. Intake failures call fail_acknowledged_job().", "HTTPS GET /api/v1/gateway/jobs/{jid}/bitstream"],
         ["11", "Gateway -> Queue", "FIFO & Double Lock", "Per-board FIFO queue in gateway.db ensures one job at a time. Programmer grabs threading.Lock + OS fcntl.flock before touching USB.", "gateway.db + data/locks/*.lock"],
-        ["12", "Adapter -> Board", "Board-Specific Flashing", "Picks the right adapter (shell=False): PYNQ -b pynq_z2, Lattice -c ft2232 + ispClock 0x00191043, or Shrike mpremote → shrike.flash().", "openFPGALoader OR mpremote"],
-        ["13", "Gateway -> Website", "Live Result & Logs", "Streams stdout/stderr, duration & exit code back over WSS. Upload & Program shows logs + PASS/FAIL Hardware Verification right on screen.", "WSS job_update / job_result"],
+        ["12", "Adapter -> Board", "Board-Specific Flashing", "Picks one of 4 adapters (shell=False): PYNQ -b pynq_z2, ECP5 -c ft2232 + ispClock, Shrike mpremote, or iCE40 iceprog -I A -S.", "openFPGALoader / mpremote / iceprog"],
+        ["13", "Gateway -> Server", "Result ACK & Reconnect Reconcile", "Server validates metadata & forward-only transitions and emits job_result_ack only when applied or exact terminal duplicate. Reconnects reconcile via gateway_boot_id.", "WSS job_result <-> job_result_ack"],
         ["14", "User -> Server", "Verify LEDs & Release", "User watches the real board (LED0, 10→0 countdown / chase, or Shrike GPIO16 LED), clicks Pass/Fail, and releases the board for the next student.", "POST /hardware-confirm & /release"],
       ];
 
@@ -1850,7 +1920,7 @@
         "admin-browser": "This is the lab administrator's separate portal. Every admin button is double-checked by the server so normal users can't sneak in. Admins manage accounts, flip maintenance mode, inspect hardware cables, and download safe reports.",
         "host-cli": "Engineers who love the terminal can use this Python helper to upload bitstreams straight from scripts over encrypted HTTPS. It refuses unsafe plain HTTP connections to other computers.",
         "launcher-app": "New since the earlier diagram! Instead of asking someone to start two servers by hand, clicking the FPGA Nexus icon (or typing fpga-nexus start) launches both the Central Server and the local Gateway together cleanly.",
-        "web-shell": "This is the clean white frame of the website. It keeps the User Portal and Admin Portal separate, accepts both dot-bit and dot-bin files, and uses version tag 20261226.4 so browsers never load stale old scripts.",
+        "web-shell": "This is the clean white frame of the website. It keeps the User Portal and Admin Portal separate, accepts both dot-bit and dot-bin files, and uses version tag 20261230.3 so browsers never load stale old scripts.",
         "web-api": "Every click goes through this helper. It sends your login token, computes a SHA-256 fingerprint of your uploaded file inside your browser, and turns messy error codes into plain messages.",
         "web-app": "This runs the six user screens. It shows board vendor and interface, limits your file picker to dot-bit for PYNQ/Lattice or dot-bin for Shrike-lite, and polls live programming logs every two seconds right inside Upload and Program.",
         "web-admin": "This runs the nine admin screens with real numbers straight from the database. On the Hardware tab it shows JTAG IDs for Xilinx and Lattice, and REPL probe status for Shrike-lite.",
@@ -1858,29 +1928,33 @@
         "srv-app": "This is the server's front desk. It serves the website, guards against spammy uploads (30 per minute), checks each uploaded file using the rules of the exact board you picked, and blocks shortcut symlink tricks.",
         "srv-ws": "Instead of the server knocking on lab PCs, gateways dial into this secure two-way WebSocket hub. Jobs go down this pipe and live logs and board status come right back up.",
         "srv-db": "This is the rulebook and brain of the server. It checks passwords safely with scrypt, enforces who owns what, blocks one gateway from stealing another's board, and handles permanent project quotas for both dot-bit and dot-bin files.",
-        "st-central-db": "One owner-only SQLite file holding users, reservations, projects, jobs, logs, and eight board rows—four Lattice boards, two active PYNQ slots plus one old unplugged slot, and one Shrike-lite.",
+        "st-central-db": "One owner-only SQLite file holding thirteen active app tables (including physical_slots and M24 job metadata), dormant read-only ssh_sessions, and sqlite_sequence. Historical offline rows like pynq_z2_slot2 and pynq_z2_slot3 are kept for history only and are not counted as extra physical boards.",
         "st-proj-art": "Your personal permanent shelf for design files. Upload a dot-bit or dot-bin once here and reuse it whenever you want—automatic cleanup never deletes these files (up to 100 files or 512 MB per project).",
         "st-job-stg": "A short-lived pickup tray. When you hit Program, the server puts a copy here just for the gateway to grab. Old copies auto-delete after 7 days so the disk never fills up.",
         "st-tls": "Holds the HTTPS encryption certificate and locked private key. Right now it's a temporary local LAN certificate expiring January 21, 2027; an institutional CA certificate is planned later.",
         "cm-sec": "Shared security toolbox used by both server and gateway: slow scrypt password hashing, fake checks for unknown usernames so hackers can't time logins, safe owner-only file writes, and secret hiding in logs.",
         "cm-bit": "Our bouncer for uploaded files! It never trusts a file extension alone. Xilinx dot-bit, Lattice dot-bit (checking chip ID 0x81112043 and finish command), and Shrike dot-bin (checking exact 46,408 bytes and sync pattern) each get their own strict inspector.",
-        "cm-brd": "The official guest list of boards FPGA Nexus knows how to talk to: PYNQ-Z2, Lattice ECP5-5G Versa, and Vicharak Shrike-lite—plus a disabled DE10-Standard placeholder ready for the future.",
+        "cm-brd": "The official allowlist of five board families: four enabled (PYNQ-Z2, ECP5-5G Versa, Shrike-lite, and iCE40UP5K-MDP with three jumper config profiles) plus four not-yet-integrated DE10-Standard boards kept disabled.",
         "cm-ws": "A tiny built-in WebSocket helper written with standard Python only—no extra pip libraries required.",
         "gw-agent": "The worker program running on the Ubuntu PC wired straight to the FPGA boards. Importantly, it opens zero incoming ports—it only dials out to the server, making the lab network much safer.",
         "gw-remote": "The gateway's messenger. It checks every download URL against a strict pattern before sending its secret token, handles both dot-bit and dot-bin temp files, and caps its queues so memory can't blow up.",
         "gw-jmgr": "A tidy single-file waiting line for each individual board. Even if two students click Program at the exact same instant, jobs run one after another safely.",
         "gw-bmgr": "Watches every plugged-in board—both USB-JTAG boards and Shrike-lite's USB serial port—and honestly reports offline if a board is unplugged or unresponsive.",
-        "gw-prog": "The actual flashing engine, split cleanly into three adapters: one for Xilinx, one for Lattice (handling the factory ispClock chip automatically), and one for Shrike-lite using mpremote. It uses double locks and never runs shell strings.",
-        "gw-det": "Our hardware detective. Because PYNQ and Lattice share the exact same FTDI USB ID (0403:6010), it reads vendor and model names so they never get confused—and probes /dev/ttyACM serial ports for Shrike-lite.",
-        "gw-inv": "Two PYNQ-Z2 boards even share the same serial number (1234-tul)! This helper reads boards.json to pin each board ID to its exact physical USB socket, and refuses to guess if anything looks ambiguous.",
+        "gw-prog": "Dedicated programming engine (separate from cleanup.py) with four adapters: Xilinx, Lattice ECP5 (with ispClock), Shrike-lite (mpremote), and iCE40UP5K-MDP (iceprog -S CRAM only). Uses double locks and never runs shell strings.",
+        "gw-det": "Our hardware detective. Because PYNQ, ECP5, and iCE40UP5K-MDP share FTDI USB ID 0403:6010, it reads vendor, model, and udev serial numbers so they never get confused—and probes /dev/ttyACM serial ports for Shrike-lite.",
+        "gw-inv": "Serial-first inventory matcher with usb_path fallback via slots.json or boards.json. Prevents collisions even for unserialized boards or shared factory serials like PYNQ-Z2's 1234-tul, and refuses to guess if anything is ambiguous.",
         "gw-store": "The gateway PC's locked notebook: local job queue, captured logs, secret token file, temporary downloads, and OS lock files.",
         "tc-openxc7": "Existing Xilinx build tools tucked safely outside the repo in ~/opt/openxc7—completely untouched. System openFPGALoader flashes both PYNQ and Lattice boards.",
         "tc-ecp5": "Isolated Lattice build suite in ~/opt/ecp5 (Yosys, nextpnr-ecp5, ecppack). Important lesson learned: never add its bin folder to PATH because its own lsusb command breaks gateway detection!",
         "tc-shrike": "Isolated Python folder in ~/opt/shrike holding mpremote 1.29 and the official MicroPython firmware image ready for Shrike-lite's first flash.",
-        "hw-pynq": "Two real Xilinx PYNQ-Z2 boards wired via FTDI USB-JTAG (no SD card, no Linux, no SSH needed!). Both were detected simultaneously alongside the Lattice boards, and LED0 blinking is verified.",
+        "hw-pynq": "One physical Xilinx PYNQ-Z2 board wired via FTDI USB-JTAG (no SD card, no Linux, no SSH needed!). Historical pynq_z2_slot2 and pynq_z2_slot3 database records are not extra physical boards. LED0 blinking is verified.",
         "hw-ecp5": "Four real Lattice ECP5-5G Versa boards! Each has its own unique FTDI serial number. With factory-default J50 jumpers they include an ispClock chip in the chain, which our adapter handles cleanly. All 4 work and the countdown plus 8-LED chase is verified.",
         "hw-shrike": "The newest board being added: an RP2040 microcontroller paired with a Renesas ForgeFPGA. It has no JTAG chip, so our gateway sends the 46,408-byte dot-bin over USB serial and calls shrike.flash(). Software and mocked tests are ready; we're currently waiting for Linux to detect it over USB.",
-        "hw-de10": "A future Intel Cyclone V board kept disabled as a placeholder—proving the platform design can grow cleanly to a fourth vendor later.",
+        "cm-jobs": "Shared rulebook for job state transitions, idempotency keys, and the 15-second dispatch-ACK and 30-second mock-cleanup timeouts introduced in M24 P2.1.",
+        "cm-base": "Registry of seven immutable cleanup baseline definitions—one per board or profile. All seven remain disabled and pending physical validation.",
+        "gw-cln": "Separate from programmer.py: fail-closed cleanup dispatcher stub enforcing exact USB identity matching and strict Boolean verified is True checks. Returns not_supported — zero automatic cleanup is enabled on any board family, and P2.2/P2.3 are not implemented yet.",
+        "hw-mdp": "Three Lattice iCE40UP5K-MDP-EVN Rev D boards with three distinct config profiles and persistent M22 FTDI serials: mdp_spi_flash (MDP01SPI, app disabled after manual M23 U37 Flash test; separate cleanup baseline disabled/pending), mdp_u3_rgb_led (MDP02RGB, U3 CRAM), and mdp_u1_display (MDP03DSP, U1 Display CRAM).",
+        "hw-de10": "Four Intel Cyclone V DE10-Standard lab boards that are NOT YET INTEGRATED (kept disabled as a placeholder until hardware, USB-Blaster II, and validator support are added).",
         "dp-systemd": "Ready-made Linux service templates so FPGA Nexus can later run automatically 24/7 under a locked-down non-root account.",
         "dp-examples": "Safe example config files showing how to connect gateways across separate lab PCs without putting passwords or tokens in Git."
       };
@@ -2284,7 +2358,7 @@
             tourFill.style.width = "100%";
             tourStatus.textContent = `Tour Complete · ${TOUR_ORDER.length}/${TOUR_ORDER.length}`;
             tourLabel.textContent = "Tour Complete";
-            tourText.textContent = "You've toured all 37 blocks of the multi-board FPGA Nexus architecture — from the one-click launcher and browser UI down to isolated toolchains, PYNQ-Z2, 4× Lattice ECP5-5G Versa, and Vicharak Shrike-lite.";
+            tourText.textContent = "You've toured all 41 blocks of the current FPGA Nexus architecture (commit 468f8af) — 13 physical boards: 1× PYNQ-Z2, 4× ECP5-5G Versa, 1× Shrike-lite, 3× iCE40UP5K-MDP, and 4× DE10-Standard (not yet integrated).";
             setTourButtons();
           }
         });
@@ -2311,9 +2385,9 @@
           summary.textContent = "Click any block to see its job in plain English, its exact file path, its safety checks, and every arrow connecting it to other parts of FPGA Nexus.";
           details.textContent = "";
           [
-            "3 enabled board families (PYNQ-Z2, Lattice ECP5-5G Versa, Vicharak Shrike-lite) + 1 disabled placeholder (DE10-Standard).",
-            "Pure Python stdlib server & gateway; always launched with /usr/bin/python3.",
-            "Honest status: a board shows Available only when gateway heartbeat AND physical hardware probe both pass."
+            "13 physical boards across 5 families: 1× PYNQ-Z2, 4× ECP5-5G Versa, 1× Shrike-lite (awaiting USB), 3× iCE40UP5K-MDP, and 4× DE10-Standard (not yet integrated).",
+            "M24 P2.1 implemented (durable ACK, idempotency, 15 s timeout, gateway_boot_id reconcile); P2.2 & P2.3 NOT IMPLEMENTED.",
+            "All 7/7 cleanup baselines disabled/pending (zero auto-cleanup active). enforce_dirty_state=False."
           ].forEach(t => {
             const li = document.createElement("li"); li.textContent = t; details.appendChild(li);
           });
