@@ -515,6 +515,22 @@ class Ice40IceprogAdapter:
         return res, meta
 
 
+def find_quartus_pgm_executable(profile: BoardProfile) -> Optional[str]:
+    """Resolve ``quartus_pgm`` from ``profile.programmer_executable`` or ``PATH``."""
+    cand = getattr(profile, "programmer_executable", None)
+    if isinstance(cand, str) and cand.strip() and os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    return shutil.which("quartus_pgm")
+
+
+def find_jtagconfig_executable(profile: BoardProfile) -> Optional[str]:
+    """Resolve ``jtagconfig`` from ``profile.jtag_executable`` or ``PATH``."""
+    cand = getattr(profile, "jtag_executable", None)
+    if isinstance(cand, str) and cand.strip() and os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    return shutil.which("jtagconfig")
+
+
 def build_quartus_pgm_command(
     executable: str,
     profile: BoardProfile,
@@ -984,6 +1000,12 @@ class FPGAProgrammer:
                         self._executable_finder(profile.programmer)
                         if self._executable_finder is not shutil.which
                         else find_iceprog_executable(profile.programmer_executable)
+                    )
+                elif profile.programmer_kind == "intel_quartus_pgm":
+                    executable = (
+                        self._executable_finder(profile.programmer)
+                        if self._executable_finder is not shutil.which
+                        else find_quartus_pgm_executable(profile)
                     )
                 else:
                     executable = self._executable_finder(profile.programmer)

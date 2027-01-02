@@ -742,6 +742,69 @@ class TestDE10MultiBoardReadiness(unittest.TestCase):
             self.store.reserve_board("de10_unreg_alias", self.users[0])
         self.assertEqual(ctx_res.exception.code, "slot_disabled")
 
+    def test_quartus_executable_helpers_and_fallback(self) -> None:
+        from gateway.services.programmer import (
+            find_jtagconfig_executable,
+            find_quartus_pgm_executable,
+        )
+
+        # Configured absolute paths resolve directly when present & executable.
+        self.assertEqual(
+            find_quartus_pgm_executable(self.de10_prof),
+            "/home/sahiln/opt/quartus/qprogrammer/bin/quartus_pgm",
+        )
+        self.assertEqual(
+            find_jtagconfig_executable(self.de10_prof),
+            "/home/sahiln/opt/quartus/qprogrammer/bin/jtagconfig",
+        )
+
+        # Missing configured path falls back to PATH lookup, or None when absent.
+        missing_prof = replace(
+            self.de10_prof,
+            programmer_executable="/nonexistent/quartus_pgm",
+            jtag_executable="/nonexistent/jtagconfig",
+        )
+        with mock.patch("gateway.services.programmer.shutil.which", return_value="/usr/local/bin/quartus_pgm") as mw:
+            self.assertEqual(find_quartus_pgm_executable(missing_prof), "/usr/local/bin/quartus_pgm")
+            mw.assert_called_once_with("quartus_pgm")
+        with mock.patch("gateway.services.programmer.shutil.which", return_value="/usr/local/bin/jtagconfig") as mw2:
+            self.assertEqual(find_jtagconfig_executable(missing_prof), "/usr/local/bin/jtagconfig")
+            mw2.assert_called_once_with("jtagconfig")
+        with mock.patch("gateway.services.programmer.shutil.which", return_value=None):
+            self.assertIsNone(find_quartus_pgm_executable(missing_prof))
+            self.assertIsNone(find_jtagconfig_executable(missing_prof))
+
+        # FPGAProgrammer.program() uses find_quartus_pgm_executable() when using default finder.
+        sof_p = self.cfg.jobs_dir / "lookup.sof"
+        sof_p.write_bytes(_make_sof())
+        enabled_prof = replace(self.de10_prof, enabled=True)
+        inv = {
+            "de10_standard_01": replace(
+                validate_slot_entries(build_de10_standard_slot_definitions(usb_paths=_de10_paths()))["de10_standard_01"],
+                profile=enabled_prof,
+                enabled=True,
+                programming_enabled=True,
+            )
+        }
+        seen_cmds = []
+        prog = FPGAProgrammer(
+            config=self.cfg,
+            hardware_scanner=lambda **_kw: {
+                "usb": {"detected": True, "devices": [_blaster_dev("001:021", _de10_paths()["de10_standard_01"])]},
+                "jtag": {"detected": True, "fpga_model": "5CSXFC6D6", "idcode": "0x02D020DD"},
+            },
+            command_runner=lambda cmd, _t: (seen_cmds.append(list(cmd)), CommandResult(0, "ok", "", False))[1],
+            board_inventory=inv,
+        )
+        res = prog.program(ProgrammingRequest(
+            job_id="j-lookup",
+            board_id="de10_standard_01",
+            bitstream_path=str(sof_p),
+            requested_by="tester",
+        ))
+        self.assertEqual(res["status"], "programmed")
+        self.assertEqual(seen_cmds[0][0], "/home/sahiln/opt/quartus/qprogrammer/bin/quartus_pgm")
+
 
 if __name__ == "__main__":
     unittest.main()
