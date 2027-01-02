@@ -30,7 +30,9 @@ from common.bitstream import (
     BitstreamValidationError,
     validate_bitstream_for_board,
 )
+from common.baselines import list_baselines
 from common.boards import SUPPORTED_BOARDS, list_supported_boards
+from common.manual_checklists import list_manual_checklists
 from common.jobs import (
     ALLOWED_GATEWAY_JOB_STATUSES,
     ALL_TERMINAL_JOB_STATUSES,
@@ -872,6 +874,43 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"audit_log": rows})
                 return
 
+            if path == "/api/v1/admin/baselines":
+                self._require_admin()
+                self._send_json(200, {"baselines": list_baselines()})
+                return
+
+            if path == "/api/v1/admin/manual-checklists":
+                self._require_admin()
+                qs = parse_qs(parsed.query)
+                fam = qs.get("board_family", [""])[0].strip() or None
+                self._send_json(200, {"checklists": list_manual_checklists(board_family=fam)})
+                return
+
+            if path == "/api/v1/admin/quarantine-resolutions":
+                self._require_admin()
+                qs = parse_qs(parsed.query)
+                bid = qs.get("board_id", [""])[0].strip() or None
+                try:
+                    lim = int(qs.get("limit", ["100"])[0])
+                except (ValueError, TypeError):
+                    self._send_error(400, "invalid_limit", "Query parameter 'limit' must be an integer")
+                    return
+                self._send_json(200, {"resolutions": self.server.store.list_manual_quarantine_resolutions(board_id=bid, limit=lim)})
+                return
+
+            if path == "/api/v1/admin/manual-cleanup-verifications":
+                self._require_admin()
+                qs = parse_qs(parsed.query)
+                bid = qs.get("board_id", [""])[0].strip() or None
+                st = qs.get("status", [""])[0].strip() or None
+                try:
+                    lim = int(qs.get("limit", ["100"])[0])
+                except (ValueError, TypeError):
+                    self._send_error(400, "invalid_limit", "Query parameter 'limit' must be an integer")
+                    return
+                self._send_json(200, {"verifications": self.server.store.list_manual_cleanup_verifications(board_id=bid, status=st, limit=lim)})
+                return
+
             m_csv = re.fullmatch(r"/api/v1/admin/reports/(users|jobs|reservations|audit)\.csv", path)
             if m_csv:
                 admin = self._require_admin()
@@ -1130,6 +1169,97 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 note = str(body.get("note") or "")
                 board = self.server.store.set_board_maintenance(admin, m_adm_bmaint.group(1), enabled=enabled, note=note)
                 self._send_json(200, {"board": board})
+                return
+
+            m_adm_bclean = re.fullmatch(r"/api/v1/admin/boards/([A-Za-z0-9_-]{1,64})/cleanup", path)
+            if m_adm_bclean:
+                admin = self._require_admin()
+                self.server.check_reconciliation_gate()
+                body = self._read_json()
+                reason = body.get("reason")
+                if reason is not None and not isinstance(reason, str):
+                    self._send_error(400, "invalid_reason", "reason must be a string")
+                    return
+                out = self.server.store.trigger_admin_cleanup(admin, m_adm_bclean.group(1), reason=reason or "")
+                self.server.dispatch_pending_cleanups()
+                self._send_json(202, out)
+                return
+
+            m_adm_bqres = re.fullmatch(r"/api/v1/admin/boards/([A-Za-z0-9_-]{1,64})/quarantine/resolve", path)
+            if m_adm_bqres:
+                admin = self._require_admin()
+                self.server.check_reconciliation_gate()
+                body = self._read_json()
+                target_state = body.get("target_state")
+                att_ref = body.get("manual_attestation_ref")
+                notes = body.get("notes")
+                if not isinstance(target_state, str) or not isinstance(att_ref, str) or (notes is not None and not isinstance(notes, str)):
+                    self._send_error(400, "invalid_request", "target_state and manual_attestation_ref must be strings")
+                    return
+                out = self.server.store.resolve_quarantine(
+                    admin,
+                    m_adm_bqres.group(1),
+                    target_state=target_state,
+                    manual_attestation_ref=att_ref,
+                    notes=notes or "",
+                )
+                self._send_json(200, out)
+                return
+
+            m_adm_bmcv = re.fullmatch(r"/api/v1/admin/boards/([A-Za-z0-9_-]{1,64})/manual-cleanup-verify", path)
+            if m_adm_bmcv:
+                admin = self._require_admin()
+                self.server.check_reconciliation_gate()
+                body = self._read_json()
+                cid = body.get("checklist_id")
+                crev = body.get("checklist_revision")
+                cyc = body.get("cleanup_cycle_id")
+                ident = body.get("board_identity_ref")
+                refs = body.get("evidence_refs")
+                sha = body.get("evidence_sha256")
+                notes = body.get("notes")
+                if (
+                    not isinstance(cid, str)
+                    or not isinstance(crev, int) or isinstance(crev, bool)
+                    or not isinstance(cyc, str)
+                    or not isinstance(ident, str)
+                    or not isinstance(refs, list)
+                    or not isinstance(sha, str)
+                    or (notes is not None and not isinstance(notes, str))
+                ):
+                    self._send_error(400, "invalid_request", "Missing or malformed manual cleanup verification fields")
+                    return
+                ver = self.server.store.submit_manual_cleanup_verification(
+                    admin,
+                    m_adm_bmcv.group(1),
+                    checklist_id=cid,
+                    checklist_revision=crev,
+                    cleanup_cycle_id=cyc,
+                    board_identity_ref=ident,
+                    evidence_refs=refs,
+                    evidence_sha256=sha,
+                    notes=notes or "",
+                )
+                self._send_json(201, {"verification": ver})
+                return
+
+            m_mcv_app = re.fullmatch(r"/api/v1/manual-cleanup-verifications/([A-Za-z0-9_-]{1,64})/approve", path)
+            if m_mcv_app:
+                admin = self._require_admin()
+                self.server.check_reconciliation_gate()
+                body = self._read_json()
+                decision = body.get("decision", "approve")
+                reason = body.get("reason")
+                if not isinstance(decision, str) or (reason is not None and not isinstance(reason, str)):
+                    self._send_error(400, "invalid_request", "decision and reason must be strings")
+                    return
+                out = self.server.store.approve_manual_cleanup_verification(
+                    admin,
+                    m_mcv_app.group(1),
+                    decision=decision,
+                    reason=reason or "",
+                )
+                self._send_json(200, out)
                 return
 
             m_proj_art_up = re.fullmatch(r"/api/v1/projects/([A-Za-z0-9_-]{1,64})/artifacts", path)
