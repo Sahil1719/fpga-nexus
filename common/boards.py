@@ -42,6 +42,7 @@ class BoardProfile:
     allowed_extensions: Tuple[str, ...] = (".bit",)
     programmer_kind: str = "openfpgaloader"
     programmer_executable: Optional[str] = None
+    jtag_executable: Optional[str] = None
     programmer_cable: Optional[str] = None
     ftdi_channel: Optional[int] = None
     programmer_freq_hz: Optional[int] = None
@@ -159,6 +160,8 @@ SUPPORTED_BOARDS: Dict[str, BoardProfile] = {
         allowed_extensions=(".sof", ".rbf"),
         programmer="quartus_pgm",
         programmer_kind="intel_quartus_pgm",
+        programmer_executable="/home/sahiln/opt/quartus/qprogrammer/bin/quartus_pgm",
+        jtag_executable="/home/sahiln/opt/quartus/qprogrammer/bin/jtagconfig",
         programmer_board_id="",
         # JTAG chain order on Cyclone V SoC: @1 SOCVHPS (0x4BA00477), @2 5CSXFC6D6 (0x02D020DD).
         jtag_misc_devices=("0x4ba00477,4,socvhps",),
