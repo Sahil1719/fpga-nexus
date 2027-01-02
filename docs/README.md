@@ -27,7 +27,10 @@ Active technical documentation for the FPGA Nexus platform (current reference co
 | [M24_UNIVERSAL_BOARD_CLEANUP_ARCHITECTURE.md](M24_UNIVERSAL_BOARD_CLEANUP_ARCHITECTURE.md) | M24: platform-wide automatic board cleanup policy & golden baseline rules |
 | [M24_PHASE2_CLEANUP_LIFECYCLE_PLAN.md](M24_PHASE2_CLEANUP_LIFECYCLE_PLAN.md) | M24 Phase 2: finalized lifecycle plan (P2.1 `468f8af`, P2.2 `7509ccd`, P2.3a `59ce6ca` committed; P2.3b uncommitted pending review) |
 | [M24_P23A_STARTUP_RECOVERY.md](M24_P23A_STARTUP_RECOVERY.md) | M24 P2.3a: central server startup recovery, `503 startup_reconciling` gate, Option B `recovery_blocked`, and F1–F10 hardening (`59ce6ca`) |
-| [M24_P23B_CONTINUITY_MIRROR.md](M24_P23B_CONTINUITY_MIRROR.md) | M24 P2.3b: gateway durable continuity mirror, passive recovery, dirty-before-mutate, protocol-v2 5-check reconciliation, and Step 5 audit (uncommitted) |
+| [M24_P23B_CONTINUITY_MIRROR.md](M24_P23B_CONTINUITY_MIRROR.md) | M24 P2.3b: gateway durable continuity mirror, passive recovery, dirty-before-mutate, protocol-v2 5-check reconciliation (`f48106c`) |
+| [M25_MILESTONE_REPORT.md](M25_MILESTONE_REPORT.md) | M25: recovery hardening (Findings A–E, G, OpenSSL 3.5 TLS fixture), Workflow A/B governance, Admin recovery APIs, UI, and DE10 software integration |
+| [DE10_STANDARD_INTEGRATION.md](DE10_STANDARD_INTEGRATION.md) | Terasic DE10-Standard software integration, verified Cyclone V / USB-Blaster II facts, 4-board addressing, and first-test connections (HW pending) |
+| [M25_HARDWARE_VALIDATION_RUNBOOK.md](M25_HARDWARE_VALIDATION_RUNBOOK.md) | M25.5: pre-hardware validation checklists, live-DB backup/rollback, golden artifact gates, and sign-off sheet for all 5 board families |
 
 ## Guides, Security & Operations
 
