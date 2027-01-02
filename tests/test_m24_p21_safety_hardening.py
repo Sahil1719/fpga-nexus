@@ -110,8 +110,8 @@ class TestM24P21SafetyHardening(unittest.TestCase):
             cleanup_cycle_id=str(b["cleanup_cycle_id"]),
         )
 
-    def _client(self, boot_id: str = "boot-1") -> GatewayRemoteClient:
-        return GatewayRemoteClient(
+    def _client(self, boot_id: str = "boot-1", *, complete_v2_handshake: bool = False) -> GatewayRemoteClient:
+        client = GatewayRemoteClient(
             server_ws_url="ws://127.0.0.1:1/ws/gateway",
             gateway_id="gw-1",
             gateway_token="tok-dummy",
@@ -119,7 +119,49 @@ class TestM24P21SafetyHardening(unittest.TestCase):
             job_manager=self.job_mgr,
             config=self.gw_cfg,
             gateway_boot_id=boot_id,
+            heartbeat_interval=60.0,
         )
+        if complete_v2_handshake:
+            import socket as _sock
+            from unittest import mock as _mock
+            from gateway.services import remote_client as _rc_mod
+
+            class _HandshakerWS:
+                def __init__(self) -> None:
+                    self._q: "queue.Queue[Optional[dict]]" = queue.Queue()
+
+                def send_json(self, p: dict) -> None:
+                    if p.get("type") == "register":
+                        self._q.put({
+                            "type": "registered",
+                            "ok": True,
+                            "protocol_version": 2,
+                            "gateway_id": "gw-1",
+                            "gateway_boot_id": boot_id,
+                            "server_reconciling": False,
+                            "board_reconcile_results": {},
+                        })
+
+                def recv_json(self, timeout: float = 0.1):
+                    try:
+                        return self._q.get(timeout=timeout)
+                    except queue.Empty as exc:
+                        raise _sock.timeout() from exc
+
+                def close(self) -> None:
+                    pass
+
+            fake_ws = _HandshakerWS()
+            with _mock.patch.object(_rc_mod, "connect_ws", return_value=fake_ws):
+                client.start()
+                self.assertTrue(client.connected_event.wait(timeout=2.0))
+                fake_ws._q.put(None)
+                client.stop(timeout=2.0)
+            client._stop.clear()
+            with client._state_lock:
+                client._registered = True
+                client._recovery_mode = False
+        return client
 
     def _start_ws_server(self) -> int:
         t = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -127,7 +169,7 @@ class TestM24P21SafetyHardening(unittest.TestCase):
         return self.server.server_address[1]
 
     def test_1_2_3_conflicting_duplicate_job_identity_rejected(self) -> None:
-        client = self._client()
+        client = self._client(complete_v2_handshake=True)
         try:
             # 1. Duplicate program job_id with conflicting board_id
             base_msg = {
@@ -222,7 +264,7 @@ class TestM24P21SafetyHardening(unittest.TestCase):
         self.assertEqual(self.store.list_safe_queued_jobs_for_gateway("gw-1"), [])
 
     def test_6_gateway_intake_failure_after_ack_never_sticks_acknowledged(self) -> None:
-        client = self._client()
+        client = self._client(complete_v2_handshake=True)
 
         def boom(_bid: str) -> None:
             raise RuntimeError("intake queue unavailable")
@@ -333,7 +375,12 @@ class TestM24P21SafetyHardening(unittest.TestCase):
                 "result": {"job_id": "ws-dup-1", "board_id": "pynq_z2", "status": "programmed", "programming": {"return_code": 0}},
             })
             ack1 = ws.recv_json(timeout=2.0)
-            self.assertEqual(ack1, {"type": "job_result_ack", "job_id": "ws-dup-1"})
+            self.assertEqual(ack1, {
+                "type": "job_result_ack",
+                "job_id": "ws-dup-1",
+                "idempotency_key": j["idempotency_key"],
+                "status": "programmed",
+            })
             fin1 = self.store.get_remote_job("ws-dup-1", viewer=self.user)
 
             # 10. Mismatched duplicate terminal metadata -> NO job_result_ack!
@@ -360,7 +407,12 @@ class TestM24P21SafetyHardening(unittest.TestCase):
                 "result": {"job_id": "ws-dup-1", "board_id": "pynq_z2", "status": "programmed", "programming": {"return_code": 9}},
             })
             ack2 = ws.recv_json(timeout=2.0)
-            self.assertEqual(ack2, {"type": "job_result_ack", "job_id": "ws-dup-1"})
+            self.assertEqual(ack2, {
+                "type": "job_result_ack",
+                "job_id": "ws-dup-1",
+                "idempotency_key": j["idempotency_key"],
+                "status": "programmed",
+            })
             fin2 = self.store.get_remote_job("ws-dup-1", viewer=self.user)
             self.assertEqual(fin2["finished_at"], fin1["finished_at"])
             self.assertEqual(fin2["return_code"], 0)

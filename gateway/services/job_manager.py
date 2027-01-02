@@ -21,6 +21,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from common.bitstream import BitstreamValidationError, validate_bitstream_for_board
 from common.boards import UnsupportedBoardError, get_board_profile
 from common.jobs import (
+    ALL_TERMINAL_JOB_STATUSES,
     CleanupJobStatus,
     JobType,
     build_idempotency_key,
@@ -31,6 +32,18 @@ from gateway.services.programmer import FPGAProgrammer, JobStatus, ProgrammingRe
 
 CANCELLED_STATUS = "cancelled"
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SAFE_BOOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _valid_raw_str(raw: object, max_len: int = 128) -> bool:
+    return (
+        isinstance(raw, str)
+        and bool(raw)
+        and len(raw) <= max_len
+        and raw == raw.strip()
+        and not CTRL_CHARS_RE.search(raw)
+    )
 
 
 def _utc_now() -> str:
@@ -96,6 +109,7 @@ class GatewayJobManager:
             self._conn.execute("PRAGMA trusted_schema=OFF;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA secure_delete=ON;")
+            self._conn.execute("PRAGMA synchronous=FULL;")
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -210,23 +224,28 @@ class GatewayJobManager:
         d["metadata"] = json.loads(raw_meta) if raw_meta else {}
         return d
 
-    def recover_interrupted_jobs(self) -> int:
-        """Mark stale in-flight jobs left by an unexpected restart as ``failed`` (``gateway_restarted``).
+    def recover_interrupted_jobs_detailed(self) -> Dict[str, object]:
+        """Recover stale queued/acknowledged/running jobs left by a gateway restart.
 
-        Also covers ``acknowledged``, ``cleaning``, and ``verifying_clean`` rows so
-        ``list_recovered_interrupted_jobs()`` reports them to the central server on reconnect.
+        Preserves local ``status='failed'`` + ``error_code='gateway_restarted'`` for
+        backward compatibility with existing callers/tests, and returns affected
+        ``board_ids``, ``job_ids``, and ``by_status`` counts without re-touching
+        already-terminal rows.
         """
         now = _utc_now()
+        recoverable = (
+            JobStatus.QUEUED.value,
+            "acknowledged",
+            JobStatus.VALIDATING.value,
+            JobStatus.PROGRAMMING.value,
+            CleanupJobStatus.CLEANING.value,
+            CleanupJobStatus.VERIFYING_CLEAN.value,
+        )
+        placeholders = ", ".join("?" for _ in recoverable)
         with self._db_lock:
             rows = self._conn.execute(
-                "SELECT job_id, status FROM jobs WHERE status IN (?, ?, ?, ?, ?)",
-                (
-                    "acknowledged",
-                    JobStatus.VALIDATING.value,
-                    JobStatus.PROGRAMMING.value,
-                    CleanupJobStatus.CLEANING.value,
-                    CleanupJobStatus.VERIFYING_CLEAN.value,
-                ),
+                f"SELECT job_id, board_id, status FROM jobs WHERE status IN ({placeholders})",
+                recoverable,
             ).fetchall()
             for row in rows:
                 self._conn.execute(
@@ -234,7 +253,7 @@ class GatewayJobManager:
                     UPDATE jobs
                     SET status = ?, error_code = ?, error_message = ?,
                         result_acked = 0, finished_at = ?, updated_at = ?
-                    WHERE job_id = ?
+                    WHERE job_id = ? AND status = ?
                     """,
                     (
                         JobStatus.FAILED.value,
@@ -243,17 +262,34 @@ class GatewayJobManager:
                         now,
                         now,
                         row["job_id"],
+                        row["status"],
                     ),
                 )
             self._conn.commit()
+        by_status: Dict[str, int] = {}
+        board_ids: set[str] = set()
+        job_ids: List[str] = []
         for row in rows:
+            st = str(row["status"])
+            by_status[st] = by_status.get(st, 0) + 1
+            board_ids.add(str(row["board_id"]))
+            job_ids.append(str(row["job_id"]))
             self._log_event(
                 row["job_id"],
                 "ERROR",
                 "recovered_interrupted",
-                f"Marked stale '{row['status']}' job as failed after restart",
+                f"Marked stale '{st}' job as failed after restart",
             )
-        return len(rows)
+        return {
+            "count": len(job_ids),
+            "job_ids": job_ids,
+            "board_ids": sorted(board_ids),
+            "by_status": by_status,
+        }
+
+    def recover_interrupted_jobs(self) -> int:
+        """Mark stale queued/in-flight jobs as ``failed`` (``gateway_restarted``); returns count."""
+        return int(self.recover_interrupted_jobs_detailed()["count"])
 
     @staticmethod
     def _ack_row_matches_request(
@@ -479,13 +515,58 @@ class GatewayJobManager:
             return True
         return False
 
-    def mark_result_acked(self, job_id: str) -> None:
+    def mark_result_acked(
+        self,
+        job_id: str,
+        *,
+        idempotency_key: Optional[str] = None,
+        cleanup_cycle_id: Optional[str] = None,
+        status: Optional[str] = None,
+        require_match: bool = False,
+    ) -> bool:
+        """Mark a terminal job result acknowledged only when supplied metadata matches."""
+        if not _valid_raw_str(job_id, 64) or not JOB_ID_PATTERN.match(job_id):
+            return False
+        if require_match and (idempotency_key is None or status is None):
+            return False
+        if idempotency_key is not None and not _valid_raw_str(idempotency_key, 256):
+            return False
+        if cleanup_cycle_id is not None and not _valid_raw_str(cleanup_cycle_id, 128):
+            return False
+        if status is not None and not _valid_raw_str(status, 32):
+            return False
+        mismatch_reason: Optional[str] = None
         with self._db_lock:
-            self._conn.execute(
-                "UPDATE jobs SET result_acked = 1, updated_at = ? WHERE job_id = ?",
-                (_utc_now(), job_id),
-            )
-            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT job_id, job_type, status, idempotency_key, cleanup_cycle_id FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            stored_st = str(row["status"] or "")
+            stored_jt = str(row["job_type"] or JobType.PROGRAM.value)
+            stored_key = str(row["idempotency_key"] or "")
+            stored_cyc = str(row["cleanup_cycle_id"] or "")
+            if stored_st not in ALL_TERMINAL_JOB_STATUSES:
+                mismatch_reason = f"non_terminal_status:{stored_st}"
+            elif idempotency_key is not None and idempotency_key != stored_key:
+                mismatch_reason = "idempotency_key_mismatch"
+            elif status is not None and status != stored_st:
+                mismatch_reason = f"status_mismatch:{status}!={stored_st}"
+            elif cleanup_cycle_id is not None and cleanup_cycle_id != stored_cyc:
+                mismatch_reason = "cleanup_cycle_id_mismatch"
+            elif require_match and stored_jt == JobType.CLEANUP.value and (not stored_cyc or cleanup_cycle_id is None):
+                mismatch_reason = "missing_cleanup_cycle_id"
+            else:
+                self._conn.execute(
+                    "UPDATE jobs SET result_acked = 1, updated_at = ? WHERE job_id = ?",
+                    (_utc_now(), job_id),
+                )
+                self._conn.commit()
+        if mismatch_reason is not None:
+            self._log_event(job_id, "WARN", "result_ack_rejected", f"Rejected result ACK ({mismatch_reason})")
+            return False
+        return True
 
     def list_active_jobs_for_reconcile(self) -> List[Dict[str, object]]:
         with self._db_lock:
@@ -540,8 +621,18 @@ class GatewayJobManager:
         self._log_event(job_id, "INFO", f"status:{status}", note or f"Transitioned to {status}")
         return True
 
-    def record_cleanup_result(self, job_id: str, result: Dict[str, object]) -> Dict[str, object]:
-        """Persist terminal cleanup outcome enforcing literal ``verified is True`` for ``cleaned``."""
+    def record_cleanup_result(
+        self,
+        job_id: str,
+        result: Dict[str, object],
+        *,
+        expected_idempotency_key: Optional[str] = None,
+        expected_board_id: Optional[str] = None,
+        expected_cleanup_cycle_id: Optional[str] = None,
+        expected_gateway_boot_id: Optional[str] = None,
+        require_metadata: bool = False,
+    ) -> Dict[str, object]:
+        """Persist terminal cleanup outcome enforcing literal ``verified is True`` and metadata validation."""
         now = _utc_now()
         status = str(result.get("status") or "failed").strip().lower()
         ver = result.get("verification") if isinstance(result.get("verification"), dict) else None
@@ -554,10 +645,59 @@ class GatewayJobManager:
             err_code = "cleanup_unverified"
             err_msg = "Cleanup completion rejected: verification.verified is not literal True"
         safe_result = dict(result)
-        safe_result["status"] = status
-        if err_code and not isinstance(safe_result.get("error"), dict):
-            safe_result["error"] = {"code": err_code, "message": err_msg or err_code}
         with self._db_lock:
+            row = self._conn.execute(
+                """
+                SELECT job_id, board_id, job_type, status, idempotency_key,
+                       cleanup_cycle_id, gateway_boot_id
+                FROM jobs WHERE job_id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            if row is not None and str(row["job_type"]) == JobType.CLEANUP.value and str(row["status"]) in ("acknowledged", "cleaning", "verifying_clean"):
+                meta_err: Optional[str] = None
+                stored_key = str(row["idempotency_key"] or "")
+                stored_bid = str(row["board_id"] or "")
+                stored_cyc = str(row["cleanup_cycle_id"] or "")
+                stored_boot = str(row["gateway_boot_id"] or "")
+
+                got_key = expected_idempotency_key if expected_idempotency_key is not None else result.get("idempotency_key")
+                got_bid = expected_board_id if expected_board_id is not None else result.get("board_id")
+                got_cyc = expected_cleanup_cycle_id if expected_cleanup_cycle_id is not None else result.get("cleanup_cycle_id")
+                got_boot = expected_gateway_boot_id if expected_gateway_boot_id is not None else result.get("gateway_boot_id")
+
+                if require_metadata and (got_key is None or got_bid is None or got_cyc is None):
+                    meta_err = "cleanup_metadata_missing"
+                elif got_key is not None and (not _valid_raw_str(got_key, 256) or got_key != stored_key):
+                    meta_err = "idempotency_key_mismatch"
+                elif got_bid is not None and (not _valid_raw_str(got_bid, 64) or got_bid.lower() != stored_bid.lower()):
+                    meta_err = "board_id_mismatch"
+                elif got_cyc is not None and (not _valid_raw_str(got_cyc, 128) or got_cyc != stored_cyc):
+                    meta_err = "cleanup_cycle_mismatch"
+                elif got_boot is not None and (
+                    not _valid_raw_str(got_boot, 64)
+                    or not SAFE_BOOT_ID_RE.match(got_boot)
+                    or (stored_boot and got_boot != stored_boot)
+                ):
+                    meta_err = "gateway_boot_id_mismatch"
+                elif status == CleanupJobStatus.CLEANED.value and isinstance(result.get("board_identity"), dict):
+                    ident = result["board_identity"]
+                    for fkey, max_l in (("ftdi_serial", 128), ("usb_path", 256), ("busdev_num", 32)):
+                        val = ident.get(fkey)
+                        if val is not None and val != "" and not _valid_raw_str(val, max_l):
+                            meta_err = "cleanup_identity_invalid"
+                            break
+
+                if meta_err is not None:
+                    status = CleanupJobStatus.FAILED.value
+                    err_code = meta_err
+                    err_msg = f"Cleanup result rejected: {meta_err}"
+                    safe_result["dirty_flag_cleared"] = False
+                    safe_result["quarantine_required"] = True
+
+            safe_result["status"] = status
+            if err_code and (not isinstance(safe_result.get("error"), dict) or err_code != (err.get("code") if err else None)):
+                safe_result["error"] = {"code": err_code, "message": err_msg or err_code}
             cur = self._conn.execute(
                 """
                 UPDATE jobs
@@ -903,6 +1043,7 @@ class GatewayJobManager:
         board_id: str,
         *,
         on_status_update: Optional[Callable[[str, str, str], None]] = None,
+        before_mutate_callback: Optional[Callable[[], None]] = None,
     ) -> Optional[Dict[str, object]]:
         """Execute the next queued job for ``board_id`` synchronously; return None if queue is empty."""
         job = self._claim_next_queued(board_id)
@@ -946,7 +1087,11 @@ class GatewayJobManager:
             usb_path=str(meta["usb_path"]) if meta.get("usb_path") else None,
             metadata=meta,
         )
-        result = self.programmer.program(req, status_callback=on_status)
+        result = self.programmer.program(
+            req,
+            status_callback=on_status,
+            before_mutate_callback=before_mutate_callback,
+        )
 
         now = _utc_now()
         err = result.get("error") if isinstance(result.get("error"), dict) else None

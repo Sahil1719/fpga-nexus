@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from common.baselines import (
     BaselineValidationError,
@@ -413,12 +413,19 @@ class CleanupDispatcher:
         slot_ftdi_serial: Optional[str] = None,
         baselines_root: Optional[Path] = None,
         allow_unvalidated_for_test: bool = False,
+        before_mutate_callback: Optional[Callable[[Mapping[str, object]], None]] = None,
     ) -> CleanupResult:
         """Gate and dispatch one cleanup request without ever releasing an unverified board."""
         t0 = time.monotonic()
         started_at = datetime.now(timezone.utc).isoformat()
 
-        def fail_result(status: CleanupStatus, code: str, msg: str, adapter_name: str = "dispatcher") -> CleanupResult:
+        def fail_result(
+            status: CleanupStatus,
+            code: str,
+            msg: str,
+            adapter_name: str = "dispatcher",
+            resolved_device: Optional[Mapping[str, object]] = None,
+        ) -> CleanupResult:
             return CleanupResult(
                 job_id=request.job_id,
                 board_id=request.board_id,
@@ -430,9 +437,21 @@ class CleanupDispatcher:
                 adapter=adapter_name,
                 verification=None,
                 board_identity={
-                    "ftdi_serial": request.ftdi_serial or slot_ftdi_serial,
-                    "usb_path": request.usb_path,
-                    "busdev_num": request.busdev_num,
+                    "ftdi_serial": (
+                        str(resolved_device.get("ftdi_serial") or request.ftdi_serial or slot_ftdi_serial or "") or None
+                        if resolved_device is not None
+                        else (request.ftdi_serial or slot_ftdi_serial)
+                    ),
+                    "usb_path": (
+                        str(resolved_device.get("usb_path") or request.usb_path or "") or None
+                        if resolved_device is not None
+                        else request.usb_path
+                    ),
+                    "busdev_num": (
+                        str(resolved_device.get("busdev_num") or request.busdev_num or "") or None
+                        if resolved_device is not None
+                        else request.busdev_num
+                    ),
                 },
                 error_code=code,
                 error_message=msg,
@@ -515,6 +534,18 @@ class CleanupDispatcher:
                 f"Found {len(matched)} matching devices for board '{request.board_id}'; refusing to clean",
                 adapter.adapter_name,
             )
+
+        if before_mutate_callback is not None:
+            try:
+                before_mutate_callback(matched[0])
+            except Exception as exc:
+                return fail_result(
+                    CleanupStatus.FAILED,
+                    "dirty_state_persist_failed",
+                    f"Failed to persist dirty state before cleanup mutation: {type(exc).__name__}: {exc}",
+                    adapter.adapter_name,
+                    resolved_device=matched[0],
+                )
 
         raw = adapter.cleanup(request, spec, resolved_device=matched[0], baselines_root=baselines_root)
         # Hard dispatcher invariant: dirty_flag may clear ONLY on CLEANED + literal verified is True.

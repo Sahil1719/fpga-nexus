@@ -27,6 +27,55 @@ from gateway.services.programmer import (
     build_openfpgaloader_command,
 )
 from gateway.services.remote_client import GatewayRemoteClient
+from gateway.services import remote_client as remote_client_mod
+import socket
+
+
+def _complete_v2_handshake(rc: GatewayRemoteClient, test: unittest.TestCase) -> None:
+    """Perform a real protocol-v2 registration handshake before direct handler assertions."""
+    sent: list[dict] = []
+
+    class _FakeHandshakerWS:
+        def __init__(self) -> None:
+            self._q: "queue.Queue[dict | None]" = queue.Queue()
+
+        def send_json(self, payload: dict) -> None:
+            sent.append(payload)
+            if payload.get("type") == "register":
+                self._q.put({
+                    "type": "registered",
+                    "ok": True,
+                    "protocol_version": 2,
+                    "gateway_id": rc.gateway_id,
+                    "gateway_boot_id": payload.get("gateway_boot_id"),
+                    "server_reconciling": False,
+                    "board_reconcile_results": {},
+                })
+
+        def recv_json(self, timeout: float = 0.1):
+            try:
+                return self._q.get(timeout=timeout)
+            except queue.Empty as exc:
+                raise socket.timeout() from exc
+
+        def close(self) -> None:
+            pass
+
+    fake_ws = _FakeHandshakerWS()
+    with mock.patch.object(remote_client_mod, "connect_ws", return_value=fake_ws):
+        rc.start()
+        test.assertTrue(rc.connected_event.wait(timeout=2.0))
+        reg = next(m for m in sent if m.get("type") == "register")
+        test.assertEqual(reg["protocol_version"], 2)
+        test.assertEqual(reg["gateway_boot_id"], rc.gateway_boot_id)
+        test.assertIn("continuity_mirror", reg["capabilities"]["features"])
+        fake_ws._q.put(None)
+        rc.stop(timeout=2.0)
+    # Restore running state so subsequent direct _handle_* calls exercise active mode and _outbox.
+    rc._stop.clear()
+    with rc._state_lock:
+        rc._registered = True
+        rc._recovery_mode = False
 
 
 def _make_fake_bit(part: str = "xc7z020clg400-1", payload_len: int = 128) -> bytes:
@@ -246,6 +295,7 @@ class TestGatewayHardeningStepB(unittest.TestCase):
             job_manager=jm,
             config=self.cfg,
         )
+        _complete_v2_handshake(rc, self)
 
         # Mock download to write local bytes directly (valid for j1, j2; bad header for jbad).
         def fake_dl(job_id, _path, _sha, *, ext=".bit"):
@@ -311,6 +361,7 @@ class TestGatewayHardeningStepB(unittest.TestCase):
             job_manager=jm,
             config=self.cfg,
         )
+        _complete_v2_handshake(rc, self)
         try:
             rc._handle_board_scan({"board_id": "pynq_z2"})
             msg = rc._outbox.get(timeout=3.0)

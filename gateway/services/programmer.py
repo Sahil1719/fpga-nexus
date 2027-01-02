@@ -758,6 +758,7 @@ class FPGAProgrammer:
         request: ProgrammingRequest,
         *,
         status_callback: Optional[Callable[[str, str], None]] = None,
+        before_mutate_callback: Optional[Callable[[], None]] = None,
     ) -> Dict[str, object]:
         """Execute a validated, mutually exclusive FPGA programming operation."""
         t0 = time.monotonic()
@@ -930,6 +931,18 @@ class FPGAProgrammer:
                             prog_busdev = str(matched[0]["busdev_num"])
                         if matched[0].get("serial_port"):
                             prog_serial_port = str(matched[0]["serial_port"])
+
+                # 6b. Persist dirty state strictly BEFORE entering PROGRAMMING or launching subprocess.
+                if before_mutate_callback is not None:
+                    try:
+                        before_mutate_callback()
+                    except Exception as exc:
+                        response["fault"] = True
+                        return finalize(
+                            JobStatus.FAILED,
+                            "dirty_state_persist_failed",
+                            f"Failed to persist dirty state before mutation: {type(exc).__name__}: {exc}",
+                        )
 
                 # 7. Dispatch to board-family programming adapter (shell=False).
                 record_state(JobStatus.PROGRAMMING, f"Executing {profile.programmer} ({profile.programming_mode})")

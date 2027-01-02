@@ -36,6 +36,7 @@ from common.jobs import (
     ALL_ACTIVE_JOB_STATUSES,
     ALL_INFLIGHT_JOB_STATUSES,
     ALL_JOB_STATUSES,
+    ALL_TERMINAL_JOB_STATUSES,
     ALLOWED_GATEWAY_JOB_STATUSES,
     CLEANUP_ACTIVE_STATUSES,
     CLEANUP_TERMINAL_STATUSES,
@@ -176,6 +177,32 @@ ALLOWED_BOARD_PROG = frozenset({"idle", "programming"})
 SAFE_USB_PATH_RE = re.compile(r"^pci-[0-9a-fA-F:.]+-usb-[0-9.:-]+$")
 SAFE_FTDI_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_BOOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+
+
+def _is_valid_raw_boot_id(raw: object) -> bool:
+    return (
+        isinstance(raw, str)
+        and bool(raw)
+        and raw == raw.strip()
+        and not CTRL_CHARS_RE.search(raw)
+        and bool(SAFE_BOOT_ID_RE.match(raw))
+    )
+
+
+def _is_valid_raw_token(raw: object, max_len: int = 256) -> bool:
+    return (
+        isinstance(raw, str)
+        and bool(raw)
+        and len(raw) <= max_len
+        and raw == raw.strip()
+        and not CTRL_CHARS_RE.search(raw)
+    )
+
+
+def _is_valid_raw_opt(raw: object, max_len: int = 256) -> bool:
+    if raw is None or raw == "":
+        return True
+    return _is_valid_raw_token(raw, max_len=max_len)
 
 
 def _sql_in(values) -> str:
@@ -1246,10 +1273,11 @@ class CentralStore:
     def _can_skip_cleanup_locked(self, board_row: sqlite3.Row) -> bool:
         keys = set(board_row.keys())
         dirty = bool(board_row["dirty_flag"]) if "dirty_flag" in keys else True
+        recovery_blocked = bool(board_row["recovery_blocked"]) if "recovery_blocked" in keys else False
         cstate = str(board_row["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
         lca = board_row["last_cleaned_at"] if "last_cleaned_at" in keys else None
         lcj = board_row["last_cleanup_job_id"] if "last_cleanup_job_id" in keys else None
-        if dirty or cstate != CleanupState.IDLE.value or not lca or not lcj:
+        if dirty or recovery_blocked or cstate != CleanupState.IDLE.value or not lca or not lcj:
             return False
         lrow = self._conn.execute(
             "SELECT rowid FROM remote_jobs WHERE job_id = ?",
@@ -1993,9 +2021,21 @@ class CentralStore:
             prog_st = "idle"
         now = _iso(_now_dt())
         err = payload.get("error_state")
+        scan_mode_raw = payload.get("scan_mode")
+        is_passive_scan = isinstance(scan_mode_raw, str) and scan_mode_raw == "passive"
         usb_ok_in = bool(payload.get("usb_detected"))
         usb_id = (payload.get("usb_identity") if isinstance(payload.get("usb_identity"), dict) else None) if usb_ok_in else None
-        detected_model = str(payload.get("detected_fpga_model") or "").strip().lower() or None
+        if is_passive_scan:
+            # Never fabricate JTAG readiness or mark a board operational from passive discovery.
+            jtag_ok_in = False
+            hw_ok_in = False
+            detected_model = None
+            err_code = str(err.get("code") or "") if isinstance(err, dict) else ""
+            op_st = "fault" if (isinstance(err, dict) and err_code not in ("", "ambiguous_usb_device")) else "offline"
+        else:
+            jtag_ok_in = bool(payload.get("jtag_detected"))
+            hw_ok_in = bool(payload.get("hardware_detected"))
+            detected_model = str(payload.get("detected_fpga_model") or "").strip().lower() or None
         cfg_prof = str(payload.get("configuration_profile") or "").strip().lower() or None
         slot_meta = {
             k: payload[k]
@@ -2012,6 +2052,12 @@ class CentralStore:
             )
             if k in payload
         }
+        if is_passive_scan:
+            slot_meta["scan_mode"] = "passive"
+            slot_meta["passive_usb_verified"] = bool(payload.get("passive_usb_verified") is True)
+        elif scan_mode_raw == "active":
+            slot_meta["scan_mode"] = "active"
+            slot_meta["passive_usb_verified"] = False
         slot_meta_json = json.dumps(slot_meta) if slot_meta else None
         with self._lock:
             existing = self._conn.execute(
@@ -2075,8 +2121,8 @@ class CentralStore:
                     _strip_ctrl(str(payload.get("display_name") or board_id), 100),
                     _strip_ctrl(fpga_part, 64),
                     1 if usb_ok_in else 0,
-                    1 if payload.get("jtag_detected") else 0,
-                    1 if payload.get("hardware_detected") else 0,
+                    1 if jtag_ok_in else 0,
+                    1 if hw_ok_in else 0,
                     detected_model[:64] if detected_model else None,
                     op_st,
                     prog_st,
@@ -2195,6 +2241,19 @@ class CentralStore:
             else:
                 rows = self._conn.execute("SELECT * FROM physical_slots ORDER BY slot_id ASC").fetchall()
             return [self._slot_row_to_dict(r) for r in rows]
+
+    def get_registered_board_selectors(self, board_id: str) -> Dict[str, Optional[str]]:
+        """Return authoritative registered USB selectors for ``board_id`` without expiry side effects."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT ftdi_serial, usb_path FROM physical_slots WHERE slot_id = ?",
+                (board_id,),
+            ).fetchone()
+            if row is None:
+                return {"ftdi_serial": None, "usb_path": None}
+            ser = str(row["ftdi_serial"]).strip() if row["ftdi_serial"] else None
+            up = str(row["usb_path"]).strip() if row["usb_path"] else None
+            return {"ftdi_serial": ser or None, "usb_path": up or None}
 
     def _validate_slot_identity_fields(self, raw_serial: object, raw_usb_path: object) -> Tuple[Optional[str], Optional[str]]:
         ser = str(raw_serial).strip() if raw_serial is not None and str(raw_serial).strip() else None
@@ -4233,7 +4292,9 @@ class CentralStore:
         Prevents concurrent/duplicate dispatches for the same ``job_id``.
         """
         now = _iso(_now_dt())
-        clean_boot = _strip_ctrl(str(gateway_boot_id), 64) if gateway_boot_id else None
+        if gateway_boot_id is not None and not _is_valid_raw_boot_id(gateway_boot_id):
+            return {"transitioned": False, "reason": "invalid_gateway_boot_id", "status": None, "job": None}
+        clean_boot = gateway_boot_id if gateway_boot_id is not None else None
         with self._lock:
             row = self._conn.execute("SELECT * FROM remote_jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None or row["gateway_id"] != gateway_id:
@@ -4247,9 +4308,10 @@ class CentralStore:
                     "status": cur_st,
                     "job": self._job_dict(row),
                 }
-            # F7: DB-layer guard preventing dispatch while startup-reconciling or (for program jobs) recovery-blocked.
+            # F7: DB-layer guard preventing dispatch while startup-reconciling, recovery-blocked (program),
+            # or locked in quarantined/cleanup_failed (cleanup).
             brow = self._conn.execute(
-                "SELECT cleanup_cycle_id, reconciliation_state, recovery_blocked FROM boards WHERE board_id = ?",
+                "SELECT cleanup_cycle_id, cleanup_state, reconciliation_state, recovery_blocked FROM boards WHERE board_id = ?",
                 (row["board_id"],),
             ).fetchone()
             if brow is not None and str(brow["reconciliation_state"] or "done").strip().lower() == "pending":
@@ -4266,8 +4328,16 @@ class CentralStore:
                     "status": cur_st,
                     "job": self._job_dict(row),
                 }
-            # Ensure cleanup job still matches its board's active cleanup_cycle_id before dispatch.
+            # Ensure cleanup job still matches its board's active cleanup_cycle_id and is not locked before dispatch.
             if jt == JobType.CLEANUP.value:
+                b_state = str(brow["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower() if brow else ""
+                if b_state in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value):
+                    return {
+                        "transitioned": False,
+                        "reason": "board_locked",
+                        "status": cur_st,
+                        "job": self._job_dict(row),
+                    }
                 b_cyc = str(brow["cleanup_cycle_id"] or "").strip() if brow else ""
                 j_cyc = str(row["cleanup_cycle_id"] or "").strip()
                 if not b_cyc or not j_cyc or b_cyc != j_cyc:
@@ -4282,8 +4352,11 @@ class CentralStore:
                     "SELECT active_boot_id FROM gateways WHERE gateway_id = ?",
                     (gateway_id,),
                 ).fetchone()
-                if gw_row and gw_row["active_boot_id"]:
-                    clean_boot = str(gw_row["active_boot_id"])
+                if gw_row and gw_row["active_boot_id"] is not None:
+                    cand_boot = gw_row["active_boot_id"]
+                    if not _is_valid_raw_boot_id(cand_boot):
+                        return {"transitioned": False, "reason": "invalid_gateway_boot_id", "status": cur_st, "job": self._job_dict(row)}
+                    clean_boot = cand_boot
             cur = self._conn.execute(
                 """
                 UPDATE remote_jobs
@@ -4738,6 +4811,384 @@ class CentralStore:
             ).fetchone()
             return int(row[0]) if row else 0
 
+    def _gateway_supports_continuity_mirror(self, gateway_id: str) -> bool:
+        """Return True iff the gateway explicitly advertised exact string ``'continuity_mirror'``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT capabilities_json FROM gateways WHERE gateway_id = ?",
+                (gateway_id,),
+            ).fetchone()
+        if row is None or not row["capabilities_json"]:
+            return False
+        try:
+            caps = json.loads(row["capabilities_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        feats = caps.get("features") if isinstance(caps, dict) else None
+        return isinstance(feats, list) and any(isinstance(x, str) and x == "continuity_mirror" for x in feats)
+
+    def get_job_ack_metadata(self, gateway_id: str, job_id: str) -> Optional[Dict[str, object]]:
+        """Build authoritative enriched ``job_result_ack`` strictly for owned terminal jobs."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT job_id, gateway_id, job_type, status, idempotency_key, cleanup_cycle_id
+                FROM remote_jobs WHERE job_id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+        if row is None or str(row["gateway_id"]) != str(gateway_id):
+            return None
+        jt = str(row["job_type"] or JobType.PROGRAM.value)
+        st = str(row["status"] or "")
+        if not is_terminal_job_status(jt, st):
+            return None
+        ikey = str(row["idempotency_key"] or "")
+        if not ikey:
+            return None
+        msg: Dict[str, object] = {
+            "type": "job_result_ack",
+            "job_id": str(row["job_id"]),
+            "idempotency_key": ikey,
+            "status": st,
+        }
+        if jt == JobType.CLEANUP.value and row["cleanup_cycle_id"]:
+            msg["cleanup_cycle_id"] = str(row["cleanup_cycle_id"])
+        return msg
+
+    def reconcile_boards_for_gateway(
+        self,
+        gateway_id: str,
+        *,
+        gateway_boot_id: Optional[str] = None,
+        reported_boards: Optional[List[Dict[str, object]]] = None,
+        board_continuity: Optional[Dict[str, object]] = None,
+        job_reconcile: Optional[Dict[str, object]] = None,
+    ) -> Dict[str, object]:
+        """M24 P2.3b five-check continuity reconciliation (falls back to P2.3a without capability).
+
+        Evaluates both ``reconciliation_state='pending'`` boards (server restart) and
+        previously-clean boards (gateway-only restart) owned by ``gateway_id``.
+        """
+        supports_mirror = self._gateway_supports_continuity_mirror(gateway_id)
+        if not supports_mirror:
+            return self.reconcile_boards_for_gateway_p23a(gateway_id)
+
+        now_s = _iso(_now_dt())
+        rep_by_id: Dict[str, Dict[str, object]] = {}
+        for rb in reported_boards or []:
+            if isinstance(rb, dict) and isinstance(rb.get("board_id"), str) and SAFE_ID_RE.match(rb["board_id"]):
+                rep_by_id[rb["board_id"]] = rb
+        cont_map = board_continuity if isinstance(board_continuity, dict) else {}
+        jr = job_reconcile if isinstance(job_reconcile, dict) else {}
+        job_issues_raw = jr.get("job_continuity_issues")
+        job_issues: Dict[str, List[str]] = job_issues_raw if isinstance(job_issues_raw, dict) else {}
+        rec_boards = set(jr.get("recovered_board_ids") or ())
+        act_boards = set(jr.get("active_board_ids") or ())
+        boot_param_valid = _is_valid_raw_boot_id(gateway_boot_id)
+        term_sql = _sql_in(ALL_TERMINAL_JOB_STATUSES)
+
+        results: Dict[str, object] = {}
+        preserved_ids: List[str] = []
+        failed_entries: List[Tuple[str, List[str]]] = []
+
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM boards
+                    WHERE gateway_id = ?
+                      AND (
+                          reconciliation_state = 'pending'
+                          OR cleanup_state = 'idle'
+                          OR dirty_flag = 0
+                          OR last_clean_boot_id IS NOT NULL
+                      )
+                    """,
+                    (gateway_id,),
+                ).fetchall()
+                for br in rows:
+                    bid = str(br["board_id"])
+                    cs = str(br["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                    mm = bool(br["maintenance_mode"])
+                    # Locked boards stay strictly untouched (never cleared by reconciliation).
+                    if cs in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value) or mm:
+                        self._conn.execute(
+                            "UPDATE boards SET reconciliation_state = 'done', updated_at = ? WHERE board_id = ? AND reconciliation_state = 'pending'",
+                            (now_s, bid),
+                        )
+                        results[bid] = {
+                            "outcome": "quarantined" if cs in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value) else "maintenance",
+                            "checks": None,
+                        }
+                        continue
+
+                    mirror = cont_map.get(bid)
+                    mirror_dict = mirror if isinstance(mirror, dict) else None
+                    slot_row = self._conn.execute(
+                        "SELECT gateway_id, ftdi_serial, usb_path FROM physical_slots WHERE slot_id = ?",
+                        (bid,),
+                    ).fetchone()
+
+                    # Check 1: Gateway identity & mirror integrity.
+                    gw_id_ok = (
+                        str(br["gateway_id"]) == str(gateway_id)
+                        and (slot_row is None or str(slot_row["gateway_id"]) == str(gateway_id))
+                        and supports_mirror is True
+                        and mirror_dict is not None
+                        and mirror_dict.get("mirror_present") is True
+                        and mirror_dict.get("mirror_valid") is True
+                        and type(mirror_dict.get("mirror_version")) is int
+                        and mirror_dict.get("mirror_version") == 1
+                        and (
+                            "gateway_id" not in mirror_dict
+                            or mirror_dict.get("gateway_id") == gateway_id
+                        )
+                    )
+
+                    # Check 2: Board identity (serial-primary, usb_path fallback; no ambiguity).
+                    rep = rep_by_id.get(bid)
+                    board_id_ok = False
+                    if gw_id_ok and rep is not None and mirror_dict is not None:
+                        rep_err = rep.get("error_state")
+                        rep_ambig = isinstance(rep_err, dict) and rep_err.get("code") == "ambiguous_usb_device"
+                        usb_id = rep.get("usb_identity") if isinstance(rep.get("usb_identity"), dict) else {}
+                        obs_ser = usb_id.get("ftdi_serial")
+                        obs_path = usb_id.get("usb_path")
+                        m_obs_ser = mirror_dict.get("observed_ftdi_serial")
+                        m_obs_path = mirror_dict.get("observed_usb_path")
+                        c_ser = br["last_clean_serial"]
+                        c_path = br["last_clean_usb_path"]
+                        m_ser = mirror_dict.get("last_clean_serial")
+                        m_path = mirror_dict.get("last_clean_usb_path")
+                        raw_ids_ok = all(
+                            _is_valid_raw_opt(v, 256)
+                            for v in (obs_ser, obs_path, m_obs_ser, m_obs_path, c_ser, c_path, m_ser, m_path)
+                        )
+                        if (
+                            rep.get("usb_detected") is True
+                            and mirror_dict.get("usb_detected") is True
+                            and mirror_dict.get("ambiguous_usb") is False
+                            and not rep_ambig
+                            and raw_ids_ok
+                            and (bool(c_ser) or bool(c_path))
+                        ):
+                            c_ser_l = str(c_ser).lower() if c_ser else None
+                            c_path_l = str(c_path).lower() if c_path else None
+                            m_ser_l = str(m_ser).lower() if m_ser else None
+                            m_path_l = str(m_path).lower() if m_path else None
+                            obs_ser_l = str(obs_ser).lower() if obs_ser else None
+                            obs_path_l = str(obs_path).lower() if obs_path else None
+                            m_obs_ser_l = str(m_obs_ser).lower() if m_obs_ser else None
+                            m_obs_path_l = str(m_obs_path).lower() if m_obs_path else None
+                            if c_ser_l:
+                                sel_ok = (
+                                    m_ser_l == c_ser_l
+                                    and obs_ser_l == c_ser_l
+                                    and (m_obs_ser_l is None or m_obs_ser_l == c_ser_l)
+                                )
+                            else:
+                                sel_ok = (
+                                    (not m_ser_l)
+                                    and m_path_l == c_path_l
+                                    and obs_path_l == c_path_l
+                                    and (m_obs_path_l is None or m_obs_path_l == c_path_l)
+                                )
+                            pin_ok = True
+                            if slot_row is not None:
+                                pin_ser = str(slot_row["ftdi_serial"] or "").strip().lower() or None
+                                pin_path = str(slot_row["usb_path"] or "").strip().lower() or None
+                                if pin_ser:
+                                    pin_ok = obs_ser_l == pin_ser
+                                elif pin_path:
+                                    pin_ok = obs_path_l == pin_path
+                            board_id_ok = bool(sel_ok and pin_ok)
+
+                    # Lookup central clean job row for Checks 3 & 4.
+                    lcj = br["last_cleanup_job_id"]
+                    clean_job_row = (
+                        self._conn.execute(
+                            """
+                            SELECT rowid, job_id, board_id, gateway_id, job_type, status,
+                                   cleanup_cycle_id, gateway_boot_id, result_json
+                            FROM remote_jobs WHERE job_id = ?
+                            """,
+                            (str(lcj),),
+                        ).fetchone()
+                        if _is_valid_raw_token(lcj, 128)
+                        else None
+                    )
+
+                    # Check 3: Boot continuity (all 5 boot IDs raw-valid and identical).
+                    c_boot = br["last_clean_boot_id"]
+                    m_clean_boot = mirror_dict.get("last_clean_boot_id") if mirror_dict is not None else None
+                    m_boot = mirror_dict.get("mirror_boot_id") if mirror_dict is not None else None
+                    j_boot = clean_job_row["gateway_boot_id"] if clean_job_row is not None else None
+                    boot_ok = bool(
+                        boot_param_valid
+                        and _is_valid_raw_boot_id(c_boot)
+                        and _is_valid_raw_boot_id(m_clean_boot)
+                        and _is_valid_raw_boot_id(m_boot)
+                        and _is_valid_raw_boot_id(j_boot)
+                        and gateway_boot_id == c_boot == m_clean_boot == m_boot == j_boot
+                    )
+
+                    # Check 4: Job continuity (zero active/recovered/post-clean mutating jobs; valid verified clean job).
+                    job_ok = False
+                    if (
+                        mirror_dict is not None
+                        and bid not in rec_boards
+                        and bid not in act_boards
+                        and not job_issues.get(bid)
+                        and mirror_dict.get("active_job_id") is None
+                        and clean_job_row is not None
+                        and _is_valid_raw_token(br["cleanup_cycle_id"], 128)
+                        and _is_valid_raw_token(br["last_cleaned_at"], 64)
+                    ):
+                        cj_ver_ok = False
+                        try:
+                            cj_res = json.loads(clean_job_row["result_json"]) if clean_job_row["result_json"] else None
+                            cj_ver = cj_res.get("verification") if isinstance(cj_res, dict) else None
+                            cj_ver_ok = isinstance(cj_ver, dict) and cj_ver.get("verified") is True
+                        except (TypeError, json.JSONDecodeError):
+                            cj_ver_ok = False
+                        cj_matches = (
+                            str(clean_job_row["board_id"]) == bid
+                            and str(clean_job_row["gateway_id"]) == str(gateway_id)
+                            and str(clean_job_row["job_type"] or "") == JobType.CLEANUP.value
+                            and str(clean_job_row["status"] or "") == CleanupJobStatus.CLEANED.value
+                            and str(clean_job_row["cleanup_cycle_id"] or "") == str(br["cleanup_cycle_id"] or "")
+                            and cj_ver_ok
+                        )
+                        if cj_matches:
+                            non_term = self._conn.execute(
+                                f"SELECT 1 FROM remote_jobs WHERE board_id = ? AND status NOT IN ({term_sql}) LIMIT 1",
+                                (bid,),
+                            ).fetchone()
+                            post_mut = self._conn.execute(
+                                """
+                                SELECT 1 FROM remote_jobs
+                                WHERE board_id = ? AND job_type = 'program' AND (rowid > ? OR created_at >= ?)
+                                LIMIT 1
+                                """,
+                                (bid, clean_job_row["rowid"], br["last_cleaned_at"]),
+                            ).fetchone()
+                            job_ok = non_term is None and post_mut is None
+
+                    # Check 5: State consistency (strict literal types; server + mirror agree; passive-safe).
+                    state_ok = False
+                    if mirror_dict is not None and rep is not None:
+                        m_lca = mirror_dict.get("last_cleaned_at")
+                        c_lca = br["last_cleaned_at"]
+                        lca_iso_ok = False
+                        if _is_valid_raw_token(m_lca, 64) and _is_valid_raw_token(c_lca, 64):
+                            try:
+                                datetime.fromisoformat(str(m_lca))
+                                datetime.fromisoformat(str(c_lca))
+                                lca_iso_ok = True
+                            except ValueError:
+                                lca_iso_ok = False
+                        rep_err = rep.get("error_state")
+                        rep_scan_mode = rep.get("scan_mode")
+                        live_ok = (
+                            rep.get("programming_state") == "idle"
+                            and rep_err is None
+                            and (
+                                (
+                                    rep_scan_mode == "passive"
+                                    and rep.get("usb_detected") is True
+                                    and rep.get("passive_usb_verified") is True
+                                    and mirror_dict.get("ambiguous_usb") is False
+                                )
+                                or (
+                                    rep_scan_mode != "passive"
+                                    and rep.get("operational_status") == "operational"
+                                    and rep.get("usb_detected") is True
+                                )
+                            )
+                        )
+                        state_ok = bool(
+                            cs == CleanupState.IDLE.value
+                            and br["dirty_flag"] == 0
+                            and not bool(br["recovery_blocked"])
+                            and not mm
+                            and lca_iso_ok
+                            and _is_valid_raw_token(br["last_cleanup_job_id"], 128)
+                            and _is_valid_raw_token(br["cleanup_cycle_id"], 128)
+                            and mirror_dict.get("dirty_flag") is False
+                            and mirror_dict.get("cleanup_state") == CleanupState.IDLE.value
+                            and mirror_dict.get("clean_confirmed_by_server") is True
+                            and mirror_dict.get("cleanup_cycle_id") == br["cleanup_cycle_id"]
+                            and mirror_dict.get("last_clean_job_id") == br["last_cleanup_job_id"]
+                            and live_ok
+                        )
+
+                    checks = {
+                        "gateway_identity": gw_id_ok,
+                        "board_identity": board_id_ok,
+                        "boot_continuity": boot_ok,
+                        "job_continuity": job_ok,
+                        "state_consistency": state_ok,
+                    }
+                    if all(checks.values()):
+                        self._conn.execute(
+                            "UPDATE boards SET reconciliation_state = 'done', updated_at = ? WHERE board_id = ?",
+                            (now_s, bid),
+                        )
+                        results[bid] = {"outcome": "preserved_clean", "checks": checks}
+                        preserved_ids.append(bid)
+                    else:
+                        failed_names = [k for k, v in checks.items() if not v]
+                        self._mark_recovery_blocked_locked(
+                            bid,
+                            reason=f"Continuity check failed: {','.join(failed_names)}",
+                            now_s=now_s,
+                            set_done=True,
+                        )
+                        results[bid] = {"outcome": "marked_dirty", "checks": checks, "failed_checks": failed_names}
+                        failed_entries.append((bid, failed_names))
+
+                if rows:
+                    self._conn.commit()
+                rem_row = self._conn.execute(
+                    "SELECT COUNT(*) FROM boards WHERE reconciliation_state = 'pending'"
+                ).fetchone()
+                pending_remaining = int(rem_row[0]) if rem_row else 0
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        for bid in preserved_ids:
+            self.audit(
+                "system",
+                "startup-recovery",
+                "board_continuity_preserved",
+                "ok",
+                resource_type="board",
+                resource_id=bid,
+                details={"gateway_id": gateway_id},
+            )
+        for bid, failed_names in failed_entries:
+            self.audit(
+                "system",
+                "startup-recovery",
+                "board_continuity_failed",
+                "warn",
+                resource_type="board",
+                resource_id=bid,
+                details={"gateway_id": gateway_id, "failed_checks": failed_names},
+            )
+            self.audit(
+                "system",
+                "startup-recovery",
+                "board_marked_recovery_blocked",
+                "warn",
+                resource_type="board",
+                resource_id=bid,
+                details={"phase": "gateway_register_p23b", "gateway_id": gateway_id, "failed_checks": failed_names},
+            )
+        return {"results": results, "pending_remaining": pending_remaining}
+
     def reconcile_boards_for_gateway_p23a(self, gateway_id: str) -> Dict[str, object]:
         """P2.3a idempotent CAS board settlement on gateway register.
 
@@ -4999,13 +5450,27 @@ class CentralStore:
         recovered_jobs: Optional[List[Dict[str, object]]] = None,
     ) -> Dict[str, object]:
         """Idempotently reconcile central-server and gateway durable job records on reconnect."""
-        clean_boot = _strip_ctrl(str(gateway_boot_id), 64) if gateway_boot_id else None
+        boot_invalid = gateway_boot_id is not None and not _is_valid_raw_boot_id(gateway_boot_id)
+        clean_boot = gateway_boot_id if (gateway_boot_id is not None and not boot_invalid) else None
         ack_job_ids: List[str] = []
         replayed: List[str] = []
         kept_active: List[str] = []
         interrupted: List[str] = []
         errors: List[Dict[str, str]] = []
         rejected_job_ids: set[str] = set()
+        job_continuity_issues: Dict[str, List[str]] = {}
+        recovered_board_ids: set[str] = set()
+        active_board_ids: set[str] = set()
+
+        def _note_issue(bid: Optional[str], reason: str) -> None:
+            if bid:
+                lst = job_continuity_issues.setdefault(str(bid), [])
+                if reason not in lst:
+                    lst.append(reason)
+
+        if boot_invalid:
+            errors.append({"path": "gateway_boot_id", "job_id": "", "reason": "invalid_gateway_boot_id"})
+            self.audit("gateway", gateway_id, "reconcile_invalid_boot_id", "denied", details={"reason": "invalid_gateway_boot_id"})
 
         # 1. Replay unacked terminal results idempotently with strict metadata validation.
         for item in unacked_results or []:
@@ -5028,6 +5493,7 @@ class CentralStore:
                     errors.append({"path": "unacked_results", "job_id": jid, "reason": "gateway_or_job_mismatch"})
                     self.audit("gateway", gateway_id, "reconcile_metadata_mismatch", "denied", resource_type="job", resource_id=jid, details={"path": "unacked_results", "reason": "gateway_or_job_mismatch"})
                     continue
+                jbid = str(jrow["board_id"])
                 meta_err = self._validate_job_metadata(
                     jrow,
                     gateway_id=gateway_id,
@@ -5039,6 +5505,7 @@ class CentralStore:
                 )
             if meta_err is not None:
                 rejected_job_ids.add(jid)
+                _note_issue(jbid, f"unacked_metadata_mismatch:{meta_err}")
                 errors.append({"path": "unacked_results", "job_id": jid, "reason": meta_err})
                 self.audit("gateway", gateway_id, "reconcile_metadata_mismatch", "denied", resource_type="job", resource_id=jid, details={"path": "unacked_results", "reason": meta_err})
                 continue
@@ -5073,7 +5540,10 @@ class CentralStore:
                 if str(jrow_after["status"]) == raw_st:
                     ack_job_ids.append(jid)
                 else:
+                    _note_issue(jbid, "unacked_result_rejected")
                     errors.append({"path": "unacked_results", "job_id": jid, "reason": "result_rejected_status_mismatch"})
+            else:
+                _note_issue(jbid, "unacked_result_not_terminal")
 
         # 2. Mark jobs reported as interrupted during gateway restart (strict metadata check).
         for rec in recovered_jobs or []:
@@ -5091,6 +5561,7 @@ class CentralStore:
                     errors.append({"path": "recovered_jobs", "job_id": jid, "reason": "gateway_or_job_mismatch"})
                     self.audit("gateway", gateway_id, "reconcile_metadata_mismatch", "denied", resource_type="job", resource_id=jid, details={"path": "recovered_jobs", "reason": "gateway_or_job_mismatch"})
                     continue
+                jbid = str(jrow["board_id"])
                 meta_err = self._validate_job_metadata(
                     jrow,
                     gateway_id=gateway_id,
@@ -5102,9 +5573,12 @@ class CentralStore:
                 )
             if meta_err is not None:
                 rejected_job_ids.add(jid)
+                _note_issue(jbid, f"recovered_metadata_mismatch:{meta_err}")
                 errors.append({"path": "recovered_jobs", "job_id": jid, "reason": meta_err})
                 self.audit("gateway", gateway_id, "reconcile_metadata_mismatch", "denied", resource_type="job", resource_id=jid, details={"path": "recovered_jobs", "reason": meta_err})
                 continue
+            recovered_board_ids.add(jbid)
+            _note_issue(jbid, "recovered_job")
             if self.interrupt_job(
                 jid,
                 error_code="gateway_restarted",
@@ -5119,6 +5593,10 @@ class CentralStore:
         for aj in active_jobs or []:
             if isinstance(aj, dict) and aj.get("job_id"):
                 active_by_id[str(aj["job_id"])] = aj
+                aj_bid = aj.get("board_id")
+                if _is_valid_raw_token(aj_bid, 64):
+                    active_board_ids.add(str(aj_bid))
+                    _note_issue(str(aj_bid), "active_job")
 
         inflight_sql = _sql_in(ALL_INFLIGHT_JOB_STATUSES)
         with self._lock:
@@ -5133,6 +5611,9 @@ class CentralStore:
 
         for r in inf_rows:
             jid = str(r["job_id"])
+            jbid = str(r["board_id"])
+            active_board_ids.add(jbid)
+            _note_issue(jbid, "inflight_job")
             if jid in rejected_job_ids:
                 continue
             aj = active_by_id.get(jid)
@@ -5156,19 +5637,25 @@ class CentralStore:
             )
             if meta_err is not None:
                 # Metadata mismatch must NOT mutate the server job or promote it.
+                _note_issue(jbid, f"active_metadata_mismatch:{meta_err}")
                 errors.append({"path": "active_jobs", "job_id": jid, "reason": meta_err})
                 self.audit("gateway", gateway_id, "reconcile_metadata_mismatch", "denied", resource_type="job", resource_id=jid, details={"path": "active_jobs", "reason": meta_err})
                 continue
-            job_boot = str(r["gateway_boot_id"] or "").strip()
-            aj_boot = str(aj.get("gateway_boot_id") or clean_boot or "").strip()
-            same_boot = bool(clean_boot and job_boot and clean_boot == job_boot and aj_boot == job_boot)
+            job_boot = r["gateway_boot_id"]
+            aj_boot_raw = aj.get("gateway_boot_id") if aj.get("gateway_boot_id") is not None else clean_boot
+            same_boot = bool(
+                clean_boot is not None
+                and _is_valid_raw_boot_id(job_boot)
+                and _is_valid_raw_boot_id(aj_boot_raw)
+                and clean_boot == job_boot == aj_boot_raw
+            )
             if same_boot:
                 if str(r["status"]) == "dispatched":
                     self.acknowledge_job_from_gateway(
                         gateway_id,
                         jid,
                         idempotency_key=str(r["idempotency_key"]),
-                        board_id=str(r["board_id"]),
+                        board_id=jbid,
                         cleanup_cycle_id=str(r["cleanup_cycle_id"]) if r["cleanup_cycle_id"] else None,
                         gateway_boot_id=clean_boot,
                     )
@@ -5182,12 +5669,22 @@ class CentralStore:
                 ):
                     interrupted.append(jid)
 
+        unique_acks = sorted(set(ack_job_ids))
+        ack_items = [
+            item
+            for item in (self.get_job_ack_metadata(gateway_id, aid) for aid in unique_acks)
+            if item is not None
+        ]
         return {
-            "ack_job_ids": sorted(set(ack_job_ids)),
+            "ack_job_ids": unique_acks,
+            "ack_items": ack_items,
             "replayed": replayed,
             "kept_active": kept_active,
             "interrupted": interrupted,
             "errors": errors,
+            "recovered_board_ids": sorted(recovered_board_ids),
+            "active_board_ids": sorted(active_board_ids),
+            "job_continuity_issues": job_continuity_issues,
             "safe_queued_to_dispatch": self.list_safe_queued_jobs_for_gateway(gateway_id),
         }
 

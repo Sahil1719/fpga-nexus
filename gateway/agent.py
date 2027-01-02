@@ -13,9 +13,11 @@ import argparse
 import getpass
 import json
 import os
+import re
 import signal
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -239,6 +241,24 @@ def cmd_board_status(args: argparse.Namespace) -> int:
         mgr.close()
 
 
+SAFE_BOOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _resolve_process_boot_id(raw_boot_id: Optional[str] = None) -> str:
+    """Return one ephemeral, raw-validated boot ID per gateway process (never persisted for reuse)."""
+    cand = uuid.uuid4().hex if raw_boot_id is None else raw_boot_id
+    if (
+        not isinstance(cand, str)
+        or not cand
+        or cand != cand.strip()
+        or CTRL_CHARS_RE.search(cand)
+        or not SAFE_BOOT_ID_RE.match(cand)
+    ):
+        raise ValueError("Invalid gateway_boot_id format")
+    return cand
+
+
 def run_agent_loop(
     *,
     cfg: GatewayConfig,
@@ -249,9 +269,11 @@ def run_agent_loop(
     heartbeat_interval: float = 10.0,
     allow_insecure_ws: bool = False,
     stop_event: Optional[threading.Event] = None,
+    gateway_boot_id: Optional[str] = None,
 ) -> int:
     """Run the gateway agent until ``SIGTERM``, ``SIGINT``, or ``stop_event`` fires."""
     cfg.ensure_dirs()
+    boot_id = _resolve_process_boot_id(gateway_boot_id)
     stop_ev = stop_event or threading.Event()
     board_mgr = BoardManager(config=cfg)
     job_mgr = GatewayJobManager(
@@ -262,7 +284,16 @@ def run_agent_loop(
             board_resolver=board_mgr.get_instance,
         ),
     )
-    job_mgr.recover_interrupted_jobs()
+    try:
+        recovered = job_mgr.recover_interrupted_jobs_detailed()
+        board_mgr.invalidate_continuity_for_boot(
+            boot_id,
+            affected_board_ids=recovered["board_ids"],  # type: ignore[arg-type]
+        )
+    except Exception:
+        job_mgr.close()
+        board_mgr.close()
+        raise
     client = GatewayRemoteClient(
         server_ws_url=server_ws_url,
         gateway_id=gateway_id,
@@ -273,6 +304,7 @@ def run_agent_loop(
         ca_cert=ca_cert,
         heartbeat_interval=heartbeat_interval,
         allow_insecure_ws=allow_insecure_ws,
+        gateway_boot_id=boot_id,
     )
 
     def _on_signal(_signum, _frame) -> None:
@@ -291,6 +323,10 @@ def run_agent_loop(
         print("Shutting down gateway agent gracefully...")
     finally:
         client.stop()
+        try:
+            board_mgr.mark_clean_shutdown()
+        except Exception:
+            pass
         job_mgr.close()
         board_mgr.close()
         if prev_term is not None:

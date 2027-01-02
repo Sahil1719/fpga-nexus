@@ -25,7 +25,9 @@ Active technical documentation for the FPGA Nexus platform (current reference co
 | [M23_MDP01_SPI_FLASH_HARDWARE_REPORT.md](M23_MDP01_SPI_FLASH_HARDWARE_REPORT.md) | M23: manual MDP-01 `U37` M25P80 SPI Flash test, full 1 MiB readback, and cold-boot persistence |
 | [M23_ICE40_SPI_FLASH_ADAPTER_DESIGN.md](M23_ICE40_SPI_FLASH_ADAPTER_DESIGN.md) | M23: proposed (unimplemented) `Ice40SpiFlashAdapter` design |
 | [M24_UNIVERSAL_BOARD_CLEANUP_ARCHITECTURE.md](M24_UNIVERSAL_BOARD_CLEANUP_ARCHITECTURE.md) | M24: platform-wide automatic board cleanup policy & golden baseline rules |
-| [M24_PHASE2_CLEANUP_LIFECYCLE_PLAN.md](M24_PHASE2_CLEANUP_LIFECYCLE_PLAN.md) | M24 Phase 2: finalized lifecycle plan (P2.1 committed at `468f8af`; **P2.2 release/expiry & P2.3 startup reconciliation NOT IMPLEMENTED**) |
+| [M24_PHASE2_CLEANUP_LIFECYCLE_PLAN.md](M24_PHASE2_CLEANUP_LIFECYCLE_PLAN.md) | M24 Phase 2: finalized lifecycle plan (P2.1 `468f8af`, P2.2 `7509ccd`, P2.3a `59ce6ca` committed; P2.3b uncommitted pending review) |
+| [M24_P23A_STARTUP_RECOVERY.md](M24_P23A_STARTUP_RECOVERY.md) | M24 P2.3a: central server startup recovery, `503 startup_reconciling` gate, Option B `recovery_blocked`, and F1–F10 hardening (`59ce6ca`) |
+| [M24_P23B_CONTINUITY_MIRROR.md](M24_P23B_CONTINUITY_MIRROR.md) | M24 P2.3b: gateway durable continuity mirror, passive recovery, dirty-before-mutate, protocol-v2 5-check reconciliation, and Step 5 audit (uncommitted) |
 
 ## Guides, Security & Operations
 

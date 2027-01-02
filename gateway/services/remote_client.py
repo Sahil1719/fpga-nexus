@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Set
 from urllib.parse import urlparse
@@ -37,7 +38,7 @@ from common.jobs import JobType, build_idempotency_key
 from common.security import is_loopback_host, redact_secret
 from common.ws import WebSocketError, connect_ws
 from gateway.config import GatewayConfig
-from gateway.services.board_manager import BoardManager
+from gateway.services.board_manager import BoardManager, BoardStateError
 from gateway.services.cleanup import (
     CleanupDispatcher,
     CleanupRequest,
@@ -52,9 +53,35 @@ from gateway.services.job_manager import (
 )
 from gateway.services.programmer import NON_FAULT_ERROR_CODES
 
+PROTOCOL_VERSION = 2
+MAX_CONTINUITY_ENTRIES = 256
 SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SAFE_BOARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SAFE_BOOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 SAFE_DOWNLOAD_PATH_RE = re.compile(r"^/api/v1/gateway/jobs/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/bitstream$")
+
+
+def _validate_raw_boot_id(raw: object) -> str:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or raw != raw.strip()
+        or CTRL_CHARS_RE.search(raw)
+        or not SAFE_BOOT_ID_RE.match(raw)
+    ):
+        raise ValueError("Invalid gateway_boot_id format")
+    return raw
+
+
+def _valid_raw_str(raw: object, max_len: int = 256) -> bool:
+    return (
+        isinstance(raw, str)
+        and bool(raw)
+        and len(raw) <= max_len
+        and raw == raw.strip()
+        and not CTRL_CHARS_RE.search(raw)
+    )
 
 
 def _http_base_from_ws(ws_url: str) -> str:
@@ -102,10 +129,20 @@ class GatewayRemoteClient:
         self.reconnect_initial = reconnect_initial
         self.reconnect_max = reconnect_max
         # Ephemeral per-process boot ID: survives central-server restarts, changes on gateway restart.
-        self.gateway_boot_id = (gateway_boot_id or uuid.uuid4().hex)[:64]
+        self.gateway_boot_id = (
+            _validate_raw_boot_id(gateway_boot_id)
+            if gateway_boot_id is not None
+            else uuid.uuid4().hex
+        )
+        self.gateway_started_at = datetime.now(timezone.utc).isoformat()
+        self.register_ack_timeout = 10.0
         self.cleanup_dispatcher = cleanup_dispatcher if cleanup_dispatcher is not None else CleanupDispatcher()
         self.baseline_registry = baseline_registry if baseline_registry is not None else load_baseline_registry()
         self._job_meta_map: Dict[str, Dict[str, Optional[str]]] = {}
+        self._state_lock = threading.Lock()
+        self._registered = False
+        self._recovery_mode = True
+        self._post_recovery_scan_pending = False
 
         self.ssl_context: Optional[ssl.SSLContext] = None
         if server_ws_url.startswith("wss://") or ca_cert is not None:
@@ -449,6 +486,125 @@ class GatewayRemoteClient:
         if ev is not None:
             ev.set()
 
+    def _is_registered(self) -> bool:
+        with self._state_lock:
+            return self._registered
+
+    def _is_in_recovery(self) -> bool:
+        with self._state_lock:
+            return self._recovery_mode
+
+    def _is_passive_for_board(self, board_id: str) -> bool:
+        """Keep all boards passive during recovery; keep MDP-01 passive permanently."""
+        if self._is_in_recovery():
+            return True
+        bid_l = str(board_id or "").strip().lower()
+        if bid_l == "mdp-01":
+            return True
+        get_inst = getattr(self.board_manager, "get_instance", None)
+        inst = get_inst(board_id) if callable(get_inst) else None
+        if inst is not None and getattr(getattr(inst, "profile", None), "transport", None) == "usb_spi":
+            if not getattr(inst, "enabled", True) or not getattr(inst, "programming_enabled", True):
+                return True
+        return False
+
+    def _collect_bounded_continuity(self) -> Dict[str, Dict[str, object]]:
+        get_cont = getattr(self.board_manager, "get_continuity_snapshot", None)
+        if not callable(get_cont):
+            return {}
+        try:
+            raw = get_cont()
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: Dict[str, Dict[str, object]] = {}
+        for bid, snap in sorted(raw.items())[:MAX_CONTINUITY_ENTRIES]:
+            if _valid_raw_str(bid, 64) and isinstance(snap, dict):
+                out[bid] = dict(snap)
+        return out
+
+    def _validate_registered_response(self, msg: object) -> Optional[bool]:
+        """Strictly validate ``registered`` response; return ``server_reconciling`` or ``None``."""
+        if not isinstance(msg, dict) or msg.get("type") != "registered":
+            return None
+        if msg.get("ok") is not True:
+            return None
+        pv = msg.get("protocol_version")
+        if not isinstance(pv, int) or isinstance(pv, bool) or pv != PROTOCOL_VERSION:
+            return None
+        if msg.get("gateway_id") != self.gateway_id:
+            return None
+        got_boot = msg.get("gateway_boot_id")
+        if not isinstance(got_boot, str) or got_boot != self.gateway_boot_id:
+            return None
+        srv_rec = msg.get("server_reconciling")
+        if not isinstance(srv_rec, bool):
+            return None
+        return srv_rec
+
+    def _apply_board_reconcile_results(self, raw_results: object) -> None:
+        if not isinstance(raw_results, dict):
+            return
+        for bid, entry in raw_results.items():
+            if not _valid_raw_str(bid, 64):
+                continue
+            outcome = entry.get("outcome") if isinstance(entry, dict) else entry
+            if outcome == "preserved_clean":
+                continue
+            try:
+                self.board_manager.mark_board_dirty_local(
+                    bid,
+                    mirror_boot_id=self.gateway_boot_id,
+                    reason="server_reconcile_not_preserved",
+                )
+            except Exception:
+                # Never overwrite a locally locked/busy board or tear down WS loop.
+                pass
+
+    def _handle_job_result_ack(self, msg: Dict[str, object]) -> bool:
+        """Validate ``job_result_ack`` strictly against stored job metadata (no legacy fallback)."""
+        ack_jid = msg.get("job_id")
+        ack_key = msg.get("idempotency_key")
+        ack_status = msg.get("status")
+        raw_cyc = msg.get("cleanup_cycle_id")
+        if not _valid_raw_str(ack_jid, 64) or not SAFE_JOB_ID_RE.match(ack_jid):
+            return False
+        if not _valid_raw_str(ack_key, 256) or not _valid_raw_str(ack_status, 32):
+            return False
+        ack_cycle: Optional[str] = None
+        if raw_cyc is not None:
+            if not _valid_raw_str(raw_cyc, 128):
+                return False
+            ack_cycle = raw_cyc
+        acked = self.job_manager.mark_result_acked(
+            ack_jid,
+            idempotency_key=ack_key,
+            cleanup_cycle_id=ack_cycle,
+            status=ack_status,
+            require_match=True,
+        )
+        if not acked:
+            return False
+        if ack_status == "cleaned":
+            try:
+                jrow = self.job_manager.get_job(ack_jid)
+            except JobNotFoundError:
+                return False
+            if (
+                str(jrow.get("job_type") or "") == JobType.CLEANUP.value
+                and jrow.get("cleanup_cycle_id")
+                and jrow.get("gateway_boot_id")
+            ):
+                self.board_manager.confirm_clean_mirror_by_server(
+                    str(jrow["board_id"]),
+                    cleanup_job_id=ack_jid,
+                    cleanup_cycle_id=str(jrow["cleanup_cycle_id"]),
+                    gateway_boot_id=str(jrow["gateway_boot_id"]),
+                    status="cleaned",
+                )
+        return True
+
     def _run_cleanup_job(self, job_row: Dict[str, object]) -> None:
         jid = str(job_row["job_id"])
         bid = str(job_row["board_id"])
@@ -457,17 +613,6 @@ class GatewayRemoteClient:
         meta = job_row.get("metadata") if isinstance(job_row.get("metadata"), dict) else {}
         baseline_id = str(meta.get("baseline_id") or "")
         spec = self.baseline_registry.get(baseline_id)
-        self.job_manager.update_cleanup_job_status(jid, "cleaning", "Running cleanup adapter")
-        self._enqueue({
-            "type": "job_update",
-            "job_id": jid,
-            "board_id": bid,
-            "job_type": JobType.CLEANUP.value,
-            "idempotency_key": ikey,
-            "cleanup_cycle_id": cid,
-            "status": "cleaning",
-            "note": "Running cleanup adapter",
-        })
         if spec is None:
             result_dict: Dict[str, object] = {
                 "job_id": jid,
@@ -475,33 +620,112 @@ class GatewayRemoteClient:
                 "job_type": JobType.CLEANUP.value,
                 "idempotency_key": ikey,
                 "cleanup_cycle_id": cid,
+                "gateway_boot_id": self.gateway_boot_id,
                 "status": CleanupStatus.QUARANTINED.value,
                 "dirty_flag_cleared": False,
                 "quarantine_required": True,
                 "error": {"code": "baseline_not_found", "message": f"Unknown baseline '{baseline_id}'"},
             }
         else:
-            candidates = meta.get("candidate_devices") if isinstance(meta.get("candidate_devices"), list) else []
-            req = CleanupRequest(
-                board_id=bid,
-                baseline_id=baseline_id,
-                trigger=CleanupTrigger.USER_RELEASE,
-                job_id=jid,
-                requested_by="remote-server",
-                ftdi_serial=str(meta.get("ftdi_serial")) if meta.get("ftdi_serial") else None,
-                usb_path=str(meta.get("usb_path")) if meta.get("usb_path") else None,
-                busdev_num=str(meta.get("busdev_num")) if meta.get("busdev_num") else None,
-            )
-            cres = self.cleanup_dispatcher.dispatch(
-                req,
-                spec,
-                candidate_devices=candidates,
-                slot_ftdi_serial=str(meta.get("slot_ftdi_serial")) if meta.get("slot_ftdi_serial") else None,
-            )
-            result_dict = cres.to_dict()
-            result_dict["job_type"] = JobType.CLEANUP.value
-            result_dict["idempotency_key"] = ikey
-            result_dict["cleanup_cycle_id"] = cid
+            # Never trust server-supplied candidate_devices; use read-only local USB discovery.
+            get_local_devs = getattr(self.board_manager, "list_local_usb_devices", None)
+            candidates = get_local_devs(bid, passive_only=True) if callable(get_local_devs) else []
+            get_inst = getattr(self.board_manager, "get_instance", None)
+            inst = get_inst(bid) if callable(get_inst) else None
+            srv_ser = meta.get("ftdi_serial")
+            srv_path = meta.get("usb_path")
+            srv_busdev = meta.get("busdev_num")
+            raw_local_ser = getattr(inst, "ftdi_serial", None) if inst is not None else None
+            raw_local_path = getattr(inst, "usb_path", None) if inst is not None else None
+            sel_err: Optional[str] = None
+            if srv_ser is not None and not _valid_raw_str(srv_ser, 128):
+                sel_err = "Malformed server ftdi_serial selector"
+            elif srv_path is not None and not _valid_raw_str(srv_path, 256):
+                sel_err = "Malformed server usb_path selector"
+            elif srv_busdev is not None and not _valid_raw_str(srv_busdev, 32):
+                sel_err = "Malformed server busdev_num selector"
+            elif raw_local_ser is not None and not _valid_raw_str(raw_local_ser, 128):
+                sel_err = "Malformed local pinned ftdi_serial selector"
+            elif raw_local_path is not None and not _valid_raw_str(raw_local_path, 256):
+                sel_err = "Malformed local pinned usb_path selector"
+            if sel_err is not None:
+                result_dict = {
+                    "job_id": jid,
+                    "board_id": bid,
+                    "baseline_id": baseline_id,
+                    "cleanup_strategy": spec.cleanup_strategy.value,
+                    "job_type": JobType.CLEANUP.value,
+                    "idempotency_key": ikey,
+                    "cleanup_cycle_id": cid,
+                    "gateway_boot_id": self.gateway_boot_id,
+                    "status": CleanupStatus.QUARANTINED.value,
+                    "dirty_flag_cleared": False,
+                    "quarantine_required": True,
+                    "verification": None,
+                    "board_identity": {"ftdi_serial": None, "usb_path": None, "busdev_num": None},
+                    "error": {"code": "invalid_usb_selector", "message": sel_err},
+                }
+            else:
+                local_slot_serial: Optional[str] = raw_local_ser
+                local_usb_path: Optional[str] = raw_local_path
+                # Prefer valid selectors from the authenticated server; otherwise fall back to
+                # locally pinned BoardInstance identity (FTDI serial primary, USB path fallback).
+                if srv_ser is not None or srv_path is not None:
+                    eff_serial: Optional[str] = srv_ser
+                    eff_usb_path: Optional[str] = srv_path
+                elif local_slot_serial is not None:
+                    eff_serial = local_slot_serial
+                    eff_usb_path = None
+                elif local_usb_path is not None:
+                    eff_serial = None
+                    eff_usb_path = local_usb_path
+                else:
+                    eff_serial = None
+                    eff_usb_path = None
+                req = CleanupRequest(
+                    board_id=bid,
+                    baseline_id=baseline_id,
+                    trigger=CleanupTrigger.USER_RELEASE,
+                    job_id=jid,
+                    requested_by="remote-server",
+                    ftdi_serial=eff_serial,
+                    usb_path=eff_usb_path,
+                    busdev_num=srv_busdev,
+                )
+
+                def _before_cleanup_mutate(_resolved_dev: Mapping[str, object]) -> None:
+                    self.board_manager.mark_board_dirty_local(
+                        bid,
+                        job_id=jid,
+                        cleanup_state="cleaning",
+                        cleanup_cycle_id=cid,
+                        mirror_boot_id=self.gateway_boot_id,
+                        reason="pre_cleanup_mutation",
+                    )
+                    self.job_manager.update_cleanup_job_status(jid, "cleaning", "Running cleanup adapter")
+                    self._enqueue({
+                        "type": "job_update",
+                        "job_id": jid,
+                        "board_id": bid,
+                        "job_type": JobType.CLEANUP.value,
+                        "idempotency_key": ikey,
+                        "cleanup_cycle_id": cid,
+                        "status": "cleaning",
+                        "note": "Running cleanup adapter",
+                    })
+
+                cres = self.cleanup_dispatcher.dispatch(
+                    req,
+                    spec,
+                    candidate_devices=candidates,
+                    slot_ftdi_serial=local_slot_serial,
+                    before_mutate_callback=_before_cleanup_mutate,
+                )
+                result_dict = cres.to_dict()
+                result_dict["job_type"] = JobType.CLEANUP.value
+                result_dict["idempotency_key"] = ikey
+                result_dict["cleanup_cycle_id"] = cid
+                result_dict["gateway_boot_id"] = self.gateway_boot_id
         if str(result_dict.get("status") or "").strip().lower() == CleanupStatus.CLEANED.value:
             self.job_manager.update_cleanup_job_status(jid, "verifying_clean", "Verifying cleanup evidence")
             self._enqueue({
@@ -514,8 +738,49 @@ class GatewayRemoteClient:
                 "status": "verifying_clean",
                 "note": "Verifying cleanup evidence",
             })
-        saved = self.job_manager.record_cleanup_result(jid, result_dict)
+        saved = self.job_manager.record_cleanup_result(
+            jid,
+            result_dict,
+            expected_idempotency_key=ikey,
+            expected_board_id=bid,
+            expected_cleanup_cycle_id=cid,
+            expected_gateway_boot_id=self.gateway_boot_id,
+            require_metadata=True,
+        )
         out_res = dict(saved.get("result") or result_dict)
+        saved_status = str(saved.get("status") or out_res.get("status") or "failed").strip().lower()
+        ver = out_res.get("verification") if isinstance(out_res.get("verification"), dict) else None
+        if saved_status == CleanupStatus.CLEANED.value and isinstance(ver, dict) and ver.get("verified") is True:
+            ident = out_res.get("board_identity") if isinstance(out_res.get("board_identity"), dict) else {}
+            try:
+                self.board_manager.record_verified_clean_mirror(
+                    bid,
+                    cleanup_job_id=jid,
+                    cleanup_cycle_id=cid,
+                    gateway_boot_id=self.gateway_boot_id,
+                    ftdi_serial=ident.get("ftdi_serial"),
+                    usb_path=ident.get("usb_path"),
+                    verified=True,
+                    cleaned_at=str(saved.get("finished_at")) if saved.get("finished_at") else None,
+                )
+            except Exception as exc:
+                out_res["status"] = CleanupStatus.FAILED.value
+                out_res["dirty_flag_cleared"] = False
+                out_res["quarantine_required"] = True
+                out_res["error"] = {"code": getattr(exc, "code", "mirror_write_failed"), "message": str(exc)[:300]}
+        elif saved_status == CleanupStatus.QUARANTINED.value or out_res.get("quarantine_required") is True:
+            if (out_res.get("error") or {}).get("code") != "dirty_state_persist_failed":
+                try:
+                    self.board_manager.mark_board_dirty_local(
+                        bid,
+                        job_id=jid,
+                        cleanup_state="quarantined",
+                        cleanup_cycle_id=cid,
+                        mirror_boot_id=self.gateway_boot_id,
+                        reason="cleanup_quarantined",
+                    )
+                except Exception:
+                    pass
         self._enqueue({
             "type": "job_result",
             "job_id": jid,
@@ -599,7 +864,20 @@ class GatewayRemoteClient:
                 result["error"] = {"code": "board_busy", "message": str(exc)}
                 return False
 
-            final_job = self.job_manager.process_next(board_id, on_status_update=on_status)
+            def _before_program_mutate() -> None:
+                self.board_manager.mark_board_dirty_local(
+                    board_id,
+                    job_id=started_jid,
+                    cleanup_state="unknown_dirty",
+                    mirror_boot_id=self.gateway_boot_id,
+                    reason="pre_program_mutation",
+                )
+
+            final_job = self.job_manager.process_next(
+                board_id,
+                on_status_update=on_status,
+                before_mutate_callback=_before_program_mutate,
+            )
             if final_job is None:
                 # Cancelled right between peek and claim — release busy flag cleanly (no fault).
                 result = {
@@ -676,6 +954,10 @@ class GatewayRemoteClient:
 
     def _exec_loop(self, board_id: str, wake: threading.Event) -> None:
         while not self._stop.is_set():
+            if not self._is_registered() or self._is_in_recovery():
+                wake.wait(timeout=0.2)
+                wake.clear()
+                continue
             ran = self._run_one_queued(board_id)
             if not ran:
                 wake.wait(timeout=0.5)
@@ -690,6 +972,18 @@ class GatewayRemoteClient:
         idem_key = str(msg.get("idempotency_key") or "").strip() or build_idempotency_key(
             JobType.PROGRAM.value, board_id, job_id=job_id
         )
+        if not self._is_registered() or self._is_in_recovery():
+            self._enqueue({
+                "type": "job_ack",
+                "job_id": job_id,
+                "idempotency_key": idem_key,
+                "board_id": board_id,
+                "gateway_boot_id": self.gateway_boot_id,
+                "accepted": False,
+                "duplicate": False,
+                "error": {"code": "server_reconciling", "message": "Refusing job execution during recovery"},
+            })
+            return
         # Durable SQLite ACK & dedup BEFORE queueing intake/execution.
         try:
             ack = self.job_manager.record_remote_ack(
@@ -776,14 +1070,25 @@ class GatewayRemoteClient:
                 cleanup_cycle_id=cycle_id or None,
             )
             return
+        if not self._is_registered() or self._is_in_recovery():
+            self._enqueue({
+                "type": "job_ack",
+                "job_id": job_id,
+                "idempotency_key": idem_key,
+                "board_id": board_id,
+                "cleanup_cycle_id": cycle_id,
+                "gateway_boot_id": self.gateway_boot_id,
+                "accepted": False,
+                "duplicate": False,
+                "error": {"code": "server_reconciling", "message": "Refusing cleanup execution during recovery"},
+            })
+            return
         meta = {
             "baseline_id": str(msg.get("baseline_id") or ""),
             "cleanup_strategy": str(msg.get("cleanup_strategy") or ""),
             "ftdi_serial": msg.get("ftdi_serial"),
             "usb_path": msg.get("usb_path"),
             "busdev_num": msg.get("busdev_num"),
-            "slot_ftdi_serial": msg.get("slot_ftdi_serial"),
-            "candidate_devices": msg.get("candidate_devices") if isinstance(msg.get("candidate_devices"), list) else [],
         }
         try:
             ack = self.job_manager.record_remote_ack(
@@ -879,6 +1184,9 @@ class GatewayRemoteClient:
                 "cancelled",
                 "Job cancelled before execution",
                 status="cancelled",
+                job_type=str(job.get("job_type") or JobType.PROGRAM.value),
+                idempotency_key=str(job.get("idempotency_key") or "") or None,
+                cleanup_cycle_id=str(job.get("cleanup_cycle_id") or "") or None,
             )
         except JobNotFoundError:
             # May still be downloading or waiting in intake queue; _cancelled_jobs handles it.
@@ -897,9 +1205,10 @@ class GatewayRemoteClient:
 
         def _do_scan() -> None:
             try:
+                passive = self._is_passive_for_board(board_id)
                 if self._should_discover_usb():
-                    self.board_manager.discover_usb_boards()
-                status = self.board_manager.refresh_hardware(board_id)
+                    self.board_manager.discover_usb_boards(passive_only=passive)
+                status = self.board_manager.refresh_hardware(board_id, passive_only=passive)
                 self._enqueue({"type": "board_status", "board": status})
                 has_reg = getattr(self.board_manager, "has_slot_registry", None)
                 get_unassigned = getattr(self.board_manager, "get_unassigned_devices", None)
@@ -919,13 +1228,14 @@ class GatewayRemoteClient:
             or (callable(has_reg) and has_reg())
         )
 
-    def _refresh_and_collect_boards(self) -> list:
+    def _refresh_and_collect_boards(self, *, passive_only: Optional[bool] = None) -> list:
         """Auto-discover USB-port boards (when unpinned) and re-probe idle boards."""
+        global_passive = self._is_in_recovery() if passive_only is None else (passive_only is not False)
         if self._should_discover_usb():
             acquired = self._scan_lock.acquire(blocking=False)
             if acquired:
                 try:
-                    self.board_manager.discover_usb_boards()
+                    self.board_manager.discover_usb_boards(passive_only=global_passive)
                 except Exception:
                     pass
                 finally:
@@ -943,7 +1253,8 @@ class GatewayRemoteClient:
                 refreshed.append(b)
                 continue
             try:
-                refreshed.append(self.board_manager.refresh_hardware(bid))
+                b_passive = global_passive or self._is_passive_for_board(bid)
+                refreshed.append(self.board_manager.refresh_hardware(bid, passive_only=b_passive))
             except Exception:
                 refreshed.append(b)
             finally:
@@ -958,7 +1269,7 @@ class GatewayRemoteClient:
             return
         try:
             res = apply_fn(raw_slots)
-            boards = self._refresh_and_collect_boards()
+            boards = self._refresh_and_collect_boards(passive_only=self._is_in_recovery())
             for b in boards:
                 self._enqueue({"type": "board_status", "board": b})
             get_unassigned = getattr(self.board_manager, "get_unassigned_devices", None)
@@ -972,6 +1283,11 @@ class GatewayRemoteClient:
         backoff = self.reconnect_initial
         while not self._stop.is_set():
             ws = None
+            with self._state_lock:
+                self._registered = False
+                self._recovery_mode = True
+                self._post_recovery_scan_pending = False
+            self.connected_event.clear()
             try:
                 ws = connect_ws(
                     self.server_ws_url,
@@ -979,11 +1295,10 @@ class GatewayRemoteClient:
                     ssl_context=self.ssl_context,
                     timeout=5.0,
                 )
-                self.connected_event.set()
-                self.connection_count += 1
-                backoff = self.reconnect_initial
 
-                boards = self._refresh_and_collect_boards()
+                # Every connection starts in passive-only recovery mode for all board families.
+                boards = self._refresh_and_collect_boards(passive_only=True)
+                board_continuity = self._collect_bounded_continuity()
                 get_unassigned = getattr(self.board_manager, "get_unassigned_devices", None)
                 last_unassigned = get_unassigned() if callable(get_unassigned) else []
                 active_for_rec = [
@@ -1017,6 +1332,8 @@ class GatewayRemoteClient:
                         "job_type": j.get("job_type", "program"),
                         "idempotency_key": j.get("idempotency_key"),
                         "cleanup_cycle_id": j.get("cleanup_cycle_id"),
+                        "status": j.get("status"),
+                        "gateway_boot_id": j.get("gateway_boot_id"),
                         "error_code": j.get("error_code"),
                     }
                     for j in self.job_manager.list_recovered_interrupted_jobs()
@@ -1024,14 +1341,26 @@ class GatewayRemoteClient:
                 ws.send_json(
                     {
                         "type": "register",
+                        "protocol_version": PROTOCOL_VERSION,
                         "gateway_id": self.gateway_id,
                         "gateway_boot_id": self.gateway_boot_id,
+                        "gateway_started_at": self.gateway_started_at,
                         "capabilities": {
                             "build_location": "host_pc_only",
                             "modes": ["sram"],
-                            "features": ["fifo_per_board", "job_cancel", "board_scan", "usb_selector", "slot_registry", "job_ack", "idempotency"],
+                            "features": [
+                                "fifo_per_board",
+                                "job_cancel",
+                                "board_scan",
+                                "usb_selector",
+                                "slot_registry",
+                                "job_ack",
+                                "idempotency",
+                                "continuity_mirror",
+                            ],
                         },
                         "boards": boards,
+                        "board_continuity": board_continuity,
                         "unassigned_devices": last_unassigned,
                         "active_jobs": active_for_rec,
                         "unacked_results": unacked_for_rec,
@@ -1039,12 +1368,55 @@ class GatewayRemoteClient:
                     }
                 )
 
+                # Strict handshake gate: wait for valid 'registered' ACK before marking connected.
+                srv_reconciling: Optional[bool] = None
+                reg_msg: Optional[Dict[str, object]] = None
+                reg_deadline = time.monotonic() + self.register_ack_timeout
+                while not self._stop.is_set() and time.monotonic() < reg_deadline:
+                    try:
+                        cand = ws.recv_json(timeout=0.1)
+                    except socket.timeout:
+                        continue
+                    if cand is None:
+                        break
+                    if isinstance(cand, dict) and cand.get("type") == "registered":
+                        srv_reconciling = self._validate_registered_response(cand)
+                        reg_msg = cand
+                        break
+                if srv_reconciling is None or reg_msg is None:
+                    raise WebSocketError("Registration handshake rejected, malformed, or timed out")
+
+                self._apply_board_reconcile_results(reg_msg.get("board_reconcile_results"))
+                with self._state_lock:
+                    self._registered = True
+                    self._recovery_mode = srv_reconciling
+                    self._post_recovery_scan_pending = not srv_reconciling
+                self.connected_event.set()
+                self.connection_count += 1
+                backoff = self.reconnect_initial
+
                 last_hb = time.monotonic()
                 while not self._stop.is_set():
+                    with self._state_lock:
+                        run_post_rec = (
+                            self._registered
+                            and (not self._recovery_mode)
+                            and self._post_recovery_scan_pending
+                        )
+                        if run_post_rec:
+                            self._post_recovery_scan_pending = False
+                    if run_post_rec:
+                        for b in self._refresh_and_collect_boards(passive_only=False):
+                            ws.send_json({"type": "board_status", "board": b})
+                        if callable(get_unassigned):
+                            cur_unassigned = get_unassigned()
+                            if cur_unassigned != last_unassigned:
+                                last_unassigned = cur_unassigned
+                                ws.send_json({"type": "unassigned_devices", "devices": cur_unassigned})
                     self._drain_outbox(ws)
                     if time.monotonic() - last_hb >= self.heartbeat_interval:
                         ws.send_json({"type": "heartbeat"})
-                        for b in self._refresh_and_collect_boards():
+                        for b in self._refresh_and_collect_boards(passive_only=self._is_in_recovery()):
                             ws.send_json({"type": "board_status", "board": b})
                         if callable(get_unassigned):
                             cur_unassigned = get_unassigned()
@@ -1060,14 +1432,21 @@ class GatewayRemoteClient:
                     if msg is None:
                         break
                     mtype = msg.get("type")
-                    if mtype == "job_assign":
+                    if mtype == "heartbeat_ack":
+                        ack_rec = msg.get("server_reconciling")
+                        if isinstance(ack_rec, bool):
+                            with self._state_lock:
+                                if ack_rec:
+                                    self._recovery_mode = True
+                                elif self._recovery_mode:
+                                    self._recovery_mode = False
+                                    self._post_recovery_scan_pending = True
+                    elif mtype == "job_assign":
                         self._handle_job_assign(msg)
                     elif mtype == "cleanup_assign":
                         self._handle_cleanup_assign(msg)
                     elif mtype == "job_result_ack":
-                        ack_jid = str(msg.get("job_id") or "").strip()
-                        if SAFE_JOB_ID_RE.match(ack_jid):
-                            self.job_manager.mark_result_acked(ack_jid)
+                        self._handle_job_result_ack(msg)
                     elif mtype == "job_cancel":
                         self._handle_job_cancel(msg)
                     elif mtype == "board_scan":
@@ -1077,6 +1456,10 @@ class GatewayRemoteClient:
             except (WebSocketError, OSError, urllib.error.URLError):
                 self.connected_event.clear()
             finally:
+                with self._state_lock:
+                    self._registered = False
+                    self._recovery_mode = True
+                    self._post_recovery_scan_pending = False
                 self.connected_event.clear()
                 if ws is not None:
                     ws.close()

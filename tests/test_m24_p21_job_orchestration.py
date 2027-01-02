@@ -174,8 +174,9 @@ class TestM24P21JobOrchestration(unittest.TestCase):
         boot_id: str = "boot-1",
         dispatcher: Optional[CleanupDispatcher] = None,
         registry: Optional[Mapping[str, GoldenBaselineSpec]] = None,
+        complete_v2_handshake: bool = False,
     ) -> GatewayRemoteClient:
-        return GatewayRemoteClient(
+        client = GatewayRemoteClient(
             server_ws_url="ws://127.0.0.1:1/ws/gateway",
             gateway_id="gw-1",
             gateway_token="tok-dummy",
@@ -185,7 +186,54 @@ class TestM24P21JobOrchestration(unittest.TestCase):
             cleanup_dispatcher=dispatcher,
             baseline_registry=registry,
             gateway_boot_id=boot_id,
+            heartbeat_interval=60.0,
         )
+        if complete_v2_handshake:
+            import socket as _sock
+            from unittest import mock as _mock
+            from gateway.services import remote_client as _rc_mod
+
+            class _HandshakerWS:
+                def __init__(self) -> None:
+                    self._q: "queue.Queue[Optional[dict]]" = queue.Queue()
+                    self.sent: List[dict] = []
+
+                def send_json(self, p: dict) -> None:
+                    self.sent.append(p)
+                    if p.get("type") == "register":
+                        self._q.put({
+                            "type": "registered",
+                            "ok": True,
+                            "protocol_version": 2,
+                            "gateway_id": "gw-1",
+                            "gateway_boot_id": boot_id,
+                            "server_reconciling": False,
+                            "board_reconcile_results": {},
+                        })
+
+                def recv_json(self, timeout: float = 0.1):
+                    try:
+                        return self._q.get(timeout=timeout)
+                    except queue.Empty as exc:
+                        raise _sock.timeout() from exc
+
+                def close(self) -> None:
+                    pass
+
+            fake_ws = _HandshakerWS()
+            with _mock.patch.object(_rc_mod, "connect_ws", return_value=fake_ws):
+                client.start()
+                self.assertTrue(client.connected_event.wait(timeout=2.0))
+                # Stop background WS loop cleanly? Keep _registered=True/_recovery_mode=False for direct handler calls.
+                fake_ws._q.put(None)
+                client.stop(timeout=2.0)
+            # Reset _stop so callers that exercise the real per-board FIFO workers after
+            # the simulated handshake do not see an immediately exiting _exec_loop.
+            client._stop.clear()
+            with client._state_lock:
+                client._registered = True
+                client._recovery_mode = False
+        return client
 
     def test_defaults_and_state_machine_tables(self) -> None:
         s = self.store.get_platform_settings()
@@ -293,8 +341,8 @@ class TestM24P21JobOrchestration(unittest.TestCase):
         msgs = _drain_outbox(self.outbox)
         self.assertEqual(len(msgs), 1)
 
-        # Gateway suppresses duplicate job_assign using durable SQLite idempotency_key.
-        client = self._make_remote_client()
+        # Gateway suppresses duplicate job_assign using durable SQLite idempotency_key (after valid v2 handshake).
+        client = self._make_remote_client(complete_v2_handshake=True)
         client._handle_job_assign(msgs[0])
         client._handle_job_assign(msgs[0])
         gw_msgs = _drain_outbox(client._outbox)
@@ -524,7 +572,7 @@ class TestM24P21JobOrchestration(unittest.TestCase):
 
     def test_gateway_cleanup_assign_stub_and_dedup(self) -> None:
         # Default production stub dispatcher never executes hardware and returns not_supported.
-        client = self._make_remote_client(boot_id="boot-clean")
+        client = self._make_remote_client(boot_id="boot-clean", complete_v2_handshake=True)
         msg = {
             "type": "cleanup_assign",
             "job_id": "c-stub-1",
@@ -553,9 +601,9 @@ class TestM24P21JobOrchestration(unittest.TestCase):
         self.assertIn(len(res), (1, 2))
         self.assertEqual(res[0]["result"]["status"], "not_supported")
         self.assertFalse(res[0]["result"]["dirty_flag_cleared"])
-        # Verify verifying_clean was NOT emitted for not_supported and cleanup ran strictly ONCE.
+        # Decision 2: pre-mutation auto_cleanup_disabled emits neither 'cleaning' nor 'verifying_clean'.
         updates = [m["status"] for m in emitted if m["type"] == "job_update"]
-        self.assertEqual(updates, ["cleaning"])
+        self.assertEqual(updates, [])
         # Once result_acked=1, a further duplicate assign emits duplicate ACK and zero extra job_result.
         client.job_manager.mark_result_acked("c-stub-1")
         client._handle_cleanup_assign(msg)

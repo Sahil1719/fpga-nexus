@@ -543,13 +543,74 @@ def probe_shrike_micropython(
     }
 
 
+def _has_passive_usb_identity(usb_dev: object) -> bool:
+    """Require FTDI serial (primary) or usb_path (fallback); fail closed if both absent."""
+    if not isinstance(usb_dev, dict):
+        return False
+    ser = str(usb_dev.get("ftdi_serial") or "").strip()
+    upath = str(usb_dev.get("usb_path") or "").strip()
+    return bool(ser or upath)
+
+
+def _passive_scan_response(
+    *,
+    usb: Dict[str, object],
+    target_devs: List[Dict[str, object]],
+    label: str,
+    transport_note: str,
+    warnings: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """Build a fail-closed passive discovery response with zero active JTAG/CDC/SPI probing."""
+    usb_err = str(usb.get("error") or "").strip() if not usb.get("detected") else ""
+    if not usb.get("detected"):
+        passive_ok = False
+        err: Optional[str] = usb_err or f"No USB device matching '{label}' detected during passive scan"
+    elif len(target_devs) > 1:
+        passive_ok = False
+        err = f"Ambiguous passive USB scan matched {len(target_devs)} devices for '{label}'"
+    elif len(target_devs) == 0:
+        passive_ok = False
+        err = f"No USB device matching profile '{label}' detected during passive scan"
+    elif not _has_passive_usb_identity(target_devs[0]):
+        passive_ok = False
+        err = f"Missing passive USB identity (no ftdi_serial or usb_path) for '{label}'"
+    else:
+        passive_ok = True
+        err = None
+    out: Dict[str, object] = {
+        "application": "FPGA Nexus Gateway Agent",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "gateway_status": "online",
+        "scan_mode": "passive",
+        "passive_usb_verified": passive_ok,
+        "usb": usb,
+        "jtag": {
+            "detected": False,
+            "manufacturer": None,
+            "family": None,
+            "fpga_model": None,
+            "idcode": None,
+            "irlength": None,
+            "jtag_chain": [],
+            "raw_output": transport_note,
+            "error": err,
+        },
+        "hardware_status": "not_ready",
+    }
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
 def scan_hardware(
     *,
     busdev_num: Optional[str] = None,
     ftdi_serial: Optional[str] = None,
     usb_path: Optional[str] = None,
     profile=None,
+    passive_only: bool = False,
 ) -> Dict[str, object]:
+    is_passive = passive_only is not False
     if profile is not None and getattr(profile, "transport", "usb_jtag") == "usb_cdc":
         usb = detect_usb_serial(
             usb_vid=getattr(profile, "usb_vid", None),
@@ -560,6 +621,13 @@ def scan_hardware(
         )
         devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
         target_devs = [d for d in devs if device_matches_profile(d, profile)]
+        if is_passive:
+            return _passive_scan_response(
+                usb=usb,
+                target_devs=target_devs,
+                label=str(getattr(profile, "board_id", "usb_cdc")),
+                transport_note="Passive USB-CDC discovery only; mpremote probe skipped during recovery.",
+            )
         if len(target_devs) == 1 and target_devs[0].get("serial_port"):
             jtag = probe_shrike_micropython(
                 str(target_devs[0]["serial_port"]),
@@ -599,6 +667,13 @@ def scan_hardware(
         usb = detect_usb(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
         devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
         target_devs = [d for d in devs if device_matches_profile(d, profile)]
+        if is_passive:
+            return _passive_scan_response(
+                usb=usb,
+                target_devs=target_devs,
+                label=str(getattr(profile, "board_id", "usb_spi")),
+                transport_note="Passive USB-SPI discovery only; iceprog/SPI probing skipped during recovery.",
+            )
         iceprog_bin = find_iceprog_executable(getattr(profile, "programmer_executable", None))
         if len(target_devs) == 1 and iceprog_bin:
             jtag = {
@@ -661,6 +736,20 @@ def scan_hardware(
         if profile is not None
         else devs
     )
+    warnings: List[str] = []
+    if any(isinstance(d, dict) and d.get("shared_factory_serial") for d in devs):
+        warnings.append(
+            f"FTDI serial '{SHARED_TUL_FACTORY_SERIAL}' is a shared factory default; "
+            "pin multi-board setups by physical USB path (usb_path / --busdev-num)."
+        )
+    if is_passive:
+        return _passive_scan_response(
+            usb=usb,
+            target_devs=target_devs,
+            label=str(getattr(profile, "board_id", "usb_jtag")) if profile is not None else "usb_jtag",
+            transport_note="Passive USB-JTAG discovery only; openFPGALoader --detect skipped during recovery.",
+            warnings=warnings or None,
+        )
     jtag_busdev = busdev_num
     skip_jtag_reason: Optional[str] = None
     # Never fall back to an unscoped openFPGALoader --detect when a selector missed,
@@ -697,13 +786,6 @@ def scan_hardware(
             busdev_num=jtag_busdev,
             ftdi_serial=None if jtag_busdev else ftdi_serial,
             misc_devices=getattr(profile, "jtag_misc_devices", ()) if profile is not None else (),
-        )
-
-    warnings: List[str] = []
-    if any(isinstance(d, dict) and d.get("shared_factory_serial") for d in devs):
-        warnings.append(
-            f"FTDI serial '{SHARED_TUL_FACTORY_SERIAL}' is a shared factory default; "
-            "pin multi-board setups by physical USB path (usb_path / --busdev-num)."
         )
 
     out: Dict[str, object] = {

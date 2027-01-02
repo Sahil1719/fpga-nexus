@@ -41,7 +41,7 @@ from common.jobs import (
 from common.mdp_configs import list_mdp_configs
 from common.security import check_private_key_permissions
 from common.ws import WebSocketConnection, WebSocketError, compute_accept_key
-from server.db import CTRL_CHARS_RE, SAFE_BOOT_ID_RE, CentralStore, ServerStoreError
+from server.db import CTRL_CHARS_RE, SAFE_BOOT_ID_RE, SAFE_ID_RE, CentralStore, ServerStoreError
 
 SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SAFE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -369,6 +369,7 @@ class NexusServer(ThreadingHTTPServer):
                 cleanup_cycle_id=str(djob.get("cleanup_cycle_id") or "") or None,
             )
             if jt == JobType.CLEANUP.value:
+                selectors = self.store.get_registered_board_selectors(str(djob["board_id"]))
                 msg: Dict[str, object] = {
                     "type": "cleanup_assign",
                     "job_id": jid,
@@ -379,6 +380,10 @@ class NexusServer(ThreadingHTTPServer):
                     "baseline_id": djob.get("cleanup_baseline_id"),
                     "cleanup_strategy": djob.get("cleanup_strategy"),
                 }
+                if selectors.get("ftdi_serial"):
+                    msg["ftdi_serial"] = selectors["ftdi_serial"]
+                if selectors.get("usb_path"):
+                    msg["usb_path"] = selectors["usb_path"]
             else:
                 msg = {
                     "type": "job_assign",
@@ -1690,6 +1695,43 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         self.server.store.audit("gateway", gw_id, "register_rejected", "denied", details={"reason": "invalid_gateway_boot_id"})
                         ws.send_json({"type": "registered", "gateway_id": gw_id, "ok": False, "error": "invalid_gateway_boot_id"})
                         continue
+                    # M24 P2.3b: validate protocol_version, gateway_started_at, and bounded board_continuity.
+                    raw_caps = msg.get("capabilities")
+                    cap_feats = raw_caps.get("features") if isinstance(raw_caps, dict) else None
+                    claims_cont = isinstance(cap_feats, list) and any(isinstance(x, str) and x == "continuity_mirror" for x in cap_feats)
+                    raw_pv = msg.get("protocol_version")
+                    if raw_pv is not None or claims_cont:
+                        if not isinstance(raw_pv, int) or isinstance(raw_pv, bool) or raw_pv != 2:
+                            self.server.store.audit("gateway", gw_id, "register_rejected", "denied", details={"reason": "unsupported_protocol_version"})
+                            ws.send_json({"type": "registered", "gateway_id": gw_id, "ok": False, "error": "unsupported_protocol_version"})
+                            continue
+                    safe_cont: Optional[Dict[str, object]] = None
+                    if claims_cont:
+                        raw_started = msg.get("gateway_started_at")
+                        started_ok = False
+                        if isinstance(raw_started, str) and raw_started and raw_started == raw_started.strip() and not CTRL_CHARS_RE.search(raw_started) and len(raw_started) <= 64:
+                            try:
+                                datetime.fromisoformat(raw_started)
+                                started_ok = True
+                            except ValueError:
+                                started_ok = False
+                        if not started_ok:
+                            self.server.store.audit("gateway", gw_id, "register_rejected", "denied", details={"reason": "invalid_gateway_started_at"})
+                            ws.send_json({"type": "registered", "gateway_id": gw_id, "ok": False, "error": "invalid_gateway_started_at"})
+                            continue
+                        raw_cont = msg.get("board_continuity")
+                        if not isinstance(raw_cont, dict) or len(raw_cont) > 256:
+                            self.server.store.audit("gateway", gw_id, "register_rejected", "denied", details={"reason": "invalid_board_continuity"})
+                            ws.send_json({"type": "registered", "gateway_id": gw_id, "ok": False, "error": "invalid_board_continuity"})
+                            continue
+                        safe_cont = {}
+                        for c_bid, c_val in raw_cont.items():
+                            if not isinstance(c_bid, str) or not c_bid or c_bid != c_bid.strip() or CTRL_CHARS_RE.search(c_bid) or not SAFE_ID_RE.match(c_bid):
+                                continue
+                            if not isinstance(c_val, dict):
+                                safe_cont[c_bid] = {"mirror_valid": False}
+                            else:
+                                safe_cont[c_bid] = c_val
                     # F4: prevent silent boot_id replacement on the same active connection.
                     if ws_registered and gw_boot_id != ws_boot_id:
                         self.server.store.audit(
@@ -1716,16 +1758,14 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         ws_boot_id = gw_boot_id
                     with self.server._gw_lock:
                         self.server.gateway_boot_ids[gw_id] = gw_boot_id
+                    # Required ordering: 2. mark online -> 3. reconcile jobs -> 4. reconcile boards
+                    # -> 5. apply operational telemetry -> 6. settle gate -> 7. send registered.
                     self.server.store.mark_gateway_online(
                         gw_id,
-                        capabilities=msg.get("capabilities"),
+                        capabilities=raw_caps if isinstance(raw_caps, dict) else None,
                         gateway_boot_id=gw_boot_id,
                     )
-                    for b in msg.get("boards") or []:
-                        if isinstance(b, dict):
-                            self.server.store.upsert_board_status(gw_id, b)
-                    if "unassigned_devices" in msg:
-                        self.server.store.set_unassigned_devices(gw_id, msg.get("unassigned_devices"))
+                    raw_boards = [b for b in (msg.get("boards") or []) if isinstance(b, dict)]
                     reconcile = self.server.store.reconcile_gateway_jobs(
                         gw_id,
                         gateway_boot_id=gw_boot_id,
@@ -1733,18 +1773,31 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         unacked_results=msg.get("unacked_results") if isinstance(msg.get("unacked_results"), list) else [],
                         recovered_jobs=msg.get("recovered_jobs") if isinstance(msg.get("recovered_jobs"), list) else [],
                     )
-                    board_rec = self.server.store.reconcile_boards_for_gateway_p23a(gw_id)
+                    board_rec = self.server.store.reconcile_boards_for_gateway(
+                        gw_id,
+                        gateway_boot_id=gw_boot_id,
+                        reported_boards=raw_boards,
+                        board_continuity=safe_cont,
+                        job_reconcile=reconcile,
+                    )
+                    for b in raw_boards:
+                        self.server.store.upsert_board_status(gw_id, b)
+                    if "unassigned_devices" in msg:
+                        self.server.store.set_unassigned_devices(gw_id, msg.get("unassigned_devices"))
                     self.server.settle_reconciliation_if_ready()
                     ws.send_json(
                         {
                             "type": "registered",
+                            "ok": True,
+                            "protocol_version": 2,
                             "gateway_id": gw_id,
+                            "gateway_boot_id": gw_boot_id,
                             "server_reconciling": self.server.is_reconciling(),
                             "board_reconcile_results": board_rec["results"],
                         }
                     )
-                    for ack_jid in reconcile["ack_job_ids"]:
-                        ws.send_json({"type": "job_result_ack", "job_id": ack_jid})
+                    for ack_item in reconcile.get("ack_items", []):
+                        ws.send_json(ack_item)
                     # Sync authoritative slot registry (if any) back to gateway on connect.
                     slots_for_gw = self.server.store.export_slots_for_gateway(gw_id)
                     if slots_for_gw:
@@ -1782,7 +1835,13 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                 elif mtype == "heartbeat":
                     if ws_registered:
                         self.server.store.record_gateway_heartbeat(gw_id)
-                        ws.send_json({"type": "heartbeat_ack", "timestamp": datetime.now(timezone.utc).isoformat()})
+                        ws.send_json(
+                            {
+                                "type": "heartbeat_ack",
+                                "server_reconciling": self.server.is_reconciling(),
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
                     else:
                         # F3: do not mark gateway online before a valid register handshake completes.
                         ws.send_json(
@@ -1869,7 +1928,9 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         )
                         # F10: ACK ONLY when applied OR exact duplicate of an already-accepted terminal result with matching status & metadata.
                         if applied:
-                            ws.send_json({"type": "job_result_ack", "job_id": jid})
+                            ack_msg = self.server.store.get_job_ack_metadata(gw_id, jid)
+                            if ack_msg is not None:
+                                ws.send_json(ack_msg)
                             self.server.dispatch_pending_cleanups()
                         else:
                             is_term, meta_ok, stored_st = self.server.store.job_terminal_status_and_metadata(
@@ -1881,7 +1942,9 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                                 expected_job_type=got_jt,
                             )
                             if is_term and meta_ok and stored_st == safe_status:
-                                ws.send_json({"type": "job_result_ack", "job_id": jid})
+                                ack_msg = self.server.store.get_job_ack_metadata(gw_id, jid)
+                                if ack_msg is not None:
+                                    ws.send_json(ack_msg)
                 # Unknown message types are safely ignored (never shell-executed).
         except (WebSocketError, OSError):
             pass

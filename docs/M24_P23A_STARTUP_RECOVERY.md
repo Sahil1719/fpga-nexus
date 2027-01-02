@@ -5,7 +5,7 @@
 
 > [!NOTE]
 > **Defaults unchanged:** `enforce_dirty_state=False`, `enforce_dirty_state_targets=[]`, and all `7/7` baselines in `common/baselines.py` remain `auto_cleanup_supported=False` and `physical_validation_status=pending`.
-> **Deferred to P2.3b:** Gateway-local `board_states` continuity mirror, passive `MDP-01` discovery during recovery, `interrupted` dedup in `recover_interrupted_jobs()`, and the 5-check clean-state preservation path.
+> **Superseded deferral note:** Gateway-local `board_states` continuity mirror, passive recovery discovery (all families; `MDP-01` permanently passive), `interrupted`/stale-queued recovery, and the 5-check clean-state preservation path are implemented in uncommitted P2.3b — see [M24_P23B_CONTINUITY_MIRROR.md](M24_P23B_CONTINUITY_MIRROR.md).
 > **Deferred to future milestone:** Manual quarantine resolution (Workflow A) and dual-control manual cleanup verification (Workflow B).
 
 ## Legacy vs Recovery-Blocked `UNKNOWN_DIRTY` (Option B)
