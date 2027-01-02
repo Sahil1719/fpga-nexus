@@ -14,7 +14,14 @@ from typing import Dict, List, Optional
 
 FTDI_VID = "0403"
 FTDI_PID = "6010"
+ALTERA_VID = "09fb"
+USB_BLASTER2_UNINIT_PID = "6810"
+USB_BLASTER2_INIT_PID = "6010"
+USB_BLASTER2_PIDS = frozenset({USB_BLASTER2_UNINIT_PID, USB_BLASTER2_INIT_PID})
+DE10_HPS_IDCODE = "0x4ba00477"
+DE10_FPGA_IDCODE = "0x02d020dd"
 SHARED_TUL_FACTORY_SERIAL = "1234-tul"
+SAFE_QUARTUS_CABLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-\[\]: ()]{0,95}$")
 DEFAULT_MPREMOTE_PATH = "/home/sahiln/opt/shrike/venv/bin/mpremote"
 DEFAULT_ICEPROG_PATH = "/home/sahiln/opt/ecp5/bin/iceprog"
 
@@ -110,6 +117,78 @@ def normalize_jtag_idcode(raw: Optional[str]) -> Optional[str]:
         return None
 
 
+def validate_quartus_cable(cable: Optional[str]) -> str:
+    """Validate an explicit USB-Blaster II cable selector for ``quartus_pgm -c``."""
+    if not isinstance(cable, str) or not cable.strip():
+        raise ValueError("DE10-Standard requires an explicit Quartus cable selector")
+    val = cable.strip()
+    if any(ch in val for ch in ("\x00", "\n", "\r", ";", "&", "|", "$", "`")):
+        raise ValueError(f"Disallowed characters in Quartus cable selector '{cable}'")
+    if not SAFE_QUARTUS_CABLE_RE.match(val):
+        raise ValueError(f"Invalid Quartus cable selector format '{cable}'")
+    # Reject bare ambiguous cable names when multiple identical DE10 boards may exist.
+    if val.lower() in ("de-soc", "usb-blasterii", "usb-blaster ii"):
+        raise ValueError(
+            f"Ambiguous cable selector '{val}'; include cable index or physical port (e.g. 'DE-SoC [1-8.1]' or '2')"
+        )
+    return val
+
+
+def detect_usb_blaster2(
+    *,
+    busdev_num: Optional[str] = None,
+    ftdi_serial: Optional[str] = None,
+    usb_path: Optional[str] = None,
+) -> Dict[str, object]:
+    """Read-only lsusb/udev discovery for Altera/Intel USB-Blaster II (09fb:6810 / 09fb:6010)."""
+    sel_busdev = validate_busdev_num(busdev_num)
+    sel_serial = validate_ftdi_serial(ftdi_serial)
+    sel_path = str(usb_path).strip() if usb_path else None
+    if not shutil.which("lsusb"):
+        return {"detected": False, "error": "lsusb is not installed", "devices": []}
+    result = run_command(["lsusb"])
+    devices: List[Dict[str, object]] = []
+    for line in result["stdout"].splitlines():
+        m = LSUSB_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        vid = m.group("vid").lower()
+        pid = m.group("pid").lower()
+        if vid != ALTERA_VID or pid not in USB_BLASTER2_PIDS:
+            continue
+        bus = m.group("bus").zfill(3)
+        dev = m.group("dev").zfill(3)
+        bd = f"{bus}:{dev}"
+        udev_props = _read_udev_usb_props(bus, dev)
+        serial_short = udev_props["ftdi_serial"]
+        if sel_busdev and bd != sel_busdev:
+            continue
+        if sel_serial and (not serial_short or serial_short != sel_serial):
+            continue
+        if sel_path and (not udev_props["usb_path"] or udev_props["usb_path"] != sel_path):
+            continue
+        devices.append({
+            "vendor_id": vid,
+            "product_id": pid,
+            "bus": bus,
+            "device": dev,
+            "busdev_num": bd,
+            "usb_path": udev_props["usb_path"],
+            "ftdi_serial": serial_short,
+            "vendor_string": udev_props["vendor_string"],
+            "model_string": udev_props["model_string"],
+            "blaster_initialized": pid == USB_BLASTER2_INIT_PID,
+            "description": line.strip(),
+        })
+    return {
+        "detected": bool(devices),
+        "devices": devices,
+        "selector": {"busdev_num": sel_busdev, "ftdi_serial": sel_serial, "usb_path": sel_path}
+        if (sel_busdev or sel_serial or sel_path)
+        else None,
+    }
+
+
 def device_matches_profile(usb_dev: Dict[str, object], profile) -> bool:
     """Match a detected USB dict against ``profile`` without relying on VID:PID alone.
 
@@ -126,7 +205,11 @@ def device_matches_profile(usb_dev: Dict[str, object], profile) -> bool:
         return False
     if str(usb_dev.get("vendor_id", "")).lower() != prof_vid:
         return False
-    if str(usb_dev.get("product_id", "")).lower() != prof_pid:
+    got_pid = str(usb_dev.get("product_id", "")).lower()
+    if getattr(profile, "transport", "") == "usb_blaster2":
+        if got_pid not in USB_BLASTER2_PIDS:
+            return False
+    elif got_pid != prof_pid:
         return False
 
     vendor_pat = getattr(profile, "usb_vendor_match", None)
@@ -663,6 +746,42 @@ def scan_hardware(
             "hardware_status": "ready" if usb["detected"] and len(target_devs) == 1 and jtag["detected"] else "not_ready",
         }
 
+    if profile is not None and getattr(profile, "transport", "usb_jtag") == "usb_blaster2":
+        usb = detect_usb_blaster2(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
+        devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
+        target_devs = [d for d in devs if device_matches_profile(d, profile)]
+        if is_passive:
+            return _passive_scan_response(
+                usb=usb,
+                target_devs=target_devs,
+                label=str(getattr(profile, "board_id", "usb_blaster2")),
+                transport_note="Passive USB-Blaster II discovery only; jtagconfig/quartus_pgm skipped during recovery.",
+            )
+        # Active USB-Blaster II JTAG probing remains disabled until physical DE10 validation.
+        jtag = {
+            "detected": False,
+            "manufacturer": "altera",
+            "family": getattr(profile, "family", "cyclonev"),
+            "fpga_model": None,
+            "idcode": None,
+            "irlength": None,
+            "jtag_chain": [],
+            "raw_output": "",
+            "error": (
+                f"Ambiguous USB-Blaster II scan matched {len(target_devs)} devices; pin by usb_path or serial"
+                if len(target_devs) > 1
+                else "DE10-Standard active jtagconfig/quartus_pgm probing pending physical validation"
+            ),
+        }
+        return {
+            "application": "FPGA Nexus Gateway Agent",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "gateway_status": "online",
+            "usb": usb,
+            "jtag": jtag,
+            "hardware_status": "not_ready",
+        }
+
     if profile is not None and getattr(profile, "transport", "usb_jtag") == "usb_spi":
         usb = detect_usb(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
         devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
@@ -727,6 +846,42 @@ def scan_hardware(
             "usb": usb,
             "jtag": jtag,
             "hardware_status": "ready" if usb["detected"] and len(target_devs) == 1 and jtag["detected"] else "not_ready",
+        }
+
+    if profile is not None and getattr(profile, "transport", "usb_jtag") == "usb_blaster2":
+        usb = detect_usb_blaster2(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
+        devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
+        target_devs = [d for d in devs if device_matches_profile(d, profile)]
+        if is_passive:
+            return _passive_scan_response(
+                usb=usb,
+                target_devs=target_devs,
+                label=str(getattr(profile, "board_id", "usb_blaster2")),
+                transport_note="Passive USB-Blaster II discovery only; jtagconfig/quartus_pgm skipped during recovery.",
+            )
+        # Active USB-Blaster II JTAG probing remains disabled until physical DE10 validation.
+        jtag = {
+            "detected": False,
+            "manufacturer": "altera",
+            "family": getattr(profile, "family", "cyclonev"),
+            "fpga_model": None,
+            "idcode": None,
+            "irlength": None,
+            "jtag_chain": [],
+            "raw_output": "",
+            "error": (
+                f"Ambiguous USB-Blaster II scan matched {len(target_devs)} devices; pin by usb_path or serial"
+                if len(target_devs) > 1
+                else "DE10-Standard active jtagconfig/quartus_pgm probing pending physical validation"
+            ),
+        }
+        return {
+            "application": "FPGA Nexus Gateway Agent",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "gateway_status": "online",
+            "usb": usb,
+            "jtag": jtag,
+            "hardware_status": "not_ready",
         }
 
     usb = detect_usb(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)

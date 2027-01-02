@@ -45,6 +45,10 @@ ECP5_IDCODE_TO_PART: Dict[int, str] = {
     0x81112043: "LFE5UM5G-45F",
     0x81113043: "LFE5UM5G-85F",
 }
+INTEL_SOF_MAGIC = b"SOF\x00"
+INTEL_MIN_SOF_BYTES = 64
+INTEL_MIN_RBF_BYTES = 1024
+INTEL_FORBIDDEN_FLASH_EXTENSIONS = frozenset({".pof", ".jic", ".ekp", ".jam", ".jbc"})
 DEFAULT_MAX_BITSTREAM_BYTES = 64 * 1024 * 1024  # 64 MiB generous upper bound
 DEFAULT_ALLOWED_EXTENSIONS = (".bit",)
 
@@ -967,11 +971,158 @@ def validate_ice40_bitstream_file(
     )
 
 
+def _extract_ascii_part_match(data: bytes, expected_part: str) -> Optional[str]:
+    """Scan a binary header slice for a Cyclone V part string (e.g. '5CSXFC6D6')."""
+    head = data[:65536].upper()
+    exp_u = expected_part.strip().upper()
+    exp_short = exp_u.split("F")[0] + "F" if "F" in exp_u and len(exp_u) > 9 else exp_u
+    # Match exact base part (e.g. 5CSXFC6D6) first.
+    import re as _re
+    m_parts = _re.findall(rb"5C[A-Z0-9]{6,10}", head)
+    if not m_parts:
+        return None
+    found_strs = [p.decode("ascii", errors="ignore") for p in m_parts]
+    if any(exp_u.startswith(fs[:9]) or fs.startswith(exp_u[:9]) or fs.startswith(exp_short[:9]) for fs in found_strs):
+        return found_strs[0]
+    return found_strs[0]
+
+
+def validate_intel_cyclonev_sof(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[Path],
+    *,
+    expected_fpga_part: Optional[str] = "5CSXFC6D6F31C6",
+    expected_jtag_idcode: Optional[str] = "0x02D020DD",
+    expected_sha256: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_BITSTREAM_BYTES,
+) -> BitstreamMetadata:
+    """Validate an Intel/Altera Cyclone V SRAM Object File (.sof) without executing Quartus."""
+    safe_path = validate_safe_path(raw_path, allowed_dirs, allowed_extensions=(".sof",))
+    size = safe_path.stat().st_size
+    if size < INTEL_MIN_SOF_BYTES:
+        raise BitstreamValidationError("invalid_sof_size", f"SOF file too small ({size} bytes)")
+    if size > max_bytes:
+        raise BitstreamValidationError("bitstream_too_large", f"SOF file exceeds maximum allowed size ({max_bytes} bytes)")
+    data = safe_path.read_bytes()
+    if not data.startswith(INTEL_SOF_MAGIC):
+        raise BitstreamValidationError("invalid_sof_header", "Missing Intel/Altera SOF magic header ('SOF\\x00')")
+    sha = compute_sha256_bytes(data)
+    if expected_sha256:
+        exp_sha = expected_sha256.strip().lower()
+        if not hmac.compare_digest(sha, exp_sha):
+            raise BitstreamValidationError("sha256_mismatch", f"SHA-256 mismatch: expected {exp_sha}, got {sha}")
+    found_part = _extract_ascii_part_match(data, expected_fpga_part or "5CSXFC6D6F31C6")
+    if expected_fpga_part and found_part is not None:
+        exp_prefix = expected_fpga_part.strip().upper()[:9]
+        if not found_part.upper().startswith(exp_prefix):
+            raise BitstreamValidationError(
+                "part_mismatch",
+                f"SOF target part '{found_part}' does not match expected '{expected_fpga_part}'",
+            )
+    return BitstreamMetadata(
+        path=str(safe_path),
+        filename=safe_path.name,
+        size_bytes=size,
+        sha256=sha,
+        design_info=None,
+        target_part=found_part or expected_fpga_part,
+        build_date=None,
+        build_time=None,
+        data_length_bytes=size - 4,
+        sync_word_offset=0,
+        bitstream_format="intel_cyclonev_sof",
+        jtag_idcode=expected_jtag_idcode,
+        compressed=None,
+    )
+
+
+def validate_intel_cyclonev_rbf(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[Path],
+    *,
+    expected_fpga_part: Optional[str] = "5CSXFC6D6F31C6",
+    expected_jtag_idcode: Optional[str] = "0x02D020DD",
+    expected_sha256: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_BITSTREAM_BYTES,
+) -> BitstreamMetadata:
+    """Validate an Intel/Altera Cyclone V Raw Binary File (.rbf) offline."""
+    safe_path = validate_safe_path(raw_path, allowed_dirs, allowed_extensions=(".rbf",))
+    size = safe_path.stat().st_size
+    if size < INTEL_MIN_RBF_BYTES:
+        raise BitstreamValidationError("invalid_rbf_size", f"RBF file too small ({size} bytes)")
+    if size > max_bytes:
+        raise BitstreamValidationError("bitstream_too_large", f"RBF file exceeds maximum allowed size ({max_bytes} bytes)")
+    data = safe_path.read_bytes()
+    if all(b == 0x00 for b in data[:512]) or all(b == 0xFF for b in data[:512]):
+        raise BitstreamValidationError("invalid_rbf_content", "RBF header is blank/all-zero or all-0xFF")
+    sha = compute_sha256_bytes(data)
+    if expected_sha256:
+        exp_sha = expected_sha256.strip().lower()
+        if not hmac.compare_digest(sha, exp_sha):
+            raise BitstreamValidationError("sha256_mismatch", f"SHA-256 mismatch: expected {exp_sha}, got {sha}")
+    return BitstreamMetadata(
+        path=str(safe_path),
+        filename=safe_path.name,
+        size_bytes=size,
+        sha256=sha,
+        design_info=None,
+        target_part=expected_fpga_part,
+        build_date=None,
+        build_time=None,
+        data_length_bytes=size,
+        sync_word_offset=0,
+        bitstream_format="intel_cyclonev_rbf",
+        jtag_idcode=expected_jtag_idcode,
+        compressed=None,
+    )
+
+
+def validate_intel_cyclonev_bitstream(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[Path],
+    *,
+    expected_fpga_part: Optional[str] = "5CSXFC6D6F31C6",
+    expected_jtag_idcode: Optional[str] = "0x02D020DD",
+    expected_sha256: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_BITSTREAM_BYTES,
+    allowed_extensions: Iterable[str] = (".sof", ".rbf"),
+) -> BitstreamMetadata:
+    """Validate Intel Cyclone V volatile SRAM images (.sof / .rbf); reject flash formats."""
+    ext = Path(str(raw_path)).suffix.lower()
+    if ext in INTEL_FORBIDDEN_FLASH_EXTENSIONS:
+        raise BitstreamValidationError(
+            "forbidden_flash_format",
+            f"Non-volatile Intel flash format '{ext}' is forbidden; only volatile .sof/.rbf SRAM images are allowed",
+        )
+    allowed_l = {e.lower() for e in allowed_extensions}
+    if ext not in allowed_l:
+        raise BitstreamValidationError(
+            "invalid_extension",
+            f"Disallowed extension '{ext}'; expected one of {sorted(allowed_l)}",
+        )
+    if ext == ".sof":
+        return validate_intel_cyclonev_sof(
+            raw_path, allowed_dirs,
+            expected_fpga_part=expected_fpga_part,
+            expected_jtag_idcode=expected_jtag_idcode,
+            expected_sha256=expected_sha256,
+            max_bytes=max_bytes,
+        )
+    return validate_intel_cyclonev_rbf(
+        raw_path, allowed_dirs,
+        expected_fpga_part=expected_fpga_part,
+        expected_jtag_idcode=expected_jtag_idcode,
+        expected_sha256=expected_sha256,
+        max_bytes=max_bytes,
+    )
+
+
 BITSTREAM_VALIDATORS: Dict[str, Callable[..., BitstreamMetadata]] = {
     "xilinx_7series_bit": validate_bitstream_file,
     "lattice_ecp5_bit": validate_ecp5_bitstream_file,
     "forgefpga_slg47910_bin": validate_forgefpga_bitstream_file,
     "lattice_ice40up5k_bin": validate_ice40_bitstream_file,
+    "intel_cyclonev_sof": validate_intel_cyclonev_bitstream,
 }
 
 
@@ -1025,6 +1176,16 @@ def validate_bitstream_for_board(
             expected_sha256=expected_sha256,
             max_bytes=max_bytes,
             allowed_extensions=getattr(board_profile, "allowed_extensions", (".bin",)),
+        )
+    if validator_key == "intel_cyclonev_sof":
+        return validate_intel_cyclonev_bitstream(
+            raw_path,
+            allowed_dirs,
+            expected_fpga_part=part,
+            expected_jtag_idcode=getattr(board_profile, "jtag_idcode", "0x02D020DD"),
+            expected_sha256=expected_sha256,
+            max_bytes=max_bytes,
+            allowed_extensions=getattr(board_profile, "allowed_extensions", (".sof", ".rbf")),
         )
     return validate_bitstream_file(
         raw_path,

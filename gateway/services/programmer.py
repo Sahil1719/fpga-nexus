@@ -51,6 +51,7 @@ from gateway.hardware.detector import (
     validate_busdev_num,
     validate_ftdi_serial,
     validate_misc_devices,
+    validate_quartus_cable,
     validate_serial_port,
 )
 from gateway.hardware.inventory import (
@@ -509,16 +510,77 @@ class Ice40IceprogAdapter:
         return res, meta
 
 
+def build_quartus_pgm_command(
+    executable: str,
+    profile: BoardProfile,
+    bitstream_path: str,
+    *,
+    cable_selector: str,
+    chain_index: int = 2,
+) -> List[str]:
+    """Build a strict ``shell=False`` ``quartus_pgm`` command for DE10-Standard SRAM (.sof @2)."""
+    if not executable or not str(executable).strip():
+        raise ValueError("quartus_pgm executable path must not be empty")
+    if Path(bitstream_path).suffix.lower() != ".sof":
+        raise ValueError("quartus_pgm SRAM adapter accepts .sof files only (flash formats/.rbf refused)")
+    if chain_index != 2:
+        raise ValueError(
+            f"DE10-Standard FPGA fabric resides at JTAG chain index @2 (SOCVHPS occupies @1); got @{chain_index}"
+        )
+    if any(ch in str(bitstream_path) for ch in (";", "\x00", "\n", "\r")):
+        raise ValueError("Disallowed characters in bitstream path for quartus_pgm")
+    safe_cable = validate_quartus_cable(cable_selector)
+    return [str(executable), "-c", safe_cable, "-o", f"p;{bitstream_path}@{chain_index}"]
+
+
+class IntelQuartusPgmAdapter:
+    """Programming adapter for Terasic DE10-Standard Cyclone V volatile SRAM via ``quartus_pgm``."""
+
+    def execute(
+        self,
+        programmer: "FPGAProgrammer",
+        executable: str,
+        profile: BoardProfile,
+        bit_path: str,
+        *,
+        cable_selector: Optional[str],
+        chain_index: int = 2,
+        timeout: int,
+    ) -> Tuple[CommandResult, Dict[str, object]]:
+        cmd = build_quartus_pgm_command(
+            executable,
+            profile,
+            bit_path,
+            cable_selector=cable_selector or "",
+            chain_index=chain_index,
+        )
+        res = programmer._command_runner(cmd, timeout)
+        meta: Dict[str, object] = {
+            "tool": profile.programmer,
+            "adapter": "intel_quartus_pgm",
+            "executable": executable,
+            "cable_arg": cable_selector,
+            "chain_index": chain_index,
+        }
+        return res, meta
+
+
 _XILINX_ADAPTER = XilinxOpenFPGALoaderAdapter()
 _ECP5_ADAPTER = LatticeECP5OpenFPGALoaderAdapter()
 _SHRIKE_ADAPTER = ShrikeMpremoteAdapter()
 _ICE40_ADAPTER = Ice40IceprogAdapter()
+_DE10_ADAPTER = IntelQuartusPgmAdapter()
 
 
 def _verification_scope_for_profile(profile: Optional[BoardProfile]) -> str:
     """Return adapter-accurate verification scope metadata for a job response."""
     if profile is None:
         return "Programming tool exit status only; configuration is not read back from device"
+    if profile.programmer_kind == "intel_quartus_pgm":
+        return (
+            "quartus_pgm volatile SRAM (.sof @2) exit status only; "
+            "SOCVHPS @1, EPCS128, and HPS microSD are never written"
+        )
     if profile.programmer_kind == "ice40_iceprog":
         return (
             "iceprog -S volatile CRAM load exit status only; "
@@ -957,6 +1019,14 @@ class FPGAProgrammer:
                     proc_result, adapter_meta = _ICE40_ADAPTER.execute(
                         self, executable, profile, bit_meta.path,
                         prog_busdev=ice_busdev, sel_serial=sel_serial, timeout=timeout,
+                    )
+                elif profile.programmer_kind == "intel_quartus_pgm":
+                    cable_sel = sel_serial or (f"DE-SoC [{sel_usb_path}]" if sel_usb_path else None)
+                    proc_result, adapter_meta = _DE10_ADAPTER.execute(
+                        self, executable, profile, bit_meta.path,
+                        cable_selector=cable_sel,
+                        chain_index=int(profile.jtag_index_chain or 2),
+                        timeout=timeout,
                     )
                 elif profile.family.lower() == "ecp5":
                     proc_result, adapter_meta = _ECP5_ADAPTER.execute(

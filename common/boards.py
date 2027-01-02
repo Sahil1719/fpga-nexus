@@ -139,23 +139,44 @@ SUPPORTED_BOARDS: Dict[str, BoardProfile] = {
     # Future board placeholders (disabled until independently verified on physical hardware).
     "intel_de10_standard": BoardProfile(
         board_id="intel_de10_standard",
-        display_name="Terasic DE10-Standard (Planned)",
-        vendor="Intel / Altera",
+        display_name="Terasic DE10-Standard (Software Ready — Pending HW Validation)",
+        vendor="Terasic / Intel",
+        fpga_vendor="Intel / Altera",
         fpga_part="5CSXFC6D6F31C6",
         jtag_model="5CSXFC6D6",
+        jtag_idcode="0x02D020DD",
         family="cyclonev",
         manufacturer="altera",
         usb_vid="09fb",
         usb_pid="6810",
-        programming_interface="USB-Blaster II",
-        bitstream_validator="intel_sof_unimplemented",
+        usb_vendor_match=r"(?i)altera|intel",
+        usb_model_match=r"(?i)blaster|de.?soc|cv.?soc",
+        require_usb_strings=False,
+        transport="usb_blaster2",
+        jtag_required=True,
+        programming_interface="USB-Blaster II (JTAG, J13)",
+        bitstream_validator="intel_cyclonev_sof",
         allowed_extensions=(".sof", ".rbf"),
         programmer="quartus_pgm",
+        programmer_kind="intel_quartus_pgm",
         programmer_board_id="",
+        # JTAG chain order on Cyclone V SoC: @1 SOCVHPS (0x4BA00477), @2 5CSXFC6D6 (0x02D020DD).
+        jtag_misc_devices=("0x4ba00477,4,socvhps",),
+        jtag_index_chain=2,
         programming_mode="sram",
+        default_timeout_seconds=120,
         enabled=False,
-        toolchain_requirements=("Quartus Prime Lite",),
-        notes="Placeholder only — disabled pending hardware verification.",
+        toolchain_requirements=(
+            "Quartus Prime Lite/Standard (quartus_pgm, jtagconfig)",
+            "Optional: openFPGALoader -c usb-blasterII (uncompressed .rbf)",
+        ),
+        jtag_hint="ensure 12V DC power is ON, USB-Blaster II J13 is connected, and SW10 MSEL[4:0] matches approved mode (AS 10010 or FPPx32 01010)",
+        notes=(
+            "Software profile and offline adapter implemented (M25 Phase F); remains disabled "
+            "(enabled=False) pending physical validation. USB-Blaster II enumerates as 09fb:6810 "
+            "(uninitialized FX2) or 09fb:6010 (initialized). Volatile SRAM JTAG @2 only; "
+            "SOCVHPS @1, EPCS128, and HPS microSD must never be modified."
+        ),
         access_modes=("jtag_sram",),
     ),
     "vicharak_shrike_lite_01": BoardProfile(
@@ -265,3 +286,20 @@ def get_board_profile(board_id: str) -> BoardProfile:
 def list_supported_boards() -> List[Dict[str, object]]:
     """Return serializable dicts for all enabled board profiles."""
     return [p.to_dict() for _, p in sorted(SUPPORTED_BOARDS.items()) if p.enabled]
+
+
+def get_board_profile_any(board_id: str) -> BoardProfile:
+    """Return a BoardProfile even if ``enabled=False`` (for offline validation/admin inspection)."""
+    if not isinstance(board_id, str) or not board_id.strip():
+        raise UnsupportedBoardError("board_id must be a non-empty string")
+    key = board_id.strip().lower()
+    profile = SUPPORTED_BOARDS.get(key)
+    if profile is None:
+        known = ", ".join(sorted(SUPPORTED_BOARDS))
+        raise UnsupportedBoardError(f"Unknown board '{board_id}'. Known boards: {known}")
+    return profile
+
+
+def list_all_board_profiles() -> List[Dict[str, object]]:
+    """Return serializable dicts for all registered board profiles, including disabled ones."""
+    return [p.to_dict() for _, p in sorted(SUPPORTED_BOARDS.items())]
