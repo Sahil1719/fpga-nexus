@@ -177,6 +177,20 @@ ALLOWED_BOARD_PROG = frozenset({"idle", "programming"})
 SAFE_USB_PATH_RE = re.compile(r"^pci-[0-9a-fA-F:.]+-usb-[0-9.:-]+$")
 SAFE_FTDI_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_BOOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+MAX_CONTINUITY_CLOCK_SKEW_SECONDS = 300
+
+
+def _parse_aware_utc(raw: object, max_len: int = 64) -> Optional[datetime]:
+    """Parse a raw timezone-aware ISO-8601 timestamp into UTC; reject naive/malformed values."""
+    if not _is_valid_raw_token(raw, max_len=max_len):
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(timezone.utc)
 
 
 def _is_valid_raw_boot_id(raw: object) -> bool:
@@ -4885,6 +4899,11 @@ class CentralStore:
         job_issues: Dict[str, List[str]] = job_issues_raw if isinstance(job_issues_raw, dict) else {}
         rec_boards = set(jr.get("recovered_board_ids") or ())
         act_boards = set(jr.get("active_board_ids") or ())
+        replayed_clean_raw = jr.get("replayed_clean_job_ids")
+        replayed_clean_jobs: Dict[str, str] = (
+            replayed_clean_raw if isinstance(replayed_clean_raw, dict) else {}
+        )
+        ack_job_id_set = set(jr.get("ack_job_ids") or ())
         boot_param_valid = _is_valid_raw_boot_id(gateway_boot_id)
         term_sql = _sql_in(ALL_TERMINAL_JOB_STATUSES)
 
@@ -4985,14 +5004,14 @@ class CentralStore:
                                 sel_ok = (
                                     m_ser_l == c_ser_l
                                     and obs_ser_l == c_ser_l
-                                    and (m_obs_ser_l is None or m_obs_ser_l == c_ser_l)
+                                    and m_obs_ser_l == c_ser_l
                                 )
                             else:
                                 sel_ok = (
                                     (not m_ser_l)
                                     and m_path_l == c_path_l
                                     and obs_path_l == c_path_l
-                                    and (m_obs_path_l is None or m_obs_path_l == c_path_l)
+                                    and m_obs_path_l == c_path_l
                                 )
                             pin_ok = True
                             if slot_row is not None:
@@ -5073,21 +5092,32 @@ class CentralStore:
                                 """,
                                 (bid, clean_job_row["rowid"], br["last_cleaned_at"]),
                             ).fetchone()
-                            job_ok = non_term is None and post_mut is None
+                            post_clean_fail = self._conn.execute(
+                                """
+                                SELECT 1 FROM remote_jobs
+                                WHERE board_id = ?
+                                  AND job_type = 'cleanup'
+                                  AND job_id != ?
+                                  AND status != 'cleaned'
+                                  AND (rowid > ? OR created_at >= ?)
+                                LIMIT 1
+                                """,
+                                (bid, clean_job_row["job_id"], clean_job_row["rowid"], br["last_cleaned_at"]),
+                            ).fetchone()
+                            job_ok = non_term is None and post_mut is None and post_clean_fail is None
 
                     # Check 5: State consistency (strict literal types; server + mirror agree; passive-safe).
                     state_ok = False
                     if mirror_dict is not None and rep is not None:
                         m_lca = mirror_dict.get("last_cleaned_at")
                         c_lca = br["last_cleaned_at"]
-                        lca_iso_ok = False
-                        if _is_valid_raw_token(m_lca, 64) and _is_valid_raw_token(c_lca, 64):
-                            try:
-                                datetime.fromisoformat(str(m_lca))
-                                datetime.fromisoformat(str(c_lca))
-                                lca_iso_ok = True
-                            except ValueError:
-                                lca_iso_ok = False
+                        m_dt = _parse_aware_utc(m_lca, max_len=64)
+                        c_dt = _parse_aware_utc(c_lca, max_len=64)
+                        lca_iso_ok = (
+                            m_dt is not None
+                            and c_dt is not None
+                            and abs((m_dt - c_dt).total_seconds()) <= MAX_CONTINUITY_CLOCK_SKEW_SECONDS
+                        )
                         rep_err = rep.get("error_state")
                         rep_scan_mode = rep.get("scan_mode")
                         live_ok = (
@@ -5117,7 +5147,14 @@ class CentralStore:
                             and _is_valid_raw_token(br["cleanup_cycle_id"], 128)
                             and mirror_dict.get("dirty_flag") is False
                             and mirror_dict.get("cleanup_state") == CleanupState.IDLE.value
-                            and mirror_dict.get("clean_confirmed_by_server") is True
+                            and (
+                                mirror_dict.get("clean_confirmed_by_server") is True
+                                or (
+                                    mirror_dict.get("clean_confirmed_by_server") is False
+                                    and replayed_clean_jobs.get(bid) == br["last_cleanup_job_id"]
+                                    and br["last_cleanup_job_id"] in ack_job_id_set
+                                )
+                            )
                             and mirror_dict.get("cleanup_cycle_id") == br["cleanup_cycle_id"]
                             and mirror_dict.get("last_clean_job_id") == br["last_cleanup_job_id"]
                             and live_ok
@@ -5454,6 +5491,7 @@ class CentralStore:
         clean_boot = gateway_boot_id if (gateway_boot_id is not None and not boot_invalid) else None
         ack_job_ids: List[str] = []
         replayed: List[str] = []
+        replayed_clean_job_ids: Dict[str, str] = {}
         kept_active: List[str] = []
         interrupted: List[str] = []
         errors: List[Dict[str, str]] = []
@@ -5539,6 +5577,11 @@ class CentralStore:
                 # F10: only ack when stored terminal outcome matches the reported status (do not ack rejected CLEANED as accepted).
                 if str(jrow_after["status"]) == raw_st:
                     ack_job_ids.append(jid)
+                    if (
+                        str(jrow_after["job_type"] or "") == JobType.CLEANUP.value
+                        and raw_st == CleanupJobStatus.CLEANED.value
+                    ):
+                        replayed_clean_job_ids[jbid] = jid
                 else:
                     _note_issue(jbid, "unacked_result_rejected")
                     errors.append({"path": "unacked_results", "job_id": jid, "reason": "result_rejected_status_mismatch"})
@@ -5679,6 +5722,7 @@ class CentralStore:
             "ack_job_ids": unique_acks,
             "ack_items": ack_items,
             "replayed": replayed,
+            "replayed_clean_job_ids": replayed_clean_job_ids,
             "kept_active": kept_active,
             "interrupted": interrupted,
             "errors": errors,

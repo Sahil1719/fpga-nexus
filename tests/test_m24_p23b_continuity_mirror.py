@@ -541,6 +541,7 @@ class TestM24P23bContinuityMirror(unittest.TestCase):
         # Gateway completed cleanup locally, wrote mirror with clean_confirmed_by_server=0,
         # and disconnected before receiving job_result_ack (result_acked=0).
         bm, jm, client = self._make_gw(boot_id="boot-rep-1", port=port, token=tok)
+        bm.apply_slot_registry(store.export_slots_for_gateway("gw-1"))
         try:
             jm.record_remote_ack(
                 job_id="cln-rep-1", idempotency_key=str(cj["idempotency_key"]),
@@ -572,21 +573,19 @@ class TestM24P23bContinuityMirror(unittest.TestCase):
             self.assertIs(bm.get_continuity_snapshot("mdp-02")["mdp-02"]["clean_confirmed_by_server"], False)
             self.assertEqual(jm.get_job("cln-rep-1")["result_acked"], 0)
 
-            # Reconnect replays unacked_results -> server applies 'cleaned' and sends enriched
-            # job_result_ack (setting gw result_acked=1). Because mirror.clean_confirmed_by_server
-            # is still False during reconcile_boards_for_gateway() and 'registered' is sent before
-            # 'ack_items' (server/app.py:1788-1800), both sides fail closed (documented Step 5 audit finding).
+            # M25.1 Finding A: valid unacked 'cleaned' replay is applied, preserved through
+            # reconcile_boards_for_gateway(), and confirmed by the immediately following enriched
+            # job_result_ack without forcing an unnecessary duplicate cleanup cycle.
             client.start()
             self.assertTrue(client.connected_event.wait(timeout=3.0))
-            self.assertTrue(self._wait_until(lambda: jm.get_job("cln-rep-1")["result_acked"] == 1))
+            self.assertTrue(self._wait_until(lambda: bm.get_continuity_snapshot("mdp-02")["mdp-02"]["clean_confirmed_by_server"] is True))
+            self.assertEqual(jm.get_job("cln-rep-1")["result_acked"], 1)
             self.assertEqual(store.get_remote_job("cln-rep-1", viewer=user)["status"], "cleaned")
             b_after = store.get_board("mdp-02")
-            self.assertEqual(b_after["cleanup_state"], "unknown_dirty")
-            self.assertTrue(b_after["dirty_flag"])
-            self.assertTrue(b_after["recovery_blocked"])
-            self.assertIn("state_consistency", str(b_after["recovery_reason"]))
-            self.assertTrue(self._wait_until(lambda: bm.get_continuity_snapshot("mdp-02")["mdp-02"]["dirty_flag"] is True))
-            self.assertIs(bm.get_continuity_snapshot("mdp-02")["mdp-02"]["clean_confirmed_by_server"], False)
+            self.assertEqual(b_after["cleanup_state"], "idle")
+            self.assertFalse(b_after["dirty_flag"])
+            self.assertFalse(b_after["recovery_blocked"])
+            self.assertIs(bm.get_continuity_snapshot("mdp-02")["mdp-02"]["dirty_flag"], False)
         finally:
             client.stop(timeout=2.0)
             jm.close()

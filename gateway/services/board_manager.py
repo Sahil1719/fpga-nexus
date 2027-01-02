@@ -1308,7 +1308,10 @@ class BoardManager:
                 """
                 UPDATE board_states
                 SET dirty_flag = 1,
-                    cleanup_state = 'unknown_dirty',
+                    cleanup_state = CASE
+                        WHEN cleanup_state IN ('quarantined', 'cleanup_failed') THEN cleanup_state
+                        ELSE 'unknown_dirty'
+                    END,
                     last_cleaned_at = NULL,
                     last_clean_job_id = NULL,
                     last_clean_boot_id = NULL,
@@ -1619,7 +1622,10 @@ class BoardManager:
                     """
                     UPDATE board_states
                     SET dirty_flag = 1,
-                        cleanup_state = 'unknown_dirty',
+                        cleanup_state = CASE
+                            WHEN cleanup_state IN ('quarantined', 'cleanup_failed') THEN cleanup_state
+                            ELSE 'unknown_dirty'
+                        END,
                         last_cleaned_at = NULL,
                         last_clean_job_id = NULL,
                         last_clean_boot_id = NULL,

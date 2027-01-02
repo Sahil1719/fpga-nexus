@@ -1711,8 +1711,8 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                         started_ok = False
                         if isinstance(raw_started, str) and raw_started and raw_started == raw_started.strip() and not CTRL_CHARS_RE.search(raw_started) and len(raw_started) <= 64:
                             try:
-                                datetime.fromisoformat(raw_started)
-                                started_ok = True
+                                parsed_started = datetime.fromisoformat(raw_started)
+                                started_ok = (parsed_started.tzinfo is not None and parsed_started.utcoffset() is not None)
                             except ValueError:
                                 started_ok = False
                         if not started_ok:
@@ -1725,13 +1725,19 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                             ws.send_json({"type": "registered", "gateway_id": gw_id, "ok": False, "error": "invalid_board_continuity"})
                             continue
                         safe_cont = {}
+                        cont_bad_reason: Optional[str] = None
                         for c_bid, c_val in raw_cont.items():
                             if not isinstance(c_bid, str) or not c_bid or c_bid != c_bid.strip() or CTRL_CHARS_RE.search(c_bid) or not SAFE_ID_RE.match(c_bid):
-                                continue
+                                cont_bad_reason = "invalid_board_continuity_key"
+                                break
                             if not isinstance(c_val, dict):
-                                safe_cont[c_bid] = {"mirror_valid": False}
-                            else:
-                                safe_cont[c_bid] = c_val
+                                cont_bad_reason = "invalid_board_continuity_entry"
+                                break
+                            safe_cont[c_bid] = c_val
+                        if cont_bad_reason is not None:
+                            self.server.store.audit("gateway", gw_id, "register_rejected", "denied", details={"reason": cont_bad_reason})
+                            ws.send_json({"type": "registered", "gateway_id": gw_id, "ok": False, "error": "invalid_board_continuity"})
+                            continue
                     # F4: prevent silent boot_id replacement on the same active connection.
                     if ws_registered and gw_boot_id != ws_boot_id:
                         self.server.store.audit(

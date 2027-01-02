@@ -260,7 +260,7 @@ class TestM24P23bSafetyHardening(unittest.TestCase):
         self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0], aud_before)
 
     def test_audit_questions_q1_to_q4_documented_behavior(self) -> None:
-        # Q1: Check #2 accepts mirror.observed_usb_path=None when rep.usb_identity matches last_clean_usb_path.
+        # M25.1 Finding D (Q1): missing mirror.observed_usb_path fails closed on Check #2.
         self._seed_clean(state="pending")
         m_q1 = _mirror()
         m_q1["observed_usb_path"] = None
@@ -269,10 +269,10 @@ class TestM24P23bSafetyHardening(unittest.TestCase):
             reported_boards=[_passive_board("pynq_z2")],
             board_continuity={"pynq_z2": m_q1},
         )
-        self.assertEqual(r_q1["results"]["pynq_z2"]["outcome"], "preserved_clean")
+        self.assertEqual(r_q1["results"]["pynq_z2"]["outcome"], "marked_dirty")
+        self.assertFalse(r_q1["results"]["pynq_z2"]["checks"]["board_identity"])
 
-        # Q2: Check #4 currently does not flag a terminal failed cleanup row created after last_cleaned_at
-        # (in production, failed cleanup quarantines the board so cleanup_state != 'idle' already).
+        # M25.1 Finding E (Q2): post-clean terminal failed cleanup row fails closed on Check #4.
         self._seed_clean(job_id="cln-q2", cycle_id="cyc-q2", state="pending")
         with self.store._lock:
             self.store._conn.execute(
@@ -294,10 +294,10 @@ class TestM24P23bSafetyHardening(unittest.TestCase):
             reported_boards=[_passive_board("pynq_z2")],
             board_continuity={"pynq_z2": _mirror(job_id="cln-q2", cycle_id="cyc-q2")},
         )
-        self.assertTrue(r_q2["results"]["pynq_z2"]["checks"]["job_continuity"])
+        self.assertFalse(r_q2["results"]["pynq_z2"]["checks"]["job_continuity"])
 
-        # Q3: Check #5 rejects non-ISO / non-string last_cleaned_at; note naive ISO parses in Python 3.14.
-        for bad_lca in ("not-a-date", 12345, None, ""):
+        # M25.1 Finding C (Q3): Check #5 rejects non-ISO, non-string, naive ISO, and >300s clock skew.
+        for bad_lca in ("not-a-date", 12345, None, "", "2026-12-31T10:00:00", "2026-12-31T10:05:01+00:00"):
             self._seed_clean(job_id="cln-q3", cycle_id="cyc-q3", state="pending")
             m_q3 = _mirror(job_id="cln-q3", cycle_id="cyc-q3", cleaned_at=bad_lca)  # type: ignore[arg-type]
             r_q3 = self.store.reconcile_boards_for_gateway(
@@ -305,16 +305,17 @@ class TestM24P23bSafetyHardening(unittest.TestCase):
                 reported_boards=[_passive_board("pynq_z2")],
                 board_continuity={"pynq_z2": m_q3},
             )
-            self.assertFalse(r_q3["results"]["pynq_z2"]["checks"]["state_consistency"])
-        self._seed_clean(job_id="cln-q3n", cycle_id="cyc-q3n", state="pending")
-        r_q3_naive = self.store.reconcile_boards_for_gateway(
+            self.assertFalse(r_q3["results"]["pynq_z2"]["checks"]["state_consistency"], f"expected fail for {bad_lca!r}")
+        # Within 300s skew (aware ISO) passes cleanly.
+        self._seed_clean(job_id="cln-q3ok", cycle_id="cyc-q3ok", state="pending")
+        r_q3_ok = self.store.reconcile_boards_for_gateway(
             "gw-1", gateway_boot_id="boot-h1",
             reported_boards=[_passive_board("pynq_z2")],
-            board_continuity={"pynq_z2": _mirror(job_id="cln-q3n", cycle_id="cyc-q3n", cleaned_at="2026-12-31T10:00:00")},
+            board_continuity={"pynq_z2": _mirror(job_id="cln-q3ok", cycle_id="cyc-q3ok", cleaned_at="2026-12-31T10:04:00+00:00")},
         )
-        self.assertTrue(r_q3_naive["results"]["pynq_z2"]["checks"]["state_consistency"])
+        self.assertTrue(r_q3_ok["results"]["pynq_z2"]["checks"]["state_consistency"])
 
-        # Q4: Check #1 permits omitted gateway_id in mirror (authenticated socket) but rejects foreign gateway_id.
+        # Q4 (Finding F): Check #1 permits omitted gateway_id in mirror (authenticated socket) but rejects foreign gateway_id.
         self._seed_clean(job_id="cln-q4", cycle_id="cyc-q4", state="pending")
         m_foreign = _mirror(job_id="cln-q4", cycle_id="cyc-q4")
         m_foreign["gateway_id"] = "gw-other"
@@ -337,15 +338,48 @@ class TestM24P23bSafetyHardening(unittest.TestCase):
             })
             self.assertIs(ws.recv_json(timeout=2.0)["ok"], False)
 
-            # Corrupt entry + int-for-bool clean_confirmed_by_server=1 + control-char key fail closed on pynq_z2.
+            # M25.1 Finding G: malformed board_continuity key or non-dict entry rejects the entire frame.
             self._seed_clean(boot_id="boot-ws-h", state="pending")
             ws.send_json({
                 "type": "register", "protocol_version": 2, "gateway_boot_id": "boot-ws-h",
                 "gateway_started_at": _now_iso(), "capabilities": _caps(),
                 "boards": [_passive_board("pynq_z2")],
                 "board_continuity": {
-                    "pynq_z2": {**_mirror(boot_id="boot-ws-h"), "clean_confirmed_by_server": 1},
+                    "pynq_z2": _mirror(boot_id="boot-ws-h"),
                     "bad\nkey": _mirror(boot_id="boot-ws-h"),
+                },
+            })
+            bad_k = ws.recv_json(timeout=2.0)
+            self.assertIs(bad_k["ok"], False)
+            self.assertEqual(bad_k["error"], "invalid_board_continuity")
+
+            ws.send_json({
+                "type": "register", "protocol_version": 2, "gateway_boot_id": "boot-ws-h",
+                "gateway_started_at": _now_iso(), "capabilities": _caps(),
+                "boards": [_passive_board("pynq_z2")],
+                "board_continuity": {"pynq_z2": "not-a-dict"},
+            })
+            bad_v = ws.recv_json(timeout=2.0)
+            self.assertIs(bad_v["ok"], False)
+            self.assertEqual(bad_v["error"], "invalid_board_continuity")
+
+            # Naive gateway_started_at rejected (Finding C consistency).
+            ws.send_json({
+                "type": "register", "protocol_version": 2, "gateway_boot_id": "boot-ws-h",
+                "gateway_started_at": "2026-12-31T10:00:00", "capabilities": _caps(),
+                "boards": [], "board_continuity": {},
+            })
+            bad_ts = ws.recv_json(timeout=2.0)
+            self.assertIs(bad_ts["ok"], False)
+            self.assertEqual(bad_ts["error"], "invalid_gateway_started_at")
+
+            # Corrupt int-for-bool clean_confirmed_by_server=1 fails closed on pynq_z2.
+            ws.send_json({
+                "type": "register", "protocol_version": 2, "gateway_boot_id": "boot-ws-h",
+                "gateway_started_at": _now_iso(), "capabilities": _caps(),
+                "boards": [_passive_board("pynq_z2")],
+                "board_continuity": {
+                    "pynq_z2": {**_mirror(boot_id="boot-ws-h"), "clean_confirmed_by_server": 1},
                 },
             })
             reg = ws.recv_json(timeout=2.0)
@@ -440,8 +474,8 @@ class TestM24P23bSafetyHardening(unittest.TestCase):
             bm.close()
 
     def test_audit_local_boot_invalidation_overwrites_local_quarantine_label_while_server_stays_locked(self) -> None:
-        # Documents residual local-only finding: invalidate_continuity_for_boot() sets cleanup_state='unknown_dirty'
-        # even if local board_states held 'quarantined'. Central server remains locked in 'quarantined'.
+        # M25.1 Finding B: local quarantined and cleanup_failed labels now survive gateway restarts
+        # while dirty_flag remains True and all clean markers are cleared.
         gw_cfg = GatewayConfig.from_data_dir(self.tmp / "gw_qfind")
         gw_cfg.ensure_dirs()
         bm = BoardManager(config=gw_cfg, auto_discover_usb=False)
@@ -450,9 +484,18 @@ class TestM24P23bSafetyHardening(unittest.TestCase):
             bm.mark_board_dirty_local("pynq_z2", cleanup_state="quarantined", mirror_boot_id="boot-qf-1", reason="lock")
             self.assertEqual(bm.get_continuity_snapshot("pynq_z2")["pynq_z2"]["cleanup_state"], "quarantined")
             bm.invalidate_continuity_for_boot("boot-qf-2")
-            # Observed current behavior (flagged in Step 5 read-only audit report):
-            self.assertEqual(bm.get_continuity_snapshot("pynq_z2")["pynq_z2"]["cleanup_state"], "unknown_dirty")
-            self.assertIs(bm.get_continuity_snapshot("pynq_z2")["pynq_z2"]["dirty_flag"], True)
+            snap_q = bm.get_continuity_snapshot("pynq_z2")["pynq_z2"]
+            self.assertEqual(snap_q["cleanup_state"], "quarantined")
+            self.assertIs(snap_q["dirty_flag"], True)
+            self.assertIs(snap_q["clean_confirmed_by_server"], False)
+
+            with bm._lock:
+                bm._conn.execute("UPDATE board_states SET cleanup_state = 'cleanup_failed' WHERE board_id = 'pynq_z2'")
+                bm._conn.commit()
+            bm.invalidate_continuity_for_boot("boot-qf-3")
+            snap_f = bm.get_continuity_snapshot("pynq_z2")["pynq_z2"]
+            self.assertEqual(snap_f["cleanup_state"], "cleanup_failed")
+            self.assertIs(snap_f["dirty_flag"], True)
         finally:
             bm.close()
 
