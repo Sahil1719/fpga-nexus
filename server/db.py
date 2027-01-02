@@ -32,6 +32,7 @@ from common.baselines import (
     get_baseline_for_board,
 )
 from common.boards import SUPPORTED_BOARDS
+from common.manual_checklists import ManualChecklistError, validate_checklist_reference
 from common.jobs import (
     ALL_ACTIVE_JOB_STATUSES,
     ALL_INFLIGHT_JOB_STATUSES,
@@ -475,6 +476,11 @@ class CentralStore:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN last_clean_usb_path TEXT;")
             if "reconciliation_state" not in bcols:
                 self._conn.execute("ALTER TABLE boards ADD COLUMN reconciliation_state TEXT NOT NULL DEFAULT 'done';")
+            # Additive M25.2 manual governance provenance columns on boards.
+            if "last_clean_source" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN last_clean_source TEXT;")
+            if "last_manual_verification_id" not in bcols:
+                self._conn.execute("ALTER TABLE boards ADD COLUMN last_manual_verification_id TEXT;")
             # Ensure every board row has a unique non-empty cleanup_cycle_id for cycle-bound evidence.
             missing_cycles = self._conn.execute(
                 "SELECT board_id FROM boards WHERE cleanup_cycle_id IS NULL OR TRIM(cleanup_cycle_id) = ''"
@@ -644,6 +650,53 @@ class CentralStore:
                     ON remote_jobs(board_id)
                     WHERE job_type = 'cleanup'
                       AND status IN ('queued', 'dispatched', 'acknowledged', 'cleaning', 'verifying_clean')
+                """
+            )
+            # Additive M25.2 manual governance tables (Workflow A & Workflow B; never touch remote_jobs).
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS manual_quarantine_resolutions (
+                    resolution_id TEXT PRIMARY KEY,
+                    board_id TEXT NOT NULL,
+                    admin_user_id TEXT NOT NULL,
+                    previous_cleanup_state TEXT NOT NULL,
+                    target_cleanup_state TEXT NOT NULL
+                        CHECK (target_cleanup_state IN ('manual_maintenance', 'unknown_dirty')),
+                    manual_attestation_ref TEXT NOT NULL,
+                    investigation_notes TEXT NOT NULL DEFAULT '',
+                    cleanup_cycle_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (board_id) REFERENCES boards(board_id) ON DELETE CASCADE,
+                    FOREIGN KEY (admin_user_id) REFERENCES users(user_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_mqr_board_created
+                    ON manual_quarantine_resolutions(board_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS manual_cleanup_verifications (
+                    verification_id TEXT PRIMARY KEY,
+                    board_id TEXT NOT NULL,
+                    cleanup_cycle_id TEXT NOT NULL,
+                    checklist_id TEXT NOT NULL,
+                    checklist_revision INTEGER NOT NULL CHECK (checklist_revision >= 1),
+                    operator_id TEXT NOT NULL,
+                    operator_performed_at TEXT NOT NULL,
+                    board_identity_ref TEXT NOT NULL,
+                    evidence_refs_json TEXT NOT NULL,
+                    evidence_sha256 TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL
+                        CHECK (status IN ('pending_approval', 'approved', 'rejected')),
+                    approver_id TEXT,
+                    approved_at TEXT,
+                    rejection_reason TEXT,
+                    created_at TEXT NOT NULL,
+                    CHECK (approver_id IS NULL OR approver_id != operator_id),
+                    FOREIGN KEY (board_id) REFERENCES boards(board_id) ON DELETE CASCADE,
+                    FOREIGN KEY (operator_id) REFERENCES users(user_id),
+                    FOREIGN KEY (approver_id) REFERENCES users(user_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_mcv_board_status
+                    ON manual_cleanup_verifications(board_id, status, created_at DESC);
                 """
             )
             # Platform settings table (seeded non-destructively).
@@ -1178,6 +1231,8 @@ class CentralStore:
                     last_clean_boot_id = NULL,
                     last_clean_serial = NULL,
                     last_clean_usb_path = NULL,
+                    last_clean_source = NULL,
+                    last_manual_verification_id = NULL,
                     reconciliation_state = 'done',
                     updated_at = ?
                 WHERE board_id = ?
@@ -1199,6 +1254,8 @@ class CentralStore:
                     last_clean_boot_id = NULL,
                     last_clean_serial = NULL,
                     last_clean_usb_path = NULL,
+                    last_clean_source = NULL,
+                    last_manual_verification_id = NULL,
                     updated_at = ?
                 WHERE board_id = ?
                 """,
@@ -1258,6 +1315,8 @@ class CentralStore:
                     last_clean_boot_id = NULL,
                     last_clean_serial = NULL,
                     last_clean_usb_path = NULL,
+                    last_clean_source = NULL,
+                    last_manual_verification_id = NULL,
                     reconciliation_state = 'done',
                     updated_at = ?
                 WHERE board_id = ?
@@ -1278,6 +1337,8 @@ class CentralStore:
                     last_clean_boot_id = NULL,
                     last_clean_serial = NULL,
                     last_clean_usb_path = NULL,
+                    last_clean_source = NULL,
+                    last_manual_verification_id = NULL,
                     updated_at = ?
                 WHERE board_id = ?
                 """,
@@ -3089,11 +3150,18 @@ class CentralStore:
             if bl is not None:
                 baseline_auto_cleanup = bool(bl.auto_cleanup_supported)
                 baseline_id = bl.baseline_id
+        last_clean_source = (row["last_clean_source"] if "last_clean_source" in row_keys else None) or None
+        last_manual_verification_id = (
+            (row["last_manual_verification_id"] if "last_manual_verification_id" in row_keys else None) or None
+        )
         has_verified_clean = bool(
             (not dirty_flag)
             and cleanup_state == CleanupState.IDLE.value
             and bool(last_cleaned_at)
-            and bool(last_cleanup_job_id)
+            and (
+                bool(last_cleanup_job_id)
+                or (last_clean_source == "manual_verification" and bool(last_manual_verification_id))
+            )
         )
         recovery_blocked = bool(row["recovery_blocked"]) if "recovery_blocked" in row_keys else False
         recovery_reason = (row["recovery_reason"] if "recovery_reason" in row_keys else None) or None
@@ -3306,6 +3374,8 @@ class CentralStore:
             "last_clean_boot_id": last_clean_boot_id,
             "last_clean_serial": last_clean_serial,
             "last_clean_usb_path": last_clean_usb_path,
+            "last_clean_source": last_clean_source,
+            "last_manual_verification_id": last_manual_verification_id,
             "cleanup_cycle_id": cleanup_cycle_id,
             "cleanup_error": cleanup_error,
             "baseline_id": baseline_id,
@@ -3415,6 +3485,7 @@ class CentralStore:
             "recovery_reason": "Board requires cleanup verification after server restart." if view.get("recovery_blocked") else None,
             "reconciliation_state": view.get("reconciliation_state") or "done",
             "last_cleaned_at": view.get("last_cleaned_at"),
+            "last_clean_source": view.get("last_clean_source"),
             "auto_cleanup_supported": bool(view.get("auto_cleanup_supported", False)),
             "operational_status": view["operational_status"],
             "programming_state": view["programming_state"],
@@ -3506,6 +3577,8 @@ class CentralStore:
                     last_clean_boot_id = NULL,
                     last_clean_serial = NULL,
                     last_clean_usb_path = NULL,
+                    last_clean_source = NULL,
+                    last_manual_verification_id = NULL,
                     updated_at = ?
                 WHERE board_id = ?
                 """,
@@ -3994,6 +4067,8 @@ class CentralStore:
                         last_clean_boot_id = NULL,
                         last_clean_serial = NULL,
                         last_clean_usb_path = NULL,
+                        last_clean_source = NULL,
+                        last_manual_verification_id = NULL,
                         cleanup_error_json = NULL,
                         updated_at = ?
                     WHERE board_id = ?
@@ -6026,6 +6101,8 @@ class CentralStore:
                                 SET cleanup_state = ?, dirty_flag = 0, last_cleaned_at = ?,
                                     last_cleanup_job_id = ?, last_clean_boot_id = ?,
                                     last_clean_serial = ?, last_clean_usb_path = ?,
+                                    last_clean_source = 'automated_job',
+                                    last_manual_verification_id = NULL,
                                     recovery_blocked = 0, recovery_reason = NULL,
                                     cleanup_error_json = NULL, updated_at = ?
                                 WHERE board_id = ?
@@ -6932,4 +7009,634 @@ class CentralStore:
         else:
             raise ServerStoreError(400, "invalid_report_kind", "Report kind must be users, jobs, reservations, or audit")
         return buf.getvalue()
+
+    # ------------------------------------------------------------------
+    # M25.2 Manual Governance: Workflow A (Quarantine) & Workflow B (Dual-Control)
+    # ------------------------------------------------------------------
+
+    def _resolve_board_family_and_profile_locked(self, board_row: sqlite3.Row) -> Tuple[str, Optional[str]]:
+        bid = str(board_row["board_id"])
+        keys = set(board_row.keys())
+        slot_row = self._conn.execute(
+            "SELECT board_family, configuration_profile FROM physical_slots WHERE slot_id = ?",
+            (bid,),
+        ).fetchone()
+        if slot_row is not None:
+            fam = str(slot_row["board_family"] or bid).strip().lower()
+            cfg = str(slot_row["configuration_profile"]).strip().lower() if slot_row["configuration_profile"] else None
+            return fam, cfg
+        cfg = (
+            str(board_row["configuration_profile"]).strip().lower()
+            if ("configuration_profile" in keys and board_row["configuration_profile"])
+            else None
+        )
+        prof = SUPPORTED_BOARDS.get(bid.lower())
+        if prof is not None:
+            return prof.board_id, cfg
+        part_l = str(board_row["fpga_part"] or "").strip().lower()
+        match = next((p for p in SUPPORTED_BOARDS.values() if p.fpga_part.lower() == part_l), None)
+        return (match.board_id if match is not None else bid.lower()), cfg
+
+    def resolve_quarantine(
+        self,
+        admin_user: Dict[str, object],
+        board_id: str,
+        *,
+        target_state: str,
+        manual_attestation_ref: str,
+        notes: str = "",
+    ) -> Dict[str, object]:
+        """Workflow A: single-admin quarantine resolution (strictly manual_maintenance or unknown_dirty).
+
+        Never transitions a board to IDLE/AVAILABLE and never creates/modifies remote_jobs.
+        """
+        if str(admin_user.get("role") or "") != "admin":
+            raise ServerStoreError(403, "admin_required", "Admin privileges required to resolve quarantine")
+        if self.is_startup_reconciling():
+            raise ServerStoreError(503, "startup_reconciling", "Server is completing startup reconciliation. Please retry shortly.")
+        bid = str(board_id or "").strip()
+        if not bid or not SAFE_ID_RE.match(bid):
+            raise ServerStoreError(400, "invalid_board_id", "Invalid board_id")
+        tgt = str(target_state or "").strip().lower()
+        if tgt not in ("manual_maintenance", CleanupState.UNKNOWN_DIRTY.value):
+            raise ServerStoreError(
+                400,
+                "invalid_target_state",
+                "Quarantine resolution target_state must be 'manual_maintenance' or 'unknown_dirty' (never 'idle')",
+            )
+        if not _is_valid_raw_token(manual_attestation_ref, max_len=128):
+            raise ServerStoreError(
+                400,
+                "invalid_attestation_ref",
+                "A non-empty manual_attestation_ref (<=128 chars, no control characters) is required",
+            )
+        clean_notes = _strip_ctrl(notes or "", 500)
+        res_id = f"mqr-{uuid.uuid4().hex}"
+        new_cycle_id = uuid.uuid4().hex
+        now_s = _iso(_now_dt())
+
+        with self._lock:
+            try:
+                board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (bid,)).fetchone()
+                if board is None:
+                    raise ServerStoreError(404, "board_not_found", f"Board '{bid}' not found")
+                prev_state = str(board["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                if prev_state not in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value):
+                    raise ServerStoreError(
+                        409,
+                        "not_quarantined",
+                        f"Board '{bid}' is in state '{prev_state}', not quarantined or cleanup_failed",
+                    )
+                if self._conn.execute(
+                    "SELECT 1 FROM reservations WHERE board_id = ? AND status IN ('active', 'releasing')",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_reserved", f"Board '{bid}' has an active or releasing reservation")
+                active_sql = _sql_in(ALL_ACTIVE_JOB_STATUSES)
+                if self._conn.execute(
+                    f"SELECT 1 FROM remote_jobs WHERE board_id = ? AND status IN ({active_sql})",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_busy", f"Board '{bid}' has an active job in progress")
+
+                maint_flag = 1 if tgt == "manual_maintenance" else 0
+                maint_note = f"Manual maintenance ({manual_attestation_ref})"[:200] if maint_flag else None
+                self._conn.execute(
+                    """
+                    UPDATE boards
+                    SET cleanup_state = ?,
+                        dirty_flag = 1,
+                        recovery_blocked = 1,
+                        recovery_reason = ?,
+                        cleanup_cycle_id = ?,
+                        maintenance_mode = ?,
+                        maintenance_note = ?,
+                        cleanup_error_json = NULL,
+                        last_cleaned_at = NULL,
+                        last_cleanup_job_id = NULL,
+                        last_clean_boot_id = NULL,
+                        last_clean_serial = NULL,
+                        last_clean_usb_path = NULL,
+                        last_clean_source = NULL,
+                        last_manual_verification_id = NULL,
+                        updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (
+                        tgt,
+                        f"Quarantine resolved to {tgt}; verified cleanup required",
+                        new_cycle_id,
+                        maint_flag,
+                        maint_note,
+                        now_s,
+                        bid,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO manual_quarantine_resolutions (
+                        resolution_id, board_id, admin_user_id, previous_cleanup_state,
+                        target_cleanup_state, manual_attestation_ref, investigation_notes,
+                        cleanup_cycle_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        res_id, bid, str(admin_user["user_id"]), prev_state,
+                        tgt, manual_attestation_ref, clean_notes, new_cycle_id, now_s,
+                    ),
+                )
+                self._conn.commit()
+            except ServerStoreError:
+                self._conn.rollback()
+                raise
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        self.audit(
+            "admin",
+            str(admin_user["user_id"]),
+            "quarantine_resolved",
+            "ok",
+            resource_type="board",
+            resource_id=bid,
+            details={
+                "resolution_id": res_id,
+                "previous_state": prev_state,
+                "target_state": tgt,
+                "manual_attestation_ref": manual_attestation_ref,
+                "cleanup_cycle_id": new_cycle_id,
+            },
+        )
+        return {
+            "resolution": {
+                "resolution_id": res_id,
+                "board_id": bid,
+                "admin_user_id": str(admin_user["user_id"]),
+                "previous_cleanup_state": prev_state,
+                "target_cleanup_state": tgt,
+                "manual_attestation_ref": manual_attestation_ref,
+                "investigation_notes": clean_notes,
+                "cleanup_cycle_id": new_cycle_id,
+                "created_at": now_s,
+            },
+            "board": self.get_board(bid),
+        }
+
+    def submit_manual_cleanup_verification(
+        self,
+        operator_user: Dict[str, object],
+        board_id: str,
+        *,
+        checklist_id: str,
+        checklist_revision: int,
+        cleanup_cycle_id: str,
+        board_identity_ref: str,
+        evidence_refs: List[str],
+        evidence_sha256: str,
+        notes: str = "",
+    ) -> Dict[str, object]:
+        """Workflow B Step 1: operator submits manual cleanup evidence bound to current cycle."""
+        if str(operator_user.get("role") or "") != "admin":
+            raise ServerStoreError(403, "admin_required", "Authorized operator/admin privileges required")
+        if self.is_startup_reconciling():
+            raise ServerStoreError(503, "startup_reconciling", "Server is completing startup reconciliation. Please retry shortly.")
+        bid = str(board_id or "").strip()
+        if not bid or not SAFE_ID_RE.match(bid):
+            raise ServerStoreError(400, "invalid_board_id", "Invalid board_id")
+        if not _is_valid_raw_token(cleanup_cycle_id, max_len=128):
+            raise ServerStoreError(400, "invalid_cleanup_cycle", "cleanup_cycle_id is required")
+        if not _is_valid_raw_token(board_identity_ref, max_len=128):
+            raise ServerStoreError(400, "invalid_board_identity", "board_identity_ref is required")
+        if not isinstance(evidence_refs, list) or not evidence_refs or len(evidence_refs) > 20:
+            raise ServerStoreError(400, "invalid_evidence_refs", "evidence_refs must be a non-empty list of 1..20 items")
+        clean_refs: List[str] = []
+        for er in evidence_refs:
+            if not _is_valid_raw_token(er, max_len=256):
+                raise ServerStoreError(400, "invalid_evidence_refs", "Each evidence reference must be a valid non-empty string")
+            clean_refs.append(er)
+        if not isinstance(evidence_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", evidence_sha256):
+            raise ServerStoreError(400, "invalid_evidence_sha256", "evidence_sha256 must be a 64-character lowercase hex digest")
+        clean_notes = _strip_ctrl(notes or "", 500)
+        ver_id = f"mcv-{uuid.uuid4().hex}"
+        now_s = _iso(_now_dt())
+
+        with self._lock:
+            try:
+                board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (bid,)).fetchone()
+                if board is None:
+                    raise ServerStoreError(404, "board_not_found", f"Board '{bid}' not found")
+                cstate = str(board["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                if cstate in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value):
+                    raise ServerStoreError(
+                        409,
+                        "board_quarantined",
+                        f"Board '{bid}' is quarantined; resolve quarantine via Workflow A before submitting manual cleanup verification",
+                    )
+                if self._conn.execute(
+                    "SELECT 1 FROM reservations WHERE board_id = ? AND status IN ('active', 'releasing')",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_reserved", f"Board '{bid}' has an active or releasing reservation")
+                active_sql = _sql_in(ALL_ACTIVE_JOB_STATUSES)
+                if self._conn.execute(
+                    f"SELECT 1 FROM remote_jobs WHERE board_id = ? AND status IN ({active_sql})",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_busy", f"Board '{bid}' has an active job in progress")
+                b_cycle = str(board["cleanup_cycle_id"] or "").strip()
+                if not b_cycle or b_cycle != cleanup_cycle_id:
+                    raise ServerStoreError(
+                        409,
+                        "cleanup_cycle_mismatch",
+                        "Submitted cleanup_cycle_id does not match the board's active cleanup_cycle_id",
+                    )
+                fam, cfg_prof = self._resolve_board_family_and_profile_locked(board)
+                try:
+                    spec = validate_checklist_reference(
+                        checklist_id, checklist_revision,
+                        board_family=fam, configuration_profile=cfg_prof,
+                    )
+                except ManualChecklistError as exc:
+                    raise ServerStoreError(400, exc.code, exc.message) from exc
+                slot_row = self._conn.execute(
+                    "SELECT ftdi_serial, usb_path FROM physical_slots WHERE slot_id = ?",
+                    (bid,),
+                ).fetchone()
+                if slot_row is not None:
+                    pin_ser = str(slot_row["ftdi_serial"] or "").strip().lower() or None
+                    pin_path = str(slot_row["usb_path"] or "").strip().lower() or None
+                    got_ref = board_identity_ref.lower()
+                    if pin_ser and got_ref != pin_ser:
+                        raise ServerStoreError(409, "board_identity_mismatch", f"board_identity_ref must match pinned serial for '{bid}'")
+                    if (not pin_ser) and pin_path and got_ref != pin_path:
+                        raise ServerStoreError(409, "board_identity_mismatch", f"board_identity_ref must match pinned usb_path for '{bid}'")
+
+                self._conn.execute(
+                    """
+                    INSERT INTO manual_cleanup_verifications (
+                        verification_id, board_id, cleanup_cycle_id, checklist_id,
+                        checklist_revision, operator_id, operator_performed_at,
+                        board_identity_ref, evidence_refs_json, evidence_sha256,
+                        notes, status, approver_id, approved_at, rejection_reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', NULL, NULL, NULL, ?)
+                    """,
+                    (
+                        ver_id, bid, cleanup_cycle_id, spec.checklist_id,
+                        spec.revision, str(operator_user["user_id"]), now_s,
+                        board_identity_ref, json.dumps(clean_refs), evidence_sha256,
+                        clean_notes, now_s,
+                    ),
+                )
+                self._conn.commit()
+            except ServerStoreError:
+                self._conn.rollback()
+                raise
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        self.audit(
+            "admin",
+            str(operator_user["user_id"]),
+            "manual_cleanup_submitted",
+            "ok",
+            resource_type="board",
+            resource_id=bid,
+            details={
+                "verification_id": ver_id,
+                "checklist_id": spec.checklist_id,
+                "checklist_revision": spec.revision,
+                "cleanup_cycle_id": cleanup_cycle_id,
+                "evidence_sha256": evidence_sha256,
+            },
+        )
+        return self.get_manual_cleanup_verification(ver_id)
+
+    def _mcv_row_to_dict(self, row: sqlite3.Row) -> Dict[str, object]:
+        try:
+            refs = json.loads(row["evidence_refs_json"]) if row["evidence_refs_json"] else []
+        except (TypeError, json.JSONDecodeError):
+            refs = []
+        return {
+            "verification_id": row["verification_id"],
+            "board_id": row["board_id"],
+            "cleanup_cycle_id": row["cleanup_cycle_id"],
+            "checklist_id": row["checklist_id"],
+            "checklist_revision": row["checklist_revision"],
+            "operator_id": row["operator_id"],
+            "operator_performed_at": row["operator_performed_at"],
+            "board_identity_ref": row["board_identity_ref"],
+            "evidence_refs": refs if isinstance(refs, list) else [],
+            "evidence_sha256": row["evidence_sha256"],
+            "notes": row["notes"],
+            "status": row["status"],
+            "approver_id": row["approver_id"],
+            "approved_at": row["approved_at"],
+            "rejection_reason": row["rejection_reason"],
+            "created_at": row["created_at"],
+        }
+
+    def get_manual_cleanup_verification(self, verification_id: str) -> Dict[str, object]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM manual_cleanup_verifications WHERE verification_id = ?",
+                (verification_id,),
+            ).fetchone()
+            if row is None:
+                raise ServerStoreError(404, "verification_not_found", f"Verification '{verification_id}' not found")
+            return self._mcv_row_to_dict(row)
+
+    def approve_manual_cleanup_verification(
+        self,
+        approver_user: Dict[str, object],
+        verification_id: str,
+        *,
+        decision: str = "approve",
+        reason: str = "",
+    ) -> Dict[str, object]:
+        """Workflow B Step 2: distinct authorized approver approves or rejects pending verification."""
+        if str(approver_user.get("role") or "") != "admin":
+            raise ServerStoreError(403, "admin_required", "Authorized approver/admin privileges required")
+        if self.is_startup_reconciling():
+            raise ServerStoreError(503, "startup_reconciling", "Server is completing startup reconciliation. Please retry shortly.")
+        vid = str(verification_id or "").strip()
+        dec = str(decision or "approve").strip().lower()
+        if dec not in ("approve", "reject"):
+            raise ServerStoreError(400, "invalid_decision", "decision must be 'approve' or 'reject'")
+        clean_reason = _strip_ctrl(reason or "", 300)
+        approver_id = str(approver_user["user_id"])
+        now_s = _iso(_now_dt())
+
+        with self._lock:
+            try:
+                vrow = self._conn.execute(
+                    "SELECT * FROM manual_cleanup_verifications WHERE verification_id = ?",
+                    (vid,),
+                ).fetchone()
+                if vrow is None:
+                    raise ServerStoreError(404, "verification_not_found", f"Verification '{vid}' not found")
+                if str(vrow["status"]) != "pending_approval":
+                    raise ServerStoreError(409, "verification_not_pending", f"Verification '{vid}' is already '{vrow['status']}'")
+                if approver_id == str(vrow["operator_id"]):
+                    raise ServerStoreError(
+                        403,
+                        "self_approval_forbidden",
+                        "Operator cannot approve or reject their own manual cleanup verification",
+                    )
+                bid = str(vrow["board_id"])
+                if dec == "reject":
+                    self._conn.execute(
+                        """
+                        UPDATE manual_cleanup_verifications
+                        SET status = 'rejected', approver_id = ?, approved_at = ?, rejection_reason = ?
+                        WHERE verification_id = ? AND status = 'pending_approval'
+                        """,
+                        (approver_id, now_s, clean_reason, vid),
+                    )
+                    self._conn.commit()
+                else:
+                    board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (bid,)).fetchone()
+                    if board is None:
+                        raise ServerStoreError(404, "board_not_found", f"Board '{bid}' not found")
+                    cstate = str(board["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                    if cstate in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value):
+                        raise ServerStoreError(409, "board_quarantined", f"Board '{bid}' is quarantined; cannot approve manual cleanup")
+                    if self._conn.execute(
+                        "SELECT 1 FROM reservations WHERE board_id = ? AND status IN ('active', 'releasing')",
+                        (bid,),
+                    ).fetchone():
+                        raise ServerStoreError(409, "board_reserved", f"Board '{bid}' has an active or releasing reservation")
+                    active_sql = _sql_in(ALL_ACTIVE_JOB_STATUSES)
+                    if self._conn.execute(
+                        f"SELECT 1 FROM remote_jobs WHERE board_id = ? AND status IN ({active_sql})",
+                        (bid,),
+                    ).fetchone():
+                        raise ServerStoreError(409, "board_busy", f"Board '{bid}' has an active job in progress")
+                    if str(board["cleanup_cycle_id"] or "") != str(vrow["cleanup_cycle_id"] or ""):
+                        raise ServerStoreError(
+                            409,
+                            "stale_verification_cycle",
+                            "Board cleanup_cycle_id rotated since submission; submit a fresh manual cleanup verification",
+                        )
+                    fam, cfg_prof = self._resolve_board_family_and_profile_locked(board)
+                    try:
+                        validate_checklist_reference(
+                            str(vrow["checklist_id"]),
+                            int(vrow["checklist_revision"]),
+                            board_family=fam,
+                            configuration_profile=cfg_prof,
+                        )
+                    except ManualChecklistError as exc:
+                        raise ServerStoreError(409, exc.code, exc.message) from exc
+                    cur = self._conn.execute(
+                        """
+                        UPDATE manual_cleanup_verifications
+                        SET status = 'approved', approver_id = ?, approved_at = ?, rejection_reason = NULL
+                        WHERE verification_id = ? AND status = 'pending_approval' AND operator_id != ?
+                        """,
+                        (approver_id, now_s, vid, approver_id),
+                    )
+                    if cur.rowcount != 1:
+                        raise ServerStoreError(409, "verification_race", "Verification state changed concurrently")
+                    self._conn.execute(
+                        """
+                        UPDATE boards
+                        SET cleanup_state = ?,
+                            dirty_flag = 0,
+                            recovery_blocked = 0,
+                            recovery_reason = NULL,
+                            maintenance_mode = 0,
+                            maintenance_note = NULL,
+                            cleanup_error_json = NULL,
+                            last_cleaned_at = ?,
+                            last_cleanup_job_id = NULL,
+                            last_clean_boot_id = NULL,
+                            last_clean_serial = NULL,
+                            last_clean_usb_path = NULL,
+                            last_clean_source = 'manual_verification',
+                            last_manual_verification_id = ?,
+                            updated_at = ?
+                        WHERE board_id = ?
+                        """,
+                        (CleanupState.IDLE.value, now_s, vid, now_s, bid),
+                    )
+                    self._conn.commit()
+            except ServerStoreError as exc:
+                self._conn.rollback()
+                if exc.code == "self_approval_forbidden":
+                    self.audit(
+                        "admin",
+                        approver_id,
+                        "manual_cleanup_self_approval_denied",
+                        "denied",
+                        resource_type="verification",
+                        resource_id=vid,
+                    )
+                raise
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        self.audit(
+            "admin",
+            approver_id,
+            "manual_cleanup_approved" if dec == "approve" else "manual_cleanup_rejected",
+            "ok",
+            resource_type="board",
+            resource_id=bid,
+            details={"verification_id": vid, "decision": dec, "reason": clean_reason},
+        )
+        return {
+            "verification": self.get_manual_cleanup_verification(vid),
+            "board": self.get_board(bid),
+        }
+
+    def list_manual_quarantine_resolutions(self, *, board_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, object]]:
+        lim = max(1, min(int(limit), 500))
+        with self._lock:
+            if board_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM manual_quarantine_resolutions WHERE board_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (board_id, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM manual_quarantine_resolutions ORDER BY created_at DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_manual_cleanup_verifications(
+        self,
+        *,
+        board_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, object]]:
+        lim = max(1, min(int(limit), 500))
+        clauses: List[str] = []
+        params: List[object] = []
+        if board_id:
+            clauses.append("board_id = ?")
+            params.append(board_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(str(status).strip().lower())
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM manual_cleanup_verifications {where_sql} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [self._mcv_row_to_dict(r) for r in rows]
+
+    def trigger_admin_cleanup(self, admin_user: Dict[str, object], board_id: str, *, reason: str = "") -> Dict[str, object]:
+        """Queue a fresh automated cleanup job for an admin-requested board (respects all safety gates)."""
+        if str(admin_user.get("role") or "") != "admin":
+            raise ServerStoreError(403, "admin_required", "Admin privileges required to trigger cleanup")
+        if self.is_startup_reconciling():
+            raise ServerStoreError(503, "startup_reconciling", "Server is completing startup reconciliation. Please retry shortly.")
+        bid = str(board_id or "").strip()
+        if not bid or not SAFE_ID_RE.match(bid):
+            raise ServerStoreError(400, "invalid_board_id", "Invalid board_id")
+        now_s = _iso(_now_dt())
+        new_cycle_id = uuid.uuid4().hex
+        jid = f"cln-{uuid.uuid4().hex[:16]}"
+        clean_reason = _strip_ctrl(reason or "admin_cleanup", 200)
+
+        with self._lock:
+            try:
+                board = self._conn.execute("SELECT * FROM boards WHERE board_id = ?", (bid,)).fetchone()
+                if board is None:
+                    raise ServerStoreError(404, "board_not_found", f"Board '{bid}' not found")
+                cstate = str(board["cleanup_state"] or CleanupState.UNKNOWN_DIRTY.value).strip().lower()
+                if cstate in (CleanupState.QUARANTINED.value, CleanupState.CLEANUP_FAILED.value):
+                    raise ServerStoreError(
+                        409,
+                        "board_quarantined",
+                        f"Board '{bid}' is quarantined; resolve quarantine via Workflow A before queuing cleanup",
+                    )
+                if self._conn.execute(
+                    "SELECT 1 FROM reservations WHERE board_id = ? AND status IN ('active', 'releasing')",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_reserved", f"Board '{bid}' has an active or releasing reservation")
+                active_sql = _sql_in(ALL_ACTIVE_JOB_STATUSES)
+                if self._conn.execute(
+                    f"SELECT 1 FROM remote_jobs WHERE board_id = ? AND status IN ({active_sql})",
+                    (bid,),
+                ).fetchone():
+                    raise ServerStoreError(409, "board_busy", f"Board '{bid}' has an active job in progress")
+                fam, cfg_prof = self._resolve_board_family_and_profile_locked(board)
+                bl = self._resolve_baseline_for_board(fam, cfg_prof)
+                if bl is None:
+                    raise ServerStoreError(404, "baseline_not_found", f"No cleanup baseline registered for board '{bid}'")
+                if not bl.auto_cleanup_supported:
+                    raise ServerStoreError(
+                        409,
+                        "auto_cleanup_disabled",
+                        f"Automatic cleanup is disabled for baseline '{bl.baseline_id}' pending physical validation",
+                    )
+                idem_key = build_idempotency_key(JobType.CLEANUP.value, bid, cleanup_cycle_id=new_cycle_id)
+                self._conn.execute(
+                    """
+                    UPDATE boards
+                    SET cleanup_state = ?,
+                        dirty_flag = 1,
+                        cleanup_cycle_id = ?,
+                        last_cleaned_at = NULL,
+                        last_cleanup_job_id = NULL,
+                        last_clean_boot_id = NULL,
+                        last_clean_serial = NULL,
+                        last_clean_usb_path = NULL,
+                        last_clean_source = NULL,
+                        last_manual_verification_id = NULL,
+                        cleanup_error_json = NULL,
+                        updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (CleanupState.RELEASE_REQUESTED.value, new_cycle_id, now_s, bid),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO remote_jobs (
+                        job_id, user_id, host_id, gateway_id, board_id, reservation_id,
+                        filename, bitstream_path, size_bytes, sha256, fpga_part,
+                        status, job_type, cleanup_baseline_id, cleanup_strategy,
+                        cleanup_cycle_id, idempotency_key, created_at, updated_at
+                    ) VALUES (?, ?, NULL, ?, ?, ?, 'cleanup', 'n/a', 0, ?, ?, 'queued', 'cleanup', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        jid, str(admin_user["user_id"]), str(board["gateway_id"]), bid,
+                        f"admin:{new_cycle_id}",
+                        "0" * 64, str(board["fpga_part"] or ""), bl.baseline_id,
+                        bl.cleanup_strategy.value, new_cycle_id, idem_key, now_s, now_s,
+                    ),
+                )
+                self._pending_cleanup_jobs.append(jid)
+                self._conn.commit()
+            except ServerStoreError:
+                self._conn.rollback()
+                raise
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        self.audit(
+            "admin",
+            str(admin_user["user_id"]),
+            "admin_cleanup_requested",
+            "ok",
+            resource_type="board",
+            resource_id=bid,
+            details={"job_id": jid, "baseline_id": bl.baseline_id, "cleanup_cycle_id": new_cycle_id, "reason": clean_reason},
+        )
+        return {
+            "cleanup_job_id": jid,
+            "cleanup_cycle_id": new_cycle_id,
+            "baseline_id": bl.baseline_id,
+            "board": self.get_board(bid),
+        }
 
