@@ -422,6 +422,54 @@
       return this.request("DELETE", `/api/v1/admin/slots/${encodeURIComponent(slotId)}`);
     }
 
+    adminListBaselines() {
+      return this.request("GET", "/api/v1/admin/baselines");
+    }
+
+    adminListManualChecklists(boardFamily = "") {
+      return this.request("GET", `/api/v1/admin/manual-checklists${this._qs(boardFamily ? { board_family: boardFamily } : {})}`);
+    }
+
+    adminListQuarantineResolutions(boardId = "") {
+      return this.request("GET", `/api/v1/admin/quarantine-resolutions${this._qs(boardId ? { board_id: boardId } : {})}`);
+    }
+
+    adminListManualVerifications(params = {}) {
+      return this.request("GET", `/api/v1/admin/manual-cleanup-verifications${this._qs(params)}`);
+    }
+
+    adminTriggerCleanup(boardId, reason = "") {
+      return this.request(
+        "POST",
+        `/api/v1/admin/boards/${encodeURIComponent(boardId)}/cleanup`,
+        { reason: String(reason || "") }
+      );
+    }
+
+    adminResolveQuarantine(boardId, payload) {
+      return this.request(
+        "POST",
+        `/api/v1/admin/boards/${encodeURIComponent(boardId)}/quarantine/resolve`,
+        payload
+      );
+    }
+
+    adminSubmitManualCleanup(boardId, payload) {
+      return this.request(
+        "POST",
+        `/api/v1/admin/boards/${encodeURIComponent(boardId)}/manual-cleanup-verify`,
+        payload
+      );
+    }
+
+    adminApproveManualCleanup(verificationId, decision = "approve", reason = "") {
+      return this.request(
+        "POST",
+        `/api/v1/manual-cleanup-verifications/${encodeURIComponent(verificationId)}/approve`,
+        { decision: String(decision || "approve"), reason: String(reason || "") }
+      );
+    }
+
     async adminDownloadCsv(kind) {
       const allowed = ["users", "jobs", "reservations", "audit"];
       if (!allowed.includes(kind)) {

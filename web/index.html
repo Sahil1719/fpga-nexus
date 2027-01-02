@@ -1320,6 +1320,77 @@
           <div class="panel">
             <div class="panel-head">
               <div>
+                <h3>Manual Cleanup Verifications (Dual Control — Workflow B)</h3>
+                <p>Requires two distinct authorized administrators: operator submission and independent approver sign-off.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Verification ID</th>
+                    <th>Board</th>
+                    <th>Checklist</th>
+                    <th>Cycle</th>
+                    <th>Evidence SHA-256</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="a-mcv-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Golden Cleanup Baselines (Safety Gate)</h3>
+                <p>Automatic cleanup stays disabled until each baseline passes physical hardware validation.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Baseline ID</th>
+                    <th>Board Family</th>
+                    <th>Strategy</th>
+                    <th>Auto Cleanup</th>
+                    <th>Validation</th>
+                  </tr>
+                </thead>
+                <tbody id="a-baselines-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Versioned Manual Cleanup Checklists</h3>
+                <p>Approved revision-pinned checklists required by Workflow B submissions.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Checklist ID</th>
+                    <th>Rev</th>
+                    <th>Board Family</th>
+                    <th>Title</th>
+                    <th>Steps</th>
+                  </tr>
+                </thead>
+                <tbody id="a-checklists-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
                 <h3>Supported Board Profiles (Static Reference)</h3>
                 <p>Configured capability profiles on the server. Does not imply physical attachment.</p>
               </div>

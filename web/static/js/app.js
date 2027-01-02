@@ -195,6 +195,9 @@
   }
 
   function boardDisplayStatus(b) {
+    if (b.display_status === "RECONCILING" || b.reconciliation_state === "pending") {
+      return "RECONCILING";
+    }
     if (b.display_status === "QUARANTINED" || b.cleanup_state === "quarantined" || b.cleanup_state === "cleanup_failed") {
       return "QUARANTINED";
     }
@@ -203,7 +206,7 @@
     if (b.availability === "cleaning" || b.cleanup_state === "release_requested" || b.cleanup_state === "cleaning") {
       return "CLEANING";
     }
-    if (b.display_status === "CLEANUP REQUIRED") return "CLEANUP REQUIRED";
+    if (b.recovery_blocked || b.display_status === "CLEANUP REQUIRED") return "CLEANUP REQUIRED";
     if (b.availability === "maintenance") return "MAINTENANCE";
     if (b.availability === "offline" || b.availability === "unavailable") {
       return b.display_status === "FAULT" ? "FAULT" : "NOT AVAILABLE";
@@ -1025,7 +1028,7 @@
       const reason = document.createElement("p");
       const isMaint = b.availability === "maintenance" || b.display_status === "QUARANTINED";
       const isCleaning = b.availability === "cleaning" || ["release_requested", "cleaning", "verifying_clean"].includes(b.cleanup_state);
-      const blocked = ["offline", "unavailable", "unknown"].includes(b.availability) || b.display_status === "CLEANUP REQUIRED" || globalMaint;
+      const blocked = ["offline", "unavailable", "unknown"].includes(b.availability) || b.display_status === "CLEANUP REQUIRED" || Boolean(b.recovery_blocked) || label === "RECONCILING" || globalMaint;
       reason.className = `board-reason${isMaint || globalMaint ? " maint-note" : isCleaning ? "" : blocked ? " blocked" : ""}`;
       reason.textContent = globalMaint ? "Platform is currently in maintenance mode." : (b.status_reason || "");
 
@@ -1044,6 +1047,7 @@
         btn.type = "button";
         btn.disabled = true;
         if (globalMaint) btn.textContent = "Maintenance";
+        else if (label === "RECONCILING") btn.textContent = "Reconciling...";
         else if (label === "QUARANTINED") btn.textContent = "Quarantined";
         else if (label === "WAITING FOR JOB") btn.textContent = "Waiting...";
         else if (label === "CLEANING" || label === "VERIFYING CLEAN") btn.textContent = "Cleaning...";

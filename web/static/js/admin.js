@@ -706,9 +706,12 @@
   }
 
   async function loadHardware() {
-    const [bRes, pRes] = await Promise.all([
+    const [bRes, pRes, blRes, clRes, mcvRes] = await Promise.all([
       state.api.adminListBoards(),
       state.api.listBoardProfiles(),
+      state.api.adminListBaselines().catch(() => ({ baselines: [] })),
+      state.api.adminListManualChecklists().catch(() => ({ checklists: [] })),
+      state.api.adminListManualVerifications({ limit: 50 }).catch(() => ({ verifications: [] })),
     ]);
     state.boards = bRes.boards || [];
     state.gateways = bRes.gateways || [];
@@ -716,6 +719,9 @@
     state.slots = bRes.slots || [];
     state.unassignedDevices = bRes.unassigned_devices || [];
     state.mdpConfigs = bRes.mdp_configs || [];
+    state.baselines = blRes.baselines || [];
+    state.checklists = clRes.checklists || [];
+    state.manualVerifications = mcvRes.verifications || [];
     setTopStatus();
 
     const grid = $("a-boards-grid");
@@ -790,6 +796,8 @@
         }
         addSpec("Last Scan", b.last_scan_at ? state.helpers.fmtTime(b.last_scan_at) : "Never scanned");
         addSpec("Cleanup State", `${b.cleanup_state || "unknown_dirty"} (dirty=${b.dirty_flag ? "yes" : "no"})`, true);
+        addSpec("Recovery", `${b.reconciliation_state || "done"}${b.recovery_blocked ? " · BLOCKED" : ""}`, true);
+        addSpec("Clean Source", b.last_clean_source || "none", true);
         addSpec("Auto Cleanup", b.auto_cleanup_supported ? "Enabled" : "Disabled (manual/pending)");
         addSpec("Reservation", b.reservation ? `${b.reservation.username} (exp ${state.helpers.fmtShortTime(b.reservation.expires_at)})` : "Unreserved");
 
@@ -854,6 +862,92 @@
           actions.appendChild(bMaint);
         }
 
+        const bClean = document.createElement("button");
+        bClean.className = "btn btn-secondary btn-xs";
+        bClean.type = "button";
+        bClean.textContent = "Re-run Cleanup";
+        bClean.disabled = !b.auto_cleanup_supported || isQuar || Boolean(b.reservation);
+        bClean.title = !b.auto_cleanup_supported
+          ? "Automatic cleanup disabled pending physical validation"
+          : (isQuar ? "Resolve quarantine first" : "Queue verified cleanup job");
+        bClean.addEventListener("click", async () => {
+          try {
+            const out = await state.api.adminTriggerCleanup(b.board_id, "admin_rerun");
+            state.helpers.toast(`Queued cleanup job '${out.cleanup_job_id}' for '${b.board_id}'`);
+            loadHardware();
+          } catch (err) {
+            state.helpers.toast(err.message, "error");
+          }
+        });
+        actions.appendChild(bClean);
+
+        if (isQuar) {
+          const bResQ = document.createElement("button");
+          bResQ.className = "btn btn-primary btn-xs";
+          bResQ.type = "button";
+          bResQ.textContent = "Resolve Quarantine";
+          bResQ.addEventListener("click", async () => {
+            const targetState = window.prompt("Target state ('manual_maintenance' or 'unknown_dirty'):", "manual_maintenance");
+            if (!targetState) return;
+            const ref = window.prompt("Manual attestation reference (e.g. INC-2027-001):", "");
+            if (!ref) return;
+            const notes = window.prompt("Investigation notes (optional):", "") || "";
+            try {
+              await state.api.adminResolveQuarantine(b.board_id, {
+                target_state: targetState.trim(),
+                manual_attestation_ref: ref.trim(),
+                notes: notes.trim(),
+              });
+              state.helpers.toast(`Quarantine resolved for '${b.board_id}' (${targetState.trim()})`);
+              loadHardware();
+            } catch (err) {
+              state.helpers.toast(err.message, "error");
+            }
+          });
+          actions.appendChild(bResQ);
+        } else if (b.dirty_flag || b.recovery_blocked || b.cleanup_state !== "idle") {
+          const bMcv = document.createElement("button");
+          bMcv.className = "btn btn-secondary btn-xs";
+          bMcv.type = "button";
+          bMcv.textContent = "Submit Manual Verify";
+          bMcv.addEventListener("click", async () => {
+            const matching = (state.checklists || []).filter(
+              (c) => c.board_family === (b.profile_id || b.board_id) && (!c.configuration_profile || c.configuration_profile === b.configuration_profile)
+            );
+            const defCl = matching[0] || (state.checklists || [])[0];
+            const cid = window.prompt("Checklist ID:", defCl ? defCl.checklist_id : "");
+            if (!cid) return;
+            const crevRaw = window.prompt("Checklist revision:", defCl ? String(defCl.revision) : "1");
+            const crev = Number.parseInt(crevRaw || "", 10);
+            if (!Number.isInteger(crev) || crev < 1) {
+              state.helpers.toast("Checklist revision must be a positive integer", "error");
+              return;
+            }
+            const ident = window.prompt("Verified board identity (serial or USB path):", b.registered_ftdi_serial || b.registered_usb_path || "");
+            if (!ident) return;
+            const evRef = window.prompt("Evidence reference (log/photo path or ticket):", "");
+            if (!evRef) return;
+            const evSha = window.prompt("Evidence SHA-256 (64 lowercase hex):", "");
+            if (!evSha) return;
+            try {
+              const out = await state.api.adminSubmitManualCleanup(b.board_id, {
+                checklist_id: cid.trim(),
+                checklist_revision: crev,
+                cleanup_cycle_id: b.cleanup_cycle_id || "",
+                board_identity_ref: ident.trim(),
+                evidence_refs: [evRef.trim()],
+                evidence_sha256: evSha.trim().toLowerCase(),
+                notes: "",
+              });
+              state.helpers.toast(`Submitted verification '${out.verification.verification_id}' for independent approval`);
+              loadHardware();
+            } catch (err) {
+              state.helpers.toast(err.message, "error");
+            }
+          });
+          actions.appendChild(bMcv);
+        }
+
         card.append(head, probes, spec, reason, actions);
         grid.appendChild(card);
       });
@@ -892,6 +986,131 @@
         tdB.textContent = (gw.board_ids || []).join(", ") || "-";
         tr.append(tdId, tdN, tdS, tdSock, tdAge, tdLast, tdB);
         gwt.appendChild(tr);
+      });
+    }
+
+    // M25.4 Manual Cleanup Verifications (dual-control approval queue)
+    const mcvBody = $("a-mcv-tbody");
+    if (mcvBody) {
+      mcvBody.textContent = "";
+      if (!state.manualVerifications.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.className = "empty-cell";
+        td.textContent = "No manual cleanup verifications recorded.";
+        tr.appendChild(td);
+        mcvBody.appendChild(tr);
+      } else {
+        state.manualVerifications.forEach((v) => {
+          const tr = document.createElement("tr");
+          const tdId = document.createElement("td");
+          tdId.className = "mono small";
+          tdId.textContent = v.verification_id;
+          const tdB = document.createElement("td");
+          tdB.className = "mono";
+          tdB.textContent = v.board_id;
+          const tdC = document.createElement("td");
+          tdC.className = "mono small";
+          tdC.textContent = `${v.checklist_id} r${v.checklist_revision}`;
+          const tdCyc = document.createElement("td");
+          tdCyc.className = "mono small";
+          tdCyc.textContent = String(v.cleanup_cycle_id || "").slice(0, 12);
+          const tdSha = document.createElement("td");
+          tdSha.className = "mono small";
+          tdSha.textContent = String(v.evidence_sha256 || "").slice(0, 12);
+          const tdSt = document.createElement("td");
+          tdSt.appendChild(state.helpers.makeBadge(v.status));
+          const tdAct = document.createElement("td");
+          if (v.status === "pending_approval") {
+            const isSelf = state.user && v.operator_id === state.user.user_id;
+            const bApp = document.createElement("button");
+            bApp.className = "btn btn-primary btn-xs";
+            bApp.type = "button";
+            bApp.textContent = "Approve";
+            bApp.disabled = Boolean(isSelf);
+            if (isSelf) bApp.title = "Distinct authorized approver required";
+            bApp.addEventListener("click", async () => {
+              try {
+                await state.api.adminApproveManualCleanup(v.verification_id, "approve", "");
+                state.helpers.toast(`Approved verification '${v.verification_id}'`);
+                loadHardware();
+              } catch (err) {
+                state.helpers.toast(err.message, "error");
+              }
+            });
+            const bRej = document.createElement("button");
+            bRej.className = "btn btn-danger btn-xs";
+            bRej.type = "button";
+            bRej.textContent = "Reject";
+            bRej.disabled = Boolean(isSelf);
+            bRej.addEventListener("click", async () => {
+              const reason = window.prompt("Rejection reason:", "") || "";
+              try {
+                await state.api.adminApproveManualCleanup(v.verification_id, "reject", reason.trim());
+                state.helpers.toast(`Rejected verification '${v.verification_id}'`);
+                loadHardware();
+              } catch (err) {
+                state.helpers.toast(err.message, "error");
+              }
+            });
+            tdAct.append(bApp, document.createTextNode(" "), bRej);
+          } else {
+            tdAct.className = "muted small";
+            tdAct.textContent = v.approver_id ? `by ${String(v.approver_id).slice(0, 8)}` : "-";
+          }
+          tr.append(tdId, tdB, tdC, tdCyc, tdSha, tdSt, tdAct);
+          mcvBody.appendChild(tr);
+        });
+      }
+    }
+
+    // M25.4 Golden Cleanup Baselines table (read-only safety gate view)
+    const blBody = $("a-baselines-tbody");
+    if (blBody) {
+      blBody.textContent = "";
+      state.baselines.forEach((bl) => {
+        const tr = document.createElement("tr");
+        const tdId = document.createElement("td");
+        tdId.className = "mono small";
+        tdId.textContent = bl.baseline_id;
+        const tdF = document.createElement("td");
+        tdF.className = "mono small";
+        tdF.textContent = bl.board_family;
+        const tdS = document.createElement("td");
+        tdS.className = "mono small";
+        tdS.textContent = bl.cleanup_strategy;
+        const tdA = document.createElement("td");
+        tdA.appendChild(state.helpers.makeBadge(bl.auto_cleanup_supported ? "enabled" : "disabled"));
+        const tdV = document.createElement("td");
+        tdV.appendChild(state.helpers.makeBadge(bl.physical_validation_status || "pending"));
+        tr.append(tdId, tdF, tdS, tdA, tdV);
+        blBody.appendChild(tr);
+      });
+    }
+
+    // M25.4 Versioned Manual Checklists table
+    const clBody = $("a-checklists-tbody");
+    if (clBody) {
+      clBody.textContent = "";
+      state.checklists.forEach((cl) => {
+        const tr = document.createElement("tr");
+        const tdId = document.createElement("td");
+        tdId.className = "mono small";
+        tdId.textContent = cl.checklist_id;
+        const tdR = document.createElement("td");
+        tdR.className = "mono";
+        tdR.textContent = String(cl.revision);
+        const tdF = document.createElement("td");
+        tdF.className = "mono small";
+        tdF.textContent = cl.board_family;
+        const tdT = document.createElement("td");
+        tdT.textContent = cl.title;
+        const tdN = document.createElement("td");
+        tdN.className = "muted small";
+        tdN.textContent = `${(cl.items || []).length} checks`;
+        tr.append(tdId, tdR, tdF, tdT, tdN);
+        clBody.appendChild(tr);
       });
     }
 
