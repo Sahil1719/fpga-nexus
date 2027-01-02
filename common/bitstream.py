@@ -982,8 +982,9 @@ def _extract_ascii_part_match(data: bytes, expected_part: str) -> Optional[str]:
     if not m_parts:
         return None
     found_strs = [p.decode("ascii", errors="ignore") for p in m_parts]
-    if any(exp_u.startswith(fs[:9]) or fs.startswith(exp_u[:9]) or fs.startswith(exp_short[:9]) for fs in found_strs):
-        return found_strs[0]
+    for fs in found_strs:
+        if exp_u.startswith(fs[:9]) or fs.startswith(exp_u[:9]) or fs.startswith(exp_short[:9]):
+            return fs
     return found_strs[0]
 
 

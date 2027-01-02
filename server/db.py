@@ -31,8 +31,9 @@ from common.baselines import (
     GoldenBaselineSpec,
     get_baseline_for_board,
 )
-from common.boards import SUPPORTED_BOARDS
+from common.boards import SUPPORTED_BOARDS, get_board_profile_any
 from common.manual_checklists import ManualChecklistError, validate_checklist_reference
+from common.slot_configs import default_slot_config_for_family, get_slot_config
 from common.jobs import (
     ALL_ACTIVE_JOB_STATUSES,
     ALL_INFLIGHT_JOB_STATUSES,
@@ -2346,22 +2347,44 @@ class CentralStore:
         gateway_id = str(payload.get("gateway_id") or "").strip()
         if not gateway_id:
             raise ServerStoreError(400, "invalid_gateway_id", "gateway_id is required")
-        cfg_id = str(payload.get("configuration_profile") or "").strip().lower()
-        try:
-            cfg = get_mdp_config(cfg_id)
-        except ValueError as exc:
-            raise ServerStoreError(400, "invalid_configuration_profile", str(exc)) from exc
-        board_family = str(payload.get("board_family") or cfg.board_family).strip().lower()
+        raw_family = str(payload.get("board_family") or "").strip().lower()
+        raw_cfg = str(payload.get("configuration_profile") or "").strip().lower()
+        if raw_cfg:
+            try:
+                cfg = get_slot_config(raw_cfg)
+            except ValueError as exc:
+                raise ServerStoreError(400, "invalid_configuration_profile", str(exc)) from exc
+        elif raw_family:
+            cfg = default_slot_config_for_family(raw_family)
+            if cfg is None:
+                raise ServerStoreError(
+                    400,
+                    "invalid_configuration_profile",
+                    f"configuration_profile is required for board_family '{raw_family}'",
+                )
+        else:
+            raise ServerStoreError(400, "invalid_configuration_profile", "configuration_profile is required")
+        board_family = raw_family or cfg.board_family
         if board_family != cfg.board_family:
-            raise ServerStoreError(400, "configuration_family_mismatch", f"'{cfg_id}' requires board_family '{cfg.board_family}'")
+            raise ServerStoreError(400, "configuration_family_mismatch", f"'{cfg.config_id}' requires board_family '{cfg.board_family}'")
+        try:
+            prof = get_board_profile_any(board_family)
+        except ValueError as exc:
+            raise ServerStoreError(400, "invalid_board_family", str(exc)) from exc
+        if not prof.enabled and payload.get("enabled") is True:
+            raise ServerStoreError(
+                409,
+                "board_family_disabled",
+                f"Board family '{board_family}' is disabled pending physical hardware validation",
+            )
         ser, up = self._validate_slot_identity_fields(payload.get("ftdi_serial"), payload.get("usb_path"))
         display_name = _strip_ctrl(str(payload.get("display_name") or cfg.display_name), 100)
-        enabled = 1 if payload.get("enabled", True) else 0
+        enabled = (1 if payload.get("enabled", True) else 0) if prof.enabled else 0
+        prog_enabled_val = 1 if (cfg.programming_enabled and prof.enabled) else 0
         cfg_verified = 1 if payload.get("configuration_verified", False) else 0
         notes = _strip_ctrl(str(payload.get("notes") or ""), 500)
         now = _iso(_now_dt())
-        prof = SUPPORTED_BOARDS.get(board_family)
-        fpga_part = prof.fpga_part if prof is not None else "iCE40UP5K-UWG30"
+        fpga_part = prof.fpga_part
         with self._lock:
             gw = self._conn.execute("SELECT 1 FROM gateways WHERE gateway_id = ?", (gateway_id,)).fetchone()
             if gw is None:
@@ -2399,7 +2422,7 @@ class CentralStore:
                         json.dumps(list(cfg.supported_programming_methods)),
                         enabled,
                         cfg_verified,
-                        1 if cfg.programming_enabled else 0,
+                        prog_enabled_val,
                         notes,
                         now,
                     ),
@@ -2443,16 +2466,25 @@ class CentralStore:
                 raise ServerStoreError(404, "slot_not_found", f"Slot '{sid}' not found")
             cfg_id = str(payload.get("configuration_profile") if "configuration_profile" in payload else row["configuration_profile"]).strip().lower()
             try:
-                cfg = get_mdp_config(cfg_id)
+                cfg = get_slot_config(cfg_id)
             except ValueError as exc:
                 raise ServerStoreError(400, "invalid_configuration_profile", str(exc)) from exc
             if cfg.board_family != row["board_family"]:
                 raise ServerStoreError(400, "configuration_family_mismatch", f"'{cfg_id}' does not match '{row['board_family']}'")
+            prof = SUPPORTED_BOARDS.get(str(row["board_family"]).lower())
+            prof_enabled = bool(prof.enabled) if prof is not None else False
+            if not prof_enabled and payload.get("enabled") is True:
+                raise ServerStoreError(
+                    409,
+                    "board_family_disabled",
+                    f"Board family '{row['board_family']}' is disabled pending physical hardware validation",
+                )
             raw_ser = payload["ftdi_serial"] if "ftdi_serial" in payload else row["ftdi_serial"]
             raw_up = payload["usb_path"] if "usb_path" in payload else row["usb_path"]
             ser, up = self._validate_slot_identity_fields(raw_ser, raw_up)
             display_name = _strip_ctrl(str(payload.get("display_name") if "display_name" in payload else row["display_name"]), 100)
-            enabled = (1 if payload["enabled"] else 0) if "enabled" in payload else int(row["enabled"])
+            enabled = ((1 if payload["enabled"] else 0) if "enabled" in payload else int(row["enabled"])) if prof_enabled else 0
+            prog_enabled_val = 1 if (cfg.programming_enabled and prof_enabled) else 0
             cfg_verified = (1 if payload["configuration_verified"] else 0) if "configuration_verified" in payload else int(row["configuration_verified"])
             notes = _strip_ctrl(str(payload.get("notes") if "notes" in payload else row["notes"]), 500)
             identity_or_cfg_changed = (
@@ -2503,7 +2535,7 @@ class CentralStore:
                         json.dumps(list(cfg.supported_programming_methods)),
                         enabled,
                         cfg_verified,
-                        1 if cfg.programming_enabled else 0,
+                        prog_enabled_val,
                         notes,
                         now,
                         sid,
@@ -2516,10 +2548,35 @@ class CentralStore:
                 if "usb_path" in msg:
                     raise ServerStoreError(409, "duplicate_usb_path", f"USB path '{up}' is already assigned to another slot") from exc
                 raise ServerStoreError(409, "slot_conflict", str(exc)) from exc
-            self._conn.execute(
-                "UPDATE boards SET display_name = ?, configuration_profile = ?, updated_at = ? WHERE board_id = ?",
-                (display_name, cfg.config_id, now, sid),
-            )
+            if identity_or_cfg_changed:
+                self._conn.execute(
+                    """
+                    UPDATE boards
+                    SET display_name = ?,
+                        configuration_profile = ?,
+                        dirty_flag = 1,
+                        cleanup_state = CASE
+                            WHEN cleanup_state IN ('quarantined', 'cleanup_failed') THEN cleanup_state
+                            ELSE 'unknown_dirty'
+                        END,
+                        cleanup_cycle_id = ?,
+                        last_cleaned_at = NULL,
+                        last_cleanup_job_id = NULL,
+                        last_clean_boot_id = NULL,
+                        last_clean_serial = NULL,
+                        last_clean_usb_path = NULL,
+                        last_clean_source = NULL,
+                        last_manual_verification_id = NULL,
+                        updated_at = ?
+                    WHERE board_id = ?
+                    """,
+                    (display_name, cfg.config_id, uuid.uuid4().hex, now, sid),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE boards SET display_name = ?, configuration_profile = ?, updated_at = ? WHERE board_id = ?",
+                    (display_name, cfg.config_id, now, sid),
+                )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM physical_slots WHERE slot_id = ?", (sid,)).fetchone()
             out = self._slot_row_to_dict(updated)
@@ -3075,14 +3132,19 @@ class CentralStore:
         cfg_obj = None
         if cfg_prof_id:
             try:
-                cfg_obj = get_mdp_config(cfg_prof_id)
+                cfg_obj = get_slot_config(cfg_prof_id)
             except ValueError:
                 cfg_obj = None
-        slot_enabled = bool(slot_row["enabled"]) if slot_row is not None else True
-        prog_enabled = (
-            bool(slot_row["programming_enabled"])
+        prof_any = (
+            SUPPORTED_BOARDS.get(str(slot_row["board_family"]).lower())
             if slot_row is not None
-            else (bool(cfg_obj.programming_enabled) if cfg_obj is not None else True)
+            else SUPPORTED_BOARDS.get(str(row["board_id"]).lower())
+        )
+        family_enabled = bool(prof_any.enabled) if prof_any is not None else True
+        slot_enabled = (bool(slot_row["enabled"]) if slot_row is not None else True) and family_enabled
+        prog_enabled = (
+            (bool(slot_row["programming_enabled"]) if slot_row is not None else (bool(cfg_obj.programming_enabled) if cfg_obj is not None else True))
+            and family_enabled
         )
         supported_targets = (
             json.loads(slot_row["supported_targets_json"])
@@ -3145,8 +3207,9 @@ class CentralStore:
         )
         baseline_auto_cleanup = False
         baseline_id = None
-        if profile is not None:
-            bl = self._resolve_baseline_for_board(profile.board_id, cfg_prof_id)
+        bl_prof_id = profile.board_id if profile is not None else (prof_any.board_id if prof_any is not None else None)
+        if bl_prof_id is not None:
+            bl = self._resolve_baseline_for_board(bl_prof_id, cfg_prof_id)
             if bl is not None:
                 baseline_auto_cleanup = bool(bl.auto_cleanup_supported)
                 baseline_id = bl.baseline_id

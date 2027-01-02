@@ -29,6 +29,7 @@ from gateway.config import GatewayConfig
 from gateway.hardware.detector import (
     _has_passive_usb_identity,
     detect_usb,
+    detect_usb_blaster2,
     detect_usb_serial,
     device_matches_profile,
     normalize_jtag_idcode,
@@ -233,13 +234,15 @@ class BoardManager:
         _ = passive_only is not False
         inst = self._get_instance(board_id)
         profile = inst.profile
-        if self._usb_detector is not None:
+        if self._usb_detector is not None and self._usb_detector is not detect_usb:
             usb_raw = self._usb_detector()
-        elif self._scanner is scan_hardware:
+        elif self._usb_detector is detect_usb or self._scanner is scan_hardware:
             if profile.transport == "usb_cdc":
                 usb_raw = detect_usb_serial(usb_vid=profile.usb_vid, usb_pid=profile.usb_pid)
+            elif profile.transport == "usb_blaster2":
+                usb_raw = detect_usb_blaster2()
             else:
-                usb_raw = detect_usb()
+                usb_raw = self._usb_detector() if self._usb_detector is not None else detect_usb()
         else:
             # Fail closed: never invoke an active scanner for local USB enumeration.
             return []
@@ -306,7 +309,11 @@ class BoardManager:
                         """
                         UPDATE board_states
                         SET ftdi_serial = ?, usb_path = ?, configuration_profile = ?,
-                            dirty_flag = 1, cleanup_state = 'unknown_dirty',
+                            dirty_flag = 1,
+                            cleanup_state = CASE
+                                WHEN cleanup_state IN ('quarantined', 'cleanup_failed') THEN cleanup_state
+                                ELSE 'unknown_dirty'
+                            END,
                             last_cleaned_at = NULL, last_clean_job_id = NULL,
                             last_clean_boot_id = NULL, last_clean_serial = NULL,
                             last_clean_usb_path = NULL, clean_confirmed_by_server = 0,
@@ -328,7 +335,11 @@ class BoardManager:
                 self._conn.execute(
                     """
                     UPDATE board_states
-                    SET dirty_flag = 1, cleanup_state = 'unknown_dirty',
+                    SET dirty_flag = 1,
+                        cleanup_state = CASE
+                            WHEN cleanup_state IN ('quarantined', 'cleanup_failed') THEN cleanup_state
+                            ELSE 'unknown_dirty'
+                        END,
                         last_cleaned_at = NULL, last_clean_job_id = NULL,
                         last_clean_boot_id = NULL, last_clean_serial = NULL,
                         last_clean_usb_path = NULL, clean_confirmed_by_server = 0,
@@ -375,13 +386,17 @@ class BoardManager:
             usb = scan.get("usb") if isinstance(scan, dict) and isinstance(scan.get("usb"), dict) else {}
             raw_devs = usb.get("devices") if isinstance(usb, dict) and isinstance(usb.get("devices"), list) else []
 
-        # Also enumerate USB-CDC serial boards (e.g. Shrike-lite RP2040) when using real detector.
+        # Also enumerate USB-CDC (Shrike-lite) and passive USB-Blaster II (DE10-Standard) when using real detector.
         raw_cdc_devs: List[Dict[str, object]] = []
+        raw_blaster_devs: List[Dict[str, object]] = []
         if self._usb_detector is detect_usb:
             cdc_scan = detect_usb_serial()
             if isinstance(cdc_scan, dict) and isinstance(cdc_scan.get("devices"), list):
                 raw_cdc_devs = [d for d in cdc_scan["devices"] if isinstance(d, dict)]
-        combined_devs = list(raw_devs) + raw_cdc_devs
+            blaster_scan = detect_usb_blaster2()
+            if isinstance(blaster_scan, dict) and isinstance(blaster_scan.get("devices"), list):
+                raw_blaster_devs = [d for d in blaster_scan["devices"] if isinstance(d, dict)]
+        combined_devs = list(raw_devs) + raw_cdc_devs + raw_blaster_devs
         now_s = _iso(_utc_now_dt())
 
         with self._lock:

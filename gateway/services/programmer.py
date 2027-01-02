@@ -43,6 +43,7 @@ from common.boards import BoardProfile, UnsupportedBoardError, get_board_profile
 from gateway.config import GatewayConfig
 from gateway.hardware.detector import (
     build_iceprog_device_arg,
+    derive_quartus_cable_selector,
     device_matches_profile,
     find_iceprog_executable,
     find_mpremote_executable,
@@ -523,11 +524,15 @@ def build_quartus_pgm_command(
         raise ValueError("quartus_pgm executable path must not be empty")
     if Path(bitstream_path).suffix.lower() != ".sof":
         raise ValueError("quartus_pgm SRAM adapter accepts .sof files only (flash formats/.rbf refused)")
+    if profile.jtag_index_chain is not None and int(profile.jtag_index_chain) != 2:
+        raise ValueError(
+            f"Profile '{profile.board_id}' JTAG chain index must be 2 for DE10-Standard FPGA fabric; got {profile.jtag_index_chain}"
+        )
     if chain_index != 2:
         raise ValueError(
             f"DE10-Standard FPGA fabric resides at JTAG chain index @2 (SOCVHPS occupies @1); got @{chain_index}"
         )
-    if any(ch in str(bitstream_path) for ch in (";", "\x00", "\n", "\r")):
+    if any(ch in str(bitstream_path) for ch in (";", "@", "\x00", "\n", "\r")):
         raise ValueError("Disallowed characters in bitstream path for quartus_pgm")
     safe_cable = validate_quartus_cable(cable_selector)
     return [str(executable), "-c", safe_cable, "-o", f"p;{bitstream_path}@{chain_index}"]
@@ -707,7 +712,7 @@ class FPGAProgrammer:
             )
 
         devices = usb.get("devices") if isinstance(usb.get("devices"), list) else []
-        if slot_inst is not None and slot_inst.configuration_profile is not None:
+        if slot_inst is not None and (slot_inst.configuration_profile is not None or slot_inst.ftdi_serial or slot_inst.usb_path):
             matching_usb, slot_err = match_device_to_slot(devices, slot_inst)
             if busdev_num:
                 matching_usb = [d for d in matching_usb if d.get("busdev_num") == busdev_num]
@@ -859,20 +864,38 @@ class FPGAProgrammer:
         response["fpga_part"] = profile.fpga_part
         response["programming_mode"] = profile.programming_mode
         response["verification_scope"] = _verification_scope_for_profile(profile)
-        if slot_inst is not None and slot_inst.configuration_profile is not None:
-            response["configuration_profile"] = slot_inst.configuration_profile
+        if slot_inst is not None:
+            if slot_inst.configuration_profile is not None:
+                response["configuration_profile"] = slot_inst.configuration_profile
+            if not profile.enabled:
+                return finalize(
+                    JobStatus.FAILED,
+                    "board_disabled",
+                    f"Board family '{profile.board_id}' is disabled pending physical hardware validation",
+                )
             if not slot_inst.enabled:
                 return finalize(JobStatus.FAILED, "slot_disabled", f"Slot '{resolved_bid}' is disabled")
             if not slot_inst.programming_enabled or (
                 profile.programmer_kind == "ice40_iceprog"
+                and slot_inst.configuration_profile is not None
                 and "iceprog_cram_s" not in slot_inst.supported_programming_methods
+            ) or (
+                profile.programmer_kind == "intel_quartus_pgm"
+                and slot_inst.supported_programming_methods
+                and "quartus_pgm_sof_at2" not in slot_inst.supported_programming_methods
             ):
                 return finalize(
                     JobStatus.FAILED,
                     "programming_method_unavailable",
                     slot_inst.unavailable_reason
-                    or f"Programming is not enabled for configuration '{slot_inst.configuration_profile}'",
+                    or f"Programming is not enabled for slot '{resolved_bid}'",
                 )
+        elif not profile.enabled:
+            return finalize(
+                JobStatus.FAILED,
+                "board_disabled",
+                f"Board family '{profile.board_id}' is disabled pending physical hardware validation",
+            )
 
         # 2. Timeout sanity check.
         timeout = (
@@ -907,7 +930,6 @@ class FPGAProgrammer:
             sel_busdev = validate_busdev_num(request.busdev_num)
             if (
                 slot_inst is not None
-                and slot_inst.configuration_profile is not None
                 and inst_serial
                 and request.ftdi_serial is not None
                 and str(request.ftdi_serial).strip().lower() != inst_serial.lower()
@@ -916,10 +938,10 @@ class FPGAProgrammer:
                     f"Requested ftdi_serial '{request.ftdi_serial}' conflicts with slot '{resolved_bid}' registered serial '{inst_serial}'"
                 )
             sel_serial = validate_ftdi_serial(request.ftdi_serial if request.ftdi_serial is not None else inst_serial)
-            # M19 serial-first rule: ignore registered usb_path pin when ftdi_serial is assigned.
+            # Serial-first rule: ignore registered usb_path pin when a slot serial is assigned.
             if (
                 slot_inst is not None
-                and slot_inst.configuration_profile is not None
+                and (slot_inst.configuration_profile is not None or inst_serial)
                 and sel_serial
                 and request.usb_path is None
             ):
@@ -928,6 +950,20 @@ class FPGAProgrammer:
                 sel_usb_path = validate_usb_path(request.usb_path if request.usb_path is not None else inst_usb_path)
         except ValueError as exc:
             return finalize(JobStatus.FAILED, "invalid_usb_selector", str(exc))
+
+        if profile.programmer_kind == "intel_quartus_pgm":
+            if Path(bit_meta.path).suffix.lower() != ".sof":
+                return finalize(
+                    JobStatus.FAILED,
+                    "unsupported_quartus_format",
+                    "quartus_pgm SRAM adapter accepts .sof files only (.rbf requires openFPGALoader validation)",
+                )
+            if not sel_serial and not sel_usb_path:
+                return finalize(
+                    JobStatus.FAILED,
+                    "missing_usb_selector",
+                    f"DE10-Standard slot '{resolved_bid}' must be pinned by unique serial or usb_path",
+                )
 
         # 4. Acquire per-board lock before touching USB/JTAG or invoking programmer.
         try:
@@ -974,7 +1010,7 @@ class FPGAProgrammer:
                 prog_serial_port: Optional[str] = None
                 usb_devs = (scan_result.get("usb") or {}).get("devices") if isinstance(scan_result.get("usb"), dict) else []
                 if isinstance(usb_devs, list):
-                    if slot_inst is not None and slot_inst.configuration_profile is not None:
+                    if slot_inst is not None and (slot_inst.configuration_profile is not None or slot_inst.ftdi_serial or slot_inst.usb_path):
                         matched, _m_err = match_device_to_slot(usb_devs, slot_inst)
                         if sel_busdev:
                             matched = [d for d in matched if d.get("busdev_num") == sel_busdev]
@@ -1021,13 +1057,21 @@ class FPGAProgrammer:
                         prog_busdev=ice_busdev, sel_serial=sel_serial, timeout=timeout,
                     )
                 elif profile.programmer_kind == "intel_quartus_pgm":
-                    cable_sel = sel_serial or (f"DE-SoC [{sel_usb_path}]" if sel_usb_path else None)
-                    proc_result, adapter_meta = _DE10_ADAPTER.execute(
-                        self, executable, profile, bit_meta.path,
-                        cable_selector=cable_sel,
-                        chain_index=int(profile.jtag_index_chain or 2),
-                        timeout=timeout,
-                    )
+                    matched_dev = matched[0] if isinstance(usb_devs, list) and len(matched) == 1 else None
+                    try:
+                        cable_sel = derive_quartus_cable_selector(
+                            usb_dev=matched_dev,
+                            usb_path=sel_usb_path,
+                            busdev_num=prog_busdev,
+                        )
+                        proc_result, adapter_meta = _DE10_ADAPTER.execute(
+                            self, executable, profile, bit_meta.path,
+                            cable_selector=cable_sel,
+                            chain_index=int(profile.jtag_index_chain or 2),
+                            timeout=timeout,
+                        )
+                    except ValueError as exc:
+                        return finalize(JobStatus.FAILED, "invalid_quartus_target", str(exc))
                 elif profile.family.lower() == "ecp5":
                     proc_result, adapter_meta = _ECP5_ADAPTER.execute(
                         self, executable, profile, bit_meta.path,

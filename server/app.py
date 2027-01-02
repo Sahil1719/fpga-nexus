@@ -41,6 +41,7 @@ from common.jobs import (
     is_terminal_job_status,
 )
 from common.mdp_configs import list_mdp_configs
+from common.slot_configs import list_slot_configs
 from common.security import check_private_key_permissions
 from common.ws import WebSocketConnection, WebSocketError, compute_accept_key
 from server.db import CTRL_CHARS_RE, SAFE_BOOT_ID_RE, SAFE_ID_RE, CentralStore, ServerStoreError
@@ -811,6 +812,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     "slots": self.server.store.list_physical_slots(),
                     "unassigned_devices": self.server.store.list_unassigned_devices(),
                     "mdp_configs": list_mdp_configs(),
+                    "slot_configs": list_slot_configs(),
                 })
                 return
 
@@ -820,6 +822,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     "slots": self.server.store.list_physical_slots(),
                     "unassigned_devices": self.server.store.list_unassigned_devices(),
                     "mdp_configs": list_mdp_configs(),
+                    "slot_configs": list_slot_configs(),
                 })
                 return
 

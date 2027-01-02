@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from common.boards import BoardProfile, SUPPORTED_BOARDS, get_board_profile
-from common.mdp_configs import get_mdp_config
+from common.boards import BoardProfile, SUPPORTED_BOARDS, get_board_profile, get_board_profile_any
+from common.slot_configs import get_slot_config
 from gateway.hardware.detector import device_matches_profile, validate_ftdi_serial
 
 BOARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -170,7 +170,7 @@ def validate_slot_entries(entries: Sequence[object], *, source: str = "slot_regi
             raise ValueError(f"Duplicate slot_id '{slot_id}' in {source}")
 
         board_family = str(item.get("board_family") or item.get("profile_id") or "lattice_ice40up5k_mdp").strip().lower()
-        profile = get_board_profile(board_family)
+        profile = get_board_profile_any(board_family)
         usb_path = validate_usb_path(item.get("usb_path"))
         ftdi_serial = validate_ftdi_serial(item.get("ftdi_serial"))
 
@@ -191,7 +191,7 @@ def validate_slot_entries(entries: Sequence[object], *, source: str = "slot_regi
 
         raw_cfg = str(item.get("configuration_profile") or "").strip().lower() or None
         if raw_cfg is not None:
-            cfg = get_mdp_config(raw_cfg)
+            cfg = get_slot_config(raw_cfg)
             if cfg.board_family != board_family:
                 raise ValueError(
                     f"configuration_profile '{raw_cfg}' belongs to '{cfg.board_family}', not '{board_family}'"
@@ -200,15 +200,26 @@ def validate_slot_entries(entries: Sequence[object], *, source: str = "slot_regi
             supported_targets = cfg.supported_targets
             capabilities = cfg.capabilities
             supported_methods = cfg.supported_programming_methods
-            prog_enabled = bool(cfg.programming_enabled)
+            prog_enabled = bool(cfg.programming_enabled and profile.enabled)
             unavailable_reason = cfg.unavailable_reason
         else:
             display_name = str(item.get("display_name") or profile.display_name).strip()[:100]
             supported_targets = tuple(str(x) for x in (item.get("supported_targets") or ()))
             capabilities = tuple(str(x) for x in (item.get("capabilities") or ()))
             supported_methods = tuple(str(x) for x in (item.get("supported_programming_methods") or ()))
-            prog_enabled = bool(item.get("programming_enabled", True))
-            unavailable_reason = ""
+            prog_enabled = bool(item.get("programming_enabled", True) and profile.enabled)
+            unavailable_reason = (
+                f"Board family '{board_family}' is disabled pending physical validation"
+                if not profile.enabled
+                else ""
+            )
+
+        if not profile.enabled and item.get("enabled") is True:
+            raise ValueError(
+                f"Board family '{board_family}' is disabled pending physical validation; "
+                f"slot '{slot_id}' must set enabled=False"
+            )
+        slot_enabled = False if not profile.enabled else bool(item.get("enabled", True))
 
         slots[slot_id] = BoardInstance(
             board_id=slot_id,
@@ -221,7 +232,7 @@ def validate_slot_entries(entries: Sequence[object], *, source: str = "slot_regi
             supported_targets=supported_targets,
             capabilities=capabilities,
             supported_programming_methods=supported_methods,
-            enabled=bool(item.get("enabled", True)),
+            enabled=slot_enabled,
             configuration_verified=bool(item.get("configuration_verified", False)),
             electronic_jumper_sense=False,
             programming_enabled=prog_enabled,
@@ -320,10 +331,14 @@ def match_device_to_slot(
             return hits, "ambiguous_usb_device"
         return hits, None
     if inst.usb_path:
+        want_path = inst.usb_path.lower()
         hits = [
             d for d in profile_devs
-            if str(d.get("usb_path") or "").strip() == inst.usb_path
-            and not str(d.get("ftdi_serial") or "").strip()
+            if str(d.get("usb_path") or "").strip().lower() == want_path
+            and (
+                not str(d.get("ftdi_serial") or "").strip()
+                or bool(d.get("shared_factory_serial"))
+            )
         ]
         if len(hits) > 1:
             return hits, "ambiguous_usb_device"
@@ -341,18 +356,18 @@ def list_unassigned_devices(
     fam_set = {f.strip().lower() for f in managed_families if f}
     if not fam_set:
         return []
-    # Include disabled registered slots (e.g. MDP-01 discovery-only) so they are not
-    # surfaced as unassigned and accidentally re-assigned to another slot.
+    # Include disabled registered slots (e.g. MDP-01 discovery-only, DE10-01..04 pending HW)
+    # so they are not surfaced as unassigned and accidentally re-assigned to another slot.
     managed_slots = [
         inst for inst in inventory.values()
-        if inst.profile_id.lower() in fam_set and inst.configuration_profile is not None
+        if inst.profile_id.lower() in fam_set
     ]
 
     out: List[Dict[str, object]] = []
     # Pre-compute serial and usb_path counts per managed family to detect live collisions.
     for fam in sorted(fam_set):
         prof = SUPPORTED_BOARDS.get(fam)
-        if prof is None or not prof.enabled:
+        if prof is None:
             continue
         fam_devs = [d for d in devices if isinstance(d, dict) and device_matches_profile(d, prof)]
         fam_slots = [s for s in managed_slots if s.profile_id.lower() == fam]
@@ -362,7 +377,7 @@ def list_unassigned_devices(
             ser = str(d.get("ftdi_serial") or "").strip().lower()
             if ser:
                 ser_counts[ser] = ser_counts.get(ser, 0) + 1
-            up = str(d.get("usb_path") or "").strip()
+            up = str(d.get("usb_path") or "").strip().lower()
             if up:
                 path_counts[up] = path_counts.get(up, 0) + 1
 
@@ -379,7 +394,7 @@ def list_unassigned_devices(
             up_raw = str(d.get("usb_path") or "").strip() or None
             if ser_raw and ser_counts.get(ser_raw.lower(), 0) > 1:
                 reason = "duplicate_serial"
-            elif up_raw and path_counts.get(up_raw, 0) > 1:
+            elif up_raw and path_counts.get(up_raw.lower(), 0) > 1:
                 reason = "duplicate_usb_path"
             elif ser_raw:
                 reason = "unregistered_serial"

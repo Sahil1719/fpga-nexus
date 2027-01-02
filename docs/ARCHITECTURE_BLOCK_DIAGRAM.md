@@ -43,7 +43,7 @@ flowchart TB
     subgraph SHARED["5. Shared Core Library (common/) — Pure Stdlib"]
         SEC["common/security.py\nBounded scrypt + dummy verify, SHA-256 tokens,\n0600 atomic I/O, cert expiry & redaction"]
         BIT["common/bitstream.py\nBITSTREAM_VALIDATORS: Xilinx .bit, ECP5 .bit,\nForgeFPGA 46,408 B .bin, iCE40 .bin +\ntoken-aware CRC-16-CCITT (M23)"]
-        BRD["common/boards.py & mdp_configs.py\n5 board profiles (4 enabled + DE10 placeholder)\n+ 3 MDP Rev D jumper config profiles"]
+        BRD["common/boards.py, mdp_configs.py & slot_configs.py\n5 board profiles (4 enabled + DE10 enabled=False)\n+ 3 MDP configs + 7 multi-family slot configs"]
         JOBS["common/jobs.py (M24 P2.1)\nProgram & cleanup state machines,\nidempotency keys, 15 s ACK / 30 s mock timeouts"]
         BASE["common/baselines.py (M24 P1)\n7 immutable baseline specs\n(ALL auto_cleanup_supported=False, pending)"]
         WS["common/ws.py\nRFC 6455 WebSocket client/framing"]
@@ -65,7 +65,7 @@ flowchart TB
         ECP5["Lattice ECP5-5G Versa x4\n0403:6010 FTDI, unique serials,\nispClock J50 (openFPGALoader -c ft2232)"]
         SHRIKE["Vicharak Shrike-lite v1.0 x1\nRP2040 + SLG47910V, 2e8a:0005\nUSB-CDC -> mpremote -> SPI0 (M17-F pending)"]
         MDP["iCE40UP5K-MDP Rev D x3 (0403:6010)\nmdp_spi_flash / MDP01SPI (disabled; M23 manual U37)\nmdp_u3_rgb_led / MDP02RGB (U3 CRAM)\nmdp_u1_display / MDP03DSP (U1 Display CRAM)"]
-        DE10["Terasic DE10-Standard x4\nCyclone V — NOT YET INTEGRATED (enabled=False)"]
+        DE10["Terasic DE10-Standard x4 (de10_standard_01..04)\nCyclone V — Software Ready, HW PENDING (enabled=False)"]
     end
 
     USER -->|"HTTPS"| INDEX
@@ -217,7 +217,7 @@ flowchart LR
 | Layer | Files | Responsibility |
 | :--- | :--- | :--- |
 | **Clients & UI** | `host/client.py`, `scripts/fpga-nexus`, `web/index.html`, `web/static/js/{api,app,admin}.js`, `web/static/css/styles.css` | Host CLI, one-click launcher (`/usr/bin/python3`), Arctic White User (6 views) & Admin (9 views) portals with `?v=20261230.3`, Admin slot CRUD/unassigned USB assignment, live upload logs. |
-| **Central Server** | `server/main.py`, `server/app.py`, `server/db.py` | Pre-bind TLS + `SIGHUP` reload, REST/WSS hub, `physical_slots` registry, atomic `queued -> dispatched` CAS (`_gw_lock -> store._lock`), `15 s` unacked expiry sweep, `job_ack`/`job_result_ack` metadata validation, `reconcile_gateway_jobs()` with `rejected_job_ids`. |
+| **Central Server** | `server/main.py`, `server/app.py`, `server/db.py` | Pre-bind TLS + `SIGHUP` reload, REST/WSS hub, multi-family `physical_slots` registry (all 5 families; `mdp_configs` preserved + `slot_configs` added), atomic `queued -> dispatched` CAS (`_gw_lock -> store._lock`), `15 s` unacked expiry sweep, `job_ack`/`job_result_ack` metadata validation, `reconcile_gateway_jobs()` with `rejected_job_ids`. |
 | **Shared Core** | `common/{security,bitstream,boards,mdp_configs,jobs,baselines,ws}.py` | `scrypt`/token/TLS helpers, 4 bitstream validators (incl. M23 token-aware iCE40 CRC-16-CCITT), 5 board profiles, 3 MDP Rev D config profiles, job state machines (`15 s`/`30 s` timeouts), 7 disabled cleanup baselines, RFC 6455 WS framing. |
 | **Gateway Agent** | `gateway/{agent,config}.py`, `gateway/services/{remote_client,board_manager,job_manager}.py`, `gateway/hardware/{detector,inventory}.py` | Outbound-only WSS client, persistent `gateway_boot_id`, durable SQLite ACK + identity conflict rejection, `fail_acknowledged_job()`, serial-first + `usb_path` matching, `gateway.db` (`jobs`, `job_logs`, `board_states`). |
 | **Programming Adapters** | `gateway/services/programmer.py` | 4 **programming** adapters (`XilinxOpenFPGALoaderAdapter`, `LatticeECP5OpenFPGALoaderAdapter`, `ShrikeMpremoteAdapter`, `Ice40IceprogAdapter` `-S` CRAM only; no live SPI Flash adapter). `flock`, `shell=False`, PG kill. |

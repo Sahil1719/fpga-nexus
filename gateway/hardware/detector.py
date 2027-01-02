@@ -117,6 +117,9 @@ def normalize_jtag_idcode(raw: Optional[str]) -> Optional[str]:
         return None
 
 
+USB_PATH_PORT_CHAIN_RE = re.compile(r"^pci-[0-9a-fA-F:.]+-usb-\d+:([0-9]+(?:\.[0-9]+)*)$")
+
+
 def validate_quartus_cable(cable: Optional[str]) -> str:
     """Validate an explicit USB-Blaster II cable selector for ``quartus_pgm -c``."""
     if not isinstance(cable, str) or not cable.strip():
@@ -132,6 +135,42 @@ def validate_quartus_cable(cable: Optional[str]) -> str:
             f"Ambiguous cable selector '{val}'; include cable index or physical port (e.g. 'DE-SoC [1-8.1]' or '2')"
         )
     return val
+
+
+def derive_quartus_cable_selector(
+    usb_dev: Optional[Dict[str, object]] = None,
+    *,
+    explicit_cable: Optional[str] = None,
+    usb_path: Optional[str] = None,
+    busdev_num: Optional[str] = None,
+) -> str:
+    """Derive a deterministic, non-ambiguous Quartus ``-c`` cable selector for USB-Blaster II.
+
+    Prefers an explicitly validated ``explicit_cable`` (e.g. from operator/jtagconfig mapping).
+    Otherwise translates Linux USB bus + sysfs ``usb_path`` (``pci-...-usb-0:5.1``) into
+    ``DE-SoC [<bus>-<port_chain>]`` (e.g. ``DE-SoC [1-5.1]``). Fails closed when neither is
+    unambiguously available; never returns bare ``DE-SoC`` or raw serials without mapping.
+    """
+    if explicit_cable is not None and str(explicit_cable).strip():
+        return validate_quartus_cable(str(explicit_cable))
+    eff_path = str((usb_dev or {}).get("usb_path") or usb_path or "").strip()
+    raw_bus = (usb_dev or {}).get("bus")
+    if (raw_bus is None or not str(raw_bus).strip()) and (busdev_num or (usb_dev or {}).get("busdev_num")):
+        bd = validate_busdev_num(str(busdev_num or (usb_dev or {}).get("busdev_num")))
+        raw_bus = bd.split(":", 1)[0] if bd else None
+    if not eff_path or not raw_bus or not str(raw_bus).strip().isdigit():
+        raise ValueError(
+            "Cannot derive unambiguous Quartus USB-Blaster II cable selector; "
+            "provide explicit cable selector or verified bus + usb_path"
+        )
+    m = USB_PATH_PORT_CHAIN_RE.match(eff_path)
+    if not m:
+        raise ValueError(f"Unsupported usb_path format '{eff_path}' for Quartus cable selector derivation")
+    bus_int = int(str(raw_bus).strip())
+    if bus_int <= 0 or bus_int > 999:
+        raise ValueError(f"Invalid USB bus number '{raw_bus}' for Quartus cable selector")
+    port_chain = m.group(1)
+    return validate_quartus_cable(f"DE-SoC [{bus_int}-{port_chain}]")
 
 
 def detect_usb_blaster2(
@@ -846,42 +885,6 @@ def scan_hardware(
             "usb": usb,
             "jtag": jtag,
             "hardware_status": "ready" if usb["detected"] and len(target_devs) == 1 and jtag["detected"] else "not_ready",
-        }
-
-    if profile is not None and getattr(profile, "transport", "usb_jtag") == "usb_blaster2":
-        usb = detect_usb_blaster2(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
-        devs = usb.get("devices") if isinstance(usb.get("devices"), list) else []
-        target_devs = [d for d in devs if device_matches_profile(d, profile)]
-        if is_passive:
-            return _passive_scan_response(
-                usb=usb,
-                target_devs=target_devs,
-                label=str(getattr(profile, "board_id", "usb_blaster2")),
-                transport_note="Passive USB-Blaster II discovery only; jtagconfig/quartus_pgm skipped during recovery.",
-            )
-        # Active USB-Blaster II JTAG probing remains disabled until physical DE10 validation.
-        jtag = {
-            "detected": False,
-            "manufacturer": "altera",
-            "family": getattr(profile, "family", "cyclonev"),
-            "fpga_model": None,
-            "idcode": None,
-            "irlength": None,
-            "jtag_chain": [],
-            "raw_output": "",
-            "error": (
-                f"Ambiguous USB-Blaster II scan matched {len(target_devs)} devices; pin by usb_path or serial"
-                if len(target_devs) > 1
-                else "DE10-Standard active jtagconfig/quartus_pgm probing pending physical validation"
-            ),
-        }
-        return {
-            "application": "FPGA Nexus Gateway Agent",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "gateway_status": "online",
-            "usb": usb,
-            "jtag": jtag,
-            "hardware_status": "not_ready",
         }
 
     usb = detect_usb(busdev_num=busdev_num, ftdi_serial=ftdi_serial, usb_path=usb_path)
