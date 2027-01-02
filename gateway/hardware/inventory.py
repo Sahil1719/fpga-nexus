@@ -214,12 +214,18 @@ def validate_slot_entries(entries: Sequence[object], *, source: str = "slot_regi
                 else ""
             )
 
-        if not profile.enabled and item.get("enabled") is True:
-            raise ValueError(
-                f"Board family '{board_family}' is disabled pending physical validation; "
-                f"slot '{slot_id}' must set enabled=False"
-            )
-        slot_enabled = False if not profile.enabled else bool(item.get("enabled", True))
+        if "enabled" in item:
+            raw_enabled = item["enabled"]
+            if not isinstance(raw_enabled, bool):
+                raise ValueError(f"{source}[{idx}].enabled must be a boolean (true or false)")
+            if not profile.enabled and raw_enabled is True:
+                raise ValueError(
+                    f"Board family '{board_family}' is disabled pending physical validation; "
+                    f"slot '{slot_id}' must set enabled=False"
+                )
+            slot_enabled = False if not profile.enabled else raw_enabled
+        else:
+            slot_enabled = False if not profile.enabled else True
 
         slots[slot_id] = BoardInstance(
             board_id=slot_id,

@@ -643,6 +643,105 @@ class TestDE10MultiBoardReadiness(unittest.TestCase):
         finally:
             bm.close()
 
+    def test_low1_strict_boolean_enabled_validation(self) -> None:
+        defs = build_de10_standard_slot_definitions(gateway_id="gw-de10", usb_paths=_de10_paths())
+        # Non-boolean values rejected explicitly on create (both disabled DE10 and enabled PYNQ).
+        for bad_val in (1, 0, "true", "false", None):
+            with self.assertRaises(ServerStoreError) as ctx_de10:
+                self.store.create_physical_slot(
+                    self.admin,
+                    {**defs[0], "enabled": bad_val},
+                )
+            self.assertEqual(ctx_de10.exception.status, 400)
+            self.assertEqual(ctx_de10.exception.code, "invalid_enabled")
+            with self.assertRaises(ServerStoreError) as ctx_pynq:
+                self.store.create_physical_slot(
+                    self.admin,
+                    {
+                        "slot_id": "pynq_bool_bad",
+                        "gateway_id": "gw-de10",
+                        "board_family": "pynq_z2",
+                        "usb_path": "pci-0000:00:14.0-usb-0:2.9",
+                        "enabled": bad_val,
+                    },
+                )
+            self.assertEqual(ctx_pynq.exception.status, 400)
+            self.assertEqual(ctx_pynq.exception.code, "invalid_enabled")
+            with self.assertRaises(ValueError):
+                validate_slot_entries([{**defs[0], "enabled": bad_val}])
+
+        # Valid booleans accepted (False on disabled DE10; True/False on enabled PYNQ);
+        # True on disabled DE10 stays blocked (409 board_family_disabled); omitted defaults safely.
+        created_de10 = self.store.create_physical_slot(self.admin, {k: v for k, v in defs[0].items() if k != "enabled"})
+        self.assertFalse(created_de10["enabled"])
+        self.assertFalse(created_de10["programming_enabled"])
+        upd_de10_f = self.store.update_physical_slot(self.admin, "de10_standard_01", {"enabled": False})
+        self.assertFalse(upd_de10_f["enabled"])
+        with self.assertRaises(ServerStoreError) as ctx_en_t:
+            self.store.update_physical_slot(self.admin, "de10_standard_01", {"enabled": True})
+        self.assertEqual(ctx_en_t.exception.code, "board_family_disabled")
+
+        pynq_slot = self.store.create_physical_slot(
+            self.admin,
+            {
+                "slot_id": "pynq_bool_ok",
+                "gateway_id": "gw-de10",
+                "board_family": "pynq_z2",
+                "usb_path": "pci-0000:00:14.0-usb-0:2.8",
+                "enabled": True,
+            },
+        )
+        self.assertTrue(pynq_slot["enabled"])
+        self.assertFalse(self.store.update_physical_slot(self.admin, "pynq_bool_ok", {"enabled": False})["enabled"])
+        self.assertTrue(self.store.update_physical_slot(self.admin, "pynq_bool_ok", {"enabled": True})["enabled"])
+
+        # Non-boolean values rejected explicitly on update for both families.
+        for bad_val in (1, 0, "true", "false", None):
+            with self.assertRaises(ServerStoreError) as ctx_ud:
+                self.store.update_physical_slot(self.admin, "de10_standard_01", {"enabled": bad_val})
+            self.assertEqual(ctx_ud.exception.code, "invalid_enabled")
+            with self.assertRaises(ServerStoreError) as ctx_up:
+                self.store.update_physical_slot(self.admin, "pynq_bool_ok", {"enabled": bad_val})
+            self.assertEqual(ctx_up.exception.code, "invalid_enabled")
+
+    def test_low2_non_fault_error_codes_include_de10_request_codes(self) -> None:
+        from gateway.services.programmer import NON_FAULT_ERROR_CODES
+
+        for code in (
+            "board_disabled",
+            "unsupported_quartus_format",
+            "missing_usb_selector",
+            "invalid_quartus_target",
+        ):
+            self.assertIn(code, NON_FAULT_ERROR_CODES)
+        self.assertNotIn("dirty_state_persist_failed", NON_FAULT_ERROR_CODES)
+
+    def test_low3_board_view_fpga_part_fallback_keeps_unregistered_de10_alias_disabled(self) -> None:
+        self.store.mark_gateway_online("gw-de10")
+        self.store.record_gateway_heartbeat("gw-de10")
+        # Unregistered alias with no physical_slots row reporting DE10 fpga_part (mixed case).
+        self.store.upsert_board_status("gw-de10", {
+            "board_id": "de10_unreg_alias",
+            "fpga_part": "5csxfc6d6F31C6",
+            "display_name": "Unregistered DE10 Alias",
+            "usb_detected": True,
+            "jtag_detected": True,
+            "hardware_detected": True,
+            "detected_fpga_model": "5csxfc6d6",
+            "operational_status": "operational",
+            "programming_state": "idle",
+            "last_scan_at": "2027-01-02T06:00:00+00:00",
+        })
+        view = self.store.get_board("de10_unreg_alias")
+        self.assertFalse(view["enabled"])
+        self.assertFalse(view["programming_enabled"])
+        self.assertEqual(view["availability"], "unavailable")
+        self.assertEqual(view["display_status"], "DISABLED")
+        self.assertEqual(view["baseline_id"], "intel_de10_standard_manual")
+        with self.assertRaises(ServerStoreError) as ctx_res:
+            self.store.reserve_board("de10_unreg_alias", self.users[0])
+        self.assertEqual(ctx_res.exception.code, "slot_disabled")
+
 
 if __name__ == "__main__":
     unittest.main()

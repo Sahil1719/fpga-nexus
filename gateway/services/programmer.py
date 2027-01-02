@@ -68,8 +68,12 @@ APPLICATION_NAME = "FPGA Nexus Gateway Agent"
 # User/request errors that MUST NOT poison board operational_status into 'fault'.
 NON_FAULT_ERROR_CODES = frozenset({
     "unsupported_board",
+    "board_disabled",
     "slot_disabled",
     "programming_method_unavailable",
+    "unsupported_quartus_format",
+    "missing_usb_selector",
+    "invalid_quartus_target",
     "invalid_timeout",
     "invalid_usb_selector",
     "invalid_extension",

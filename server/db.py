@@ -2371,15 +2371,21 @@ class CentralStore:
             prof = get_board_profile_any(board_family)
         except ValueError as exc:
             raise ServerStoreError(400, "invalid_board_family", str(exc)) from exc
-        if not prof.enabled and payload.get("enabled") is True:
-            raise ServerStoreError(
-                409,
-                "board_family_disabled",
-                f"Board family '{board_family}' is disabled pending physical hardware validation",
-            )
+        if "enabled" in payload:
+            raw_enabled = payload["enabled"]
+            if not isinstance(raw_enabled, bool):
+                raise ServerStoreError(400, "invalid_enabled", "'enabled' must be a JSON boolean (true or false)")
+            if not prof.enabled and raw_enabled is True:
+                raise ServerStoreError(
+                    409,
+                    "board_family_disabled",
+                    f"Board family '{board_family}' is disabled pending physical hardware validation",
+                )
+            enabled = (1 if raw_enabled else 0) if prof.enabled else 0
+        else:
+            enabled = 1 if prof.enabled else 0
         ser, up = self._validate_slot_identity_fields(payload.get("ftdi_serial"), payload.get("usb_path"))
         display_name = _strip_ctrl(str(payload.get("display_name") or cfg.display_name), 100)
-        enabled = (1 if payload.get("enabled", True) else 0) if prof.enabled else 0
         prog_enabled_val = 1 if (cfg.programming_enabled and prof.enabled) else 0
         cfg_verified = 1 if payload.get("configuration_verified", False) else 0
         notes = _strip_ctrl(str(payload.get("notes") or ""), 500)
@@ -2473,17 +2479,23 @@ class CentralStore:
                 raise ServerStoreError(400, "configuration_family_mismatch", f"'{cfg_id}' does not match '{row['board_family']}'")
             prof = SUPPORTED_BOARDS.get(str(row["board_family"]).lower())
             prof_enabled = bool(prof.enabled) if prof is not None else False
-            if not prof_enabled and payload.get("enabled") is True:
-                raise ServerStoreError(
-                    409,
-                    "board_family_disabled",
-                    f"Board family '{row['board_family']}' is disabled pending physical hardware validation",
-                )
+            if "enabled" in payload:
+                raw_enabled = payload["enabled"]
+                if not isinstance(raw_enabled, bool):
+                    raise ServerStoreError(400, "invalid_enabled", "'enabled' must be a JSON boolean (true or false)")
+                if not prof_enabled and raw_enabled is True:
+                    raise ServerStoreError(
+                        409,
+                        "board_family_disabled",
+                        f"Board family '{row['board_family']}' is disabled pending physical hardware validation",
+                    )
+                enabled = (1 if raw_enabled else 0) if prof_enabled else 0
+            else:
+                enabled = int(row["enabled"]) if prof_enabled else 0
             raw_ser = payload["ftdi_serial"] if "ftdi_serial" in payload else row["ftdi_serial"]
             raw_up = payload["usb_path"] if "usb_path" in payload else row["usb_path"]
             ser, up = self._validate_slot_identity_fields(raw_ser, raw_up)
             display_name = _strip_ctrl(str(payload.get("display_name") if "display_name" in payload else row["display_name"]), 100)
-            enabled = ((1 if payload["enabled"] else 0) if "enabled" in payload else int(row["enabled"])) if prof_enabled else 0
             prog_enabled_val = 1 if (cfg.programming_enabled and prof_enabled) else 0
             cfg_verified = (1 if payload["configuration_verified"] else 0) if "configuration_verified" in payload else int(row["configuration_verified"])
             notes = _strip_ctrl(str(payload.get("notes") if "notes" in payload else row["notes"]), 500)
@@ -3140,6 +3152,13 @@ class CentralStore:
             if slot_row is not None
             else SUPPORTED_BOARDS.get(str(row["board_id"]).lower())
         )
+        if prof_any is None:
+            part_l = str(row["fpga_part"] or "").strip().lower()
+            if part_l:
+                prof_any = next(
+                    (p for p in SUPPORTED_BOARDS.values() if p.fpga_part.lower() == part_l),
+                    None,
+                )
         family_enabled = bool(prof_any.enabled) if prof_any is not None else True
         slot_enabled = (bool(slot_row["enabled"]) if slot_row is not None else True) and family_enabled
         prog_enabled = (
